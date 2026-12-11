@@ -1,0 +1,281 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+/// Container runtime backend used to isolate commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default, clap::ValueEnum)]
+#[serde(rename_all = "lowercase")]
+pub enum BackendKind {
+    #[default]
+    Docker,
+    Bwrap,
+}
+
+/// How the current working directory is exposed inside the container.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkdirAccess {
+    #[default]
+    ReadWrite,
+    ReadOnly,
+    None,
+}
+
+/// Global defaults for the Docker backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockerConfig {
+    pub image: String,
+    pub network: Option<String>,
+    pub cap_drop_all: bool,
+    pub no_new_privileges: bool,
+    pub read_only_rootfs: bool,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for DockerConfig {
+    fn default() -> Self {
+        Self {
+            image: "ubuntu:24.04".to_string(),
+            network: None,
+            cap_drop_all: true,
+            no_new_privileges: true,
+            read_only_rootfs: false,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+/// Per-command overrides for the Docker backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct DockerOverrides {
+    pub image: Option<String>,
+    pub network: Option<String>,
+    pub cap_drop_all: Option<bool>,
+    pub no_new_privileges: Option<bool>,
+    pub read_only_rootfs: Option<bool>,
+    pub extra_args: Vec<String>,
+}
+
+impl DockerConfig {
+    /// Returns an effective Docker configuration with per-command overrides applied.
+    pub fn with_overrides(&self, overrides: Option<&DockerOverrides>) -> Self {
+        let Some(ov) = overrides else {
+            return self.clone();
+        };
+        let mut extra_args = self.extra_args.clone();
+        extra_args.extend(ov.extra_args.iter().cloned());
+        Self {
+            image: ov.image.clone().unwrap_or_else(|| self.image.clone()),
+            network: ov.network.clone().or_else(|| self.network.clone()),
+            cap_drop_all: ov.cap_drop_all.unwrap_or(self.cap_drop_all),
+            no_new_privileges: ov.no_new_privileges.unwrap_or(self.no_new_privileges),
+            read_only_rootfs: ov.read_only_rootfs.unwrap_or(self.read_only_rootfs),
+            extra_args,
+        }
+    }
+}
+
+/// Global defaults for the Bubblewrap (`bwrap`) backend.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BwrapConfig {
+    pub share_net: bool,
+    pub extra_args: Vec<String>,
+}
+
+impl Default for BwrapConfig {
+    fn default() -> Self {
+        Self {
+            share_net: true,
+            extra_args: Vec::new(),
+        }
+    }
+}
+
+/// Per-command overrides for the Bubblewrap backend.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BwrapOverrides {
+    pub share_net: Option<bool>,
+    pub extra_args: Vec<String>,
+}
+
+impl BwrapConfig {
+    /// Returns an effective Bubblewrap configuration with per-command overrides applied.
+    pub fn with_overrides(&self, overrides: Option<&BwrapOverrides>) -> Self {
+        let Some(ov) = overrides else {
+            return self.clone();
+        };
+        let mut extra_args = self.extra_args.clone();
+        extra_args.extend(ov.extra_args.iter().cloned());
+        Self {
+            share_net: ov.share_net.unwrap_or(self.share_net),
+            extra_args,
+        }
+    }
+}
+
+/// Additional bind mount specification for a command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MountConfig {
+    pub source: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub readonly: bool,
+    #[serde(default)]
+    pub optional: bool,
+    #[serde(default)]
+    pub create_if_missing: bool,
+}
+
+/// Configuration for a single isolated command.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommandConfig {
+    pub bin: String,
+    #[serde(default)]
+    pub container_bin: Option<String>,
+    #[serde(default)]
+    pub backend: Option<BackendKind>,
+    #[serde(default)]
+    pub docker: Option<DockerOverrides>,
+    #[serde(default)]
+    pub bwrap: Option<BwrapOverrides>,
+    #[serde(default)]
+    pub workdir_access: WorkdirAccess,
+    #[serde(default)]
+    pub mounts: Vec<MountConfig>,
+    #[serde(default)]
+    pub env: BTreeMap<String, String>,
+    #[serde(default)]
+    pub passthrough_env: Vec<String>,
+    #[serde(default)]
+    pub args: Vec<String>,
+}
+
+/// Top-level `~/.config/isolate/isolate.yaml` configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Config {
+    pub backend: BackendKind,
+    pub docker: DockerConfig,
+    pub bwrap: BwrapConfig,
+    pub commands: BTreeMap<String, CommandConfig>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            backend: BackendKind::Docker,
+            docker: DockerConfig::default(),
+            bwrap: BwrapConfig::default(),
+            commands: BTreeMap::new(),
+        }
+    }
+}
+
+/// Returns the default configuration file path (`~/.config/isolate/isolate.yaml`).
+pub fn default_config_path(home: &Path) -> PathBuf {
+    home.join(".config").join("isolate").join("isolate.yaml")
+}
+
+/// Loads and parses the YAML configuration from `path`.
+pub fn load_config(path: &Path) -> Result<Config> {
+    let raw = fs::read_to_string(path).with_context(|| {
+        format!(
+            "failed to read isolate config at '{}' (create it to configure commands)",
+            path.display()
+        )
+    })?;
+    let cfg: Config = serde_yaml::from_str(&raw)
+        .with_context(|| format!("failed to parse YAML config at '{}'", path.display()))?;
+    Ok(cfg)
+}
+
+/// Expands leading `~` or `~/` using `home`.
+pub fn expand_tilde(raw: &str, home: &Path) -> PathBuf {
+    if raw == "~" {
+        home.to_path_buf()
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        home.join(rest)
+    } else {
+        PathBuf::from(raw)
+    }
+}
+
+/// Expands `${VAR}` and `${VAR:-default}` references in `raw`.
+///
+/// If `raw` is a standalone `${VAR}` (without a `:-default`) and `VAR` is unset,
+/// returns `None` so callers can omit unset passthrough variables cleanly.
+pub fn expand_env_template<F>(raw: &str, lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    if let Some(inner) = raw.strip_prefix("${").and_then(|s| s.strip_suffix('}')) {
+        if !inner.contains("${") && !inner.contains("}") && !inner.contains(":-") {
+            return lookup(inner);
+        }
+    }
+
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some(start) = rest.find("${") {
+        out.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find('}') else {
+            out.push_str(&rest[start..]);
+            rest = "";
+            break;
+        };
+        let expr = &after_open[..end];
+        if let Some((var, default_val)) = expr.split_once(":-") {
+            match lookup(var) {
+                Some(val) if !val.is_empty() => out.push_str(&val),
+                _ => out.push_str(default_val),
+            }
+        } else if let Some(val) = lookup(expr) {
+            out.push_str(&val);
+        }
+        rest = &after_open[end + 1..];
+    }
+    out.push_str(rest);
+    Some(out)
+}
+
+/// Resolves a configured command binary path on the host.
+pub fn resolve_host_binary(bin: &str, home: &Path, path_env: Option<&OsStr>) -> Result<PathBuf> {
+    let expanded = expand_tilde(bin, home);
+    let candidate = if bin.contains('/') || expanded.is_absolute() {
+        expanded
+    } else {
+        let search_paths = path_env.map(env::split_paths).into_iter().flatten();
+        let mut found = None;
+        for dir in search_paths {
+            let p = dir.join(&expanded);
+            if p.is_file() {
+                found = Some(p);
+                break;
+            }
+        }
+        found.with_context(|| format!("could not find binary '{}' in PATH", bin))?
+    };
+
+    if !candidate.exists() {
+        anyhow::bail!("configured binary '{}' does not exist", candidate.display());
+    }
+    if candidate.is_dir() {
+        anyhow::bail!(
+            "configured binary '{}' is a directory, not an executable",
+            candidate.display()
+        );
+    }
+
+    fs::canonicalize(&candidate)
+        .with_context(|| format!("failed to canonicalize binary '{}'", candidate.display()))
+}

@@ -1,0 +1,467 @@
+use crate::config::{
+    expand_env_template, expand_tilde, resolve_host_binary, BackendKind, CommandConfig, Config,
+    WorkdirAccess,
+};
+use anyhow::{bail, Context, Result};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::io::IsTerminal;
+use std::os::unix::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Host execution context captured once at startup (or mocked in tests).
+#[derive(Debug, Clone)]
+pub struct HostContext {
+    pub uid: u32,
+    pub gid: u32,
+    pub home: PathBuf,
+    pub cwd: PathBuf,
+    pub is_tty: bool,
+    pub path_env: Option<OsString>,
+    pub env_vars: BTreeMap<String, String>,
+}
+
+impl HostContext {
+    /// Captures the live host environment, UID/GID, home directory, and working directory.
+    pub fn from_current_env() -> Result<Self> {
+        // SAFETY: getuid/getgid are always safe to call and return the process's real IDs.
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let env_vars: BTreeMap<String, String> = std::env::vars().collect();
+        let home = env_vars
+            .get("HOME")
+            .map(PathBuf::from)
+            .context("HOME environment variable is not set")?;
+        let cwd = std::env::current_dir().context("failed to determine current directory")?;
+        let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
+        let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+        let path_env = std::env::var_os("PATH");
+
+        Ok(Self {
+            uid,
+            gid,
+            home,
+            cwd,
+            is_tty,
+            path_env,
+            env_vars,
+        })
+    }
+}
+
+/// Resolved bind mount ready for container runtime argument generation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedMount {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub readonly: bool,
+}
+
+/// Complete container invocation plan before execution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Invocation {
+    pub program: String,
+    pub args: Vec<String>,
+    pub create_dirs: Vec<PathBuf>,
+}
+
+impl Invocation {
+    /// Formats the invocation as a shell-escaped command string for `--dry-run`.
+    pub fn format_shell_command(&self) -> String {
+        std::iter::once(self.program.as_str())
+            .chain(self.args.iter().map(String::as_str))
+            .map(shell_escape)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    /// Creates any missing directories queued via `create_if_missing` and replaces the
+    /// current process with the configured container command.
+    pub fn exec(self) -> Result<()> {
+        for dir in &self.create_dirs {
+            fs::create_dir_all(dir).with_context(|| {
+                format!("failed to create missing mount directory '{}'", dir.display())
+            })?;
+        }
+
+        let err = Command::new(&self.program).args(&self.args).exec();
+        Err(anyhow::Error::new(err)).with_context(|| {
+            format!(
+                "failed to execute container runtime '{}'",
+                self.program
+            )
+        })
+    }
+}
+
+/// Builds the container `Invocation` for `cmd_name` with `user_args`.
+pub fn build_invocation(
+    config: &Config,
+    cmd_name: &str,
+    user_args: &[String],
+    backend_override: Option<BackendKind>,
+    ctx: &HostContext,
+) -> Result<Invocation> {
+    let cmd_cfg = config.commands.get(cmd_name).with_context(|| {
+        let configured: Vec<&str> = config.commands.keys().map(String::as_str).collect();
+        if configured.is_empty() {
+            format!(
+                "command '{}' is not configured (no commands defined in isolate.yaml)",
+                cmd_name
+            )
+        } else {
+            format!(
+                "command '{}' is not configured in isolate.yaml (available: {})",
+                cmd_name,
+                configured.join(", ")
+            )
+        }
+    })?;
+
+    let backend = backend_override.or(cmd_cfg.backend).unwrap_or(config.backend);
+    let host_bin = resolve_host_binary(&cmd_cfg.bin, &ctx.home, ctx.path_env.as_deref())?;
+    let container_bin = cmd_cfg.container_bin.clone().unwrap_or_else(|| match backend {
+        BackendKind::Docker => format!("/usr/local/bin/{}", cmd_name),
+        BackendKind::Bwrap => format!("/run/isolate-bin/{}", cmd_name),
+    });
+
+    let (mounts, create_dirs) = resolve_mounts(cmd_cfg, ctx)?;
+    let env_map = resolve_env(cmd_cfg, ctx);
+
+    let mut command_args = cmd_cfg.args.clone();
+    command_args.extend(user_args.iter().cloned());
+
+    match backend {
+        BackendKind::Docker => build_docker_invocation(
+            config,
+            cmd_cfg,
+            &host_bin,
+            &container_bin,
+            &mounts,
+            create_dirs,
+            &env_map,
+            &command_args,
+            ctx,
+        ),
+        BackendKind::Bwrap => build_bwrap_invocation(
+            config,
+            cmd_cfg,
+            &host_bin,
+            &container_bin,
+            &mounts,
+            create_dirs,
+            &env_map,
+            &command_args,
+            ctx,
+        ),
+    }
+}
+
+fn resolve_mounts(
+    cmd_cfg: &CommandConfig,
+    ctx: &HostContext,
+) -> Result<(Vec<ResolvedMount>, Vec<PathBuf>)> {
+    let mut resolved = Vec::with_capacity(cmd_cfg.mounts.len());
+    let mut create_dirs = Vec::new();
+
+    for m in &cmd_cfg.mounts {
+        let expanded_src = expand_env_template(&m.source, |k| ctx.env_vars.get(k).cloned())
+            .unwrap_or_else(|| m.source.clone());
+        let src_path = expand_tilde(&expanded_src, &ctx.home);
+
+        let target_raw = m.target.as_deref().unwrap_or(&m.source);
+        let expanded_tgt = expand_env_template(target_raw, |k| ctx.env_vars.get(k).cloned())
+            .unwrap_or_else(|| target_raw.to_string());
+        let tgt_path = expand_tilde(&expanded_tgt, &ctx.home);
+
+        let final_src = if src_path.exists() {
+            fs::canonicalize(&src_path).unwrap_or(src_path)
+        } else if m.create_if_missing {
+            create_dirs.push(src_path.clone());
+            src_path
+        } else if m.optional {
+            continue;
+        } else {
+            bail!(
+                "configured mount source '{}' does not exist",
+                src_path.display()
+            );
+        };
+
+        resolved.push(ResolvedMount {
+            source: final_src,
+            target: tgt_path,
+            readonly: m.readonly,
+        });
+    }
+
+    Ok((resolved, create_dirs))
+}
+
+fn resolve_env(cmd_cfg: &CommandConfig, ctx: &HostContext) -> BTreeMap<String, String> {
+    let mut out = BTreeMap::new();
+    for key in &cmd_cfg.passthrough_env {
+        if let Some(val) = ctx.env_vars.get(key) {
+            out.insert(key.clone(), val.clone());
+        }
+    }
+    for (key, template) in &cmd_cfg.env {
+        if let Some(val) = expand_env_template(template, |k| ctx.env_vars.get(k).cloned()) {
+            out.insert(key.clone(), val);
+        }
+    }
+    out
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_docker_invocation(
+    config: &Config,
+    cmd_cfg: &CommandConfig,
+    host_bin: &Path,
+    container_bin: &str,
+    mounts: &[ResolvedMount],
+    create_dirs: Vec<PathBuf>,
+    env_map: &BTreeMap<String, String>,
+    command_args: &[String],
+    ctx: &HostContext,
+) -> Result<Invocation> {
+    let docker_cfg = config.docker.with_overrides(cmd_cfg.docker.as_ref());
+    let mut args = vec!["run".to_string(), "--rm".to_string(), "-i".to_string()];
+
+    if ctx.is_tty {
+        args.push("-t".to_string());
+    }
+
+    args.push("--user".to_string());
+    args.push(format!("{}:{}", ctx.uid, ctx.gid));
+
+    if docker_cfg.cap_drop_all {
+        args.push("--cap-drop=ALL".to_string());
+    }
+    if docker_cfg.no_new_privileges {
+        args.push("--security-opt=no-new-privileges:true".to_string());
+    }
+    if docker_cfg.read_only_rootfs {
+        args.push("--read-only".to_string());
+    }
+    if let Some(network) = &docker_cfg.network {
+        args.push("--network".to_string());
+        args.push(network.clone());
+    }
+
+    // Set HOME to match host HOME so container-side tool config paths line up with mounts.
+    args.push("-e".to_string());
+    args.push(format!("HOME={}", ctx.home.display()));
+
+    for (k, v) in env_map {
+        args.push("-e".to_string());
+        args.push(format!("{}={}", k, v));
+    }
+
+    match cmd_cfg.workdir_access {
+        WorkdirAccess::ReadWrite => {
+            push_docker_volume(&mut args, &ctx.cwd, &ctx.cwd, false)?;
+            args.push("-w".to_string());
+            args.push(ctx.cwd.display().to_string());
+        }
+        WorkdirAccess::ReadOnly => {
+            push_docker_volume(&mut args, &ctx.cwd, &ctx.cwd, true)?;
+            args.push("-w".to_string());
+            args.push(ctx.cwd.display().to_string());
+        }
+        WorkdirAccess::None => {
+            args.push("-w".to_string());
+            args.push("/".to_string());
+        }
+    }
+
+    push_docker_volume(&mut args, host_bin, Path::new(container_bin), true)?;
+
+    for m in mounts {
+        push_docker_volume(&mut args, &m.source, &m.target, m.readonly)?;
+    }
+
+    args.extend(docker_cfg.extra_args);
+    args.push(docker_cfg.image);
+    args.push(container_bin.to_string());
+    args.extend(command_args.iter().cloned());
+
+    Ok(Invocation {
+        program: "docker".to_string(),
+        args,
+        create_dirs,
+    })
+}
+
+fn push_docker_volume(
+    args: &mut Vec<String>,
+    source: &Path,
+    target: &Path,
+    readonly: bool,
+) -> Result<()> {
+    let src_str = source.to_string_lossy();
+    let tgt_str = target.to_string_lossy();
+    if src_str.contains(':') || tgt_str.contains(':') {
+        bail!(
+            "mount path cannot contain ':' when using docker -v ('{}' -> '{}')",
+            src_str,
+            tgt_str
+        );
+    }
+    let spec = if readonly {
+        format!("{}:{}:ro", src_str, tgt_str)
+    } else {
+        format!("{}:{}", src_str, tgt_str)
+    };
+    args.push("-v".to_string());
+    args.push(spec);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_bwrap_invocation(
+    config: &Config,
+    cmd_cfg: &CommandConfig,
+    host_bin: &Path,
+    container_bin: &str,
+    mounts: &[ResolvedMount],
+    create_dirs: Vec<PathBuf>,
+    env_map: &BTreeMap<String, String>,
+    command_args: &[String],
+    ctx: &HostContext,
+) -> Result<Invocation> {
+    let bwrap_cfg = config.bwrap.with_overrides(cmd_cfg.bwrap.as_ref());
+    let mut args = vec![
+        "--die-with-parent".to_string(),
+        "--unshare-user".to_string(),
+        "--unshare-pid".to_string(),
+        "--unshare-ipc".to_string(),
+        "--unshare-uts".to_string(),
+        "--uid".to_string(),
+        ctx.uid.to_string(),
+        "--gid".to_string(),
+        ctx.gid.to_string(),
+    ];
+
+    if !bwrap_cfg.share_net {
+        args.push("--unshare-net".to_string());
+    }
+
+    args.extend(["--proc", "/proc", "--dev", "/dev", "--tmpfs", "/tmp"].map(str::to_string));
+
+    append_bwrap_system_dir(&mut args, "/usr");
+    for top in ["/bin", "/lib", "/lib64", "/sbin"] {
+        append_bwrap_system_dir(&mut args, top);
+    }
+
+    for etc_path in [
+        "/etc/resolv.conf",
+        "/etc/hosts",
+        "/etc/nsswitch.conf",
+        "/etc/passwd",
+        "/etc/group",
+        "/etc/ssl",
+    ] {
+        let p = Path::new(etc_path);
+        if p.exists() {
+            args.push("--ro-bind".to_string());
+            args.push(etc_path.to_string());
+            args.push(etc_path.to_string());
+        }
+    }
+
+    // Shadow the user's real home directory with an empty tmpfs so only explicit mounts are visible.
+    args.push("--tmpfs".to_string());
+    args.push(ctx.home.display().to_string());
+    if container_bin.starts_with("/run/isolate-bin/") {
+        args.push("--tmpfs".to_string());
+        args.push("/run/isolate-bin".to_string());
+    }
+
+    match cmd_cfg.workdir_access {
+        WorkdirAccess::ReadWrite => {
+            args.push("--bind".to_string());
+            args.push(ctx.cwd.display().to_string());
+            args.push(ctx.cwd.display().to_string());
+            args.push("--chdir".to_string());
+            args.push(ctx.cwd.display().to_string());
+        }
+        WorkdirAccess::ReadOnly => {
+            args.push("--ro-bind".to_string());
+            args.push(ctx.cwd.display().to_string());
+            args.push(ctx.cwd.display().to_string());
+            args.push("--chdir".to_string());
+            args.push(ctx.cwd.display().to_string());
+        }
+        WorkdirAccess::None => {
+            args.push("--chdir".to_string());
+            args.push("/".to_string());
+        }
+    }
+
+    args.push("--ro-bind".to_string());
+    args.push(host_bin.display().to_string());
+    args.push(container_bin.to_string());
+
+    for m in mounts {
+        args.push(if m.readonly { "--ro-bind" } else { "--bind" }.to_string());
+        args.push(m.source.display().to_string());
+        args.push(m.target.display().to_string());
+    }
+
+    args.push("--clearenv".to_string());
+    args.push("--setenv".to_string());
+    args.push("HOME".to_string());
+    args.push(ctx.home.display().to_string());
+    args.push("--setenv".to_string());
+    args.push("PATH".to_string());
+    args.push("/run/isolate-bin:/usr/local/bin:/usr/bin:/bin".to_string());
+
+    for (k, v) in env_map {
+        args.push("--setenv".to_string());
+        args.push(k.clone());
+        args.push(v.clone());
+    }
+
+    args.extend(bwrap_cfg.extra_args);
+    args.push("--".to_string());
+    args.push(container_bin.to_string());
+    args.extend(command_args.iter().cloned());
+
+    Ok(Invocation {
+        program: "bwrap".to_string(),
+        args,
+        create_dirs,
+    })
+}
+
+fn append_bwrap_system_dir(args: &mut Vec<String>, path: &str) {
+    let p = Path::new(path);
+    let Ok(meta) = fs::symlink_metadata(p) else {
+        return;
+    };
+    if meta.file_type().is_symlink() {
+        if let Ok(target) = fs::read_link(p) {
+            args.push("--symlink".to_string());
+            args.push(target.display().to_string());
+            args.push(path.to_string());
+        }
+    } else if meta.is_dir() {
+        args.push("--ro-bind".to_string());
+        args.push(path.to_string());
+        args.push(path.to_string());
+    }
+}
+
+fn shell_escape(s: &str) -> String {
+    if !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+".contains(&b))
+    {
+        return s.to_string();
+    }
+    let escaped = s.replace('\'', "'\"'\"'");
+    format!("'{}'", escaped)
+}
