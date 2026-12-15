@@ -1,6 +1,6 @@
 # ai
 
-CLI toolkit for AI workflows, including running configured CLI commands inside an isolated container restricted to a target directory (`ai isolate`).
+CLI toolkit for AI workflows, including running configured CLI commands inside an isolated container (`ai isolate`) and running an autonomous coding agent loop inside that same container (`ai agent`).
 
 ## Build
 
@@ -97,3 +97,29 @@ Notes:
 - Arguments after `<COMMAND>` are passed verbatim to `<COMMAND>` (including `--help` and `--version`).
 - When running `agy`, the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config (including `~/.gemini/config`) is mounted read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly.
 - On Ubuntu 24.04+, `bwrap` may fail if `kernel.apparmor_restrict_unprivileged_userns=1` is active; `docker` is the default backend for this reason.
+
+## `ai agent`
+
+Runs an AI coding agent autonomously inside the same isolated container that `ai isolate` builds for `<CWD>` and `<COMMAND>`, iterating until the agent reports that `<PROMPT>` is complete and preparing a single working-tree change with a git commit message ready for user approval.
+
+Currently only `agy` is supported as `<COMMAND>` (using `bash` or other commands exits with an error).
+
+### Usage
+
+```bash
+ai agent <CWD> <COMMAND> <PROMPT>
+ai agent . agy "Add unit tests for config parsing"
+ai agent /path/to/project agy "Fix the login redirect bug"
+ai agent --max-iterations 5 . agy "Refactor runner error handling"
+ai agent --dry-run . agy "Add a README"
+ai agent --no-prompt . agy "Update dependencies"
+ai agent --ubuntu 24.04 . agy "Fix clippy warnings"
+ai agent --backend bwrap . agy "Improve CLI help text"
+```
+
+### How it works
+
+1. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s exact container isolation (tmpfs `$HOME`, staged config copies, `<CWD>` mount, `--ubuntu`, `--backend`, `--config`).
+2. Invokes `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) in a loop up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and the previous iteration's summary/next steps into each subsequent iteration.
+3. Instructs the agent not to commit or push, leaving a single cohesive change in the working tree and emitting a structured `<ai_agent_status>` block with `<done>true</done>` and `<commit_message>...</commit_message>`.
+4. On completion, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<CWD>`. Declining leaves the change in the working tree along with the exact `git commit -F` command.

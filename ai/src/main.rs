@@ -1,10 +1,16 @@
-use ai::isolate::config::{
-    default_config_path, ensure_default_config, load_config, ubuntu_image, BackendKind,
+use ai::agent::git::{stage_and_commit, write_commit_message, GitWorktreeInspector};
+use ai::agent::{
+    build_first_invocation, run_agent_loop, validate_agent_command, AgentOptions,
+    DEFAULT_MAX_ITERATIONS,
 };
-use ai::isolate::runner::{build_invocation, HostContext, InvocationOverrides};
+use ai::isolate::config::{
+    default_config_path, ensure_default_config, load_config, ubuntu_image, BackendKind, Config,
+};
+use ai::isolate::runner::{build_invocation, shell_escape, HostContext, InvocationOverrides};
 use anyhow::{bail, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 /// CLI toolkit for AI workflows, including isolated command execution.
 #[derive(Debug, Parser)]
@@ -19,6 +25,9 @@ pub enum Commands {
     /// Run a configured command inside an isolated container restricted to a target directory
     #[command(disable_help_subcommand = true)]
     Isolate(IsolateArgs),
+
+    /// Run an AI coding agent autonomously inside an isolated container until a prompt is complete
+    Agent(AgentArgs),
 }
 
 #[derive(Debug, Args)]
@@ -52,10 +61,62 @@ pub struct IsolateArgs {
     pub command: Option<ExternalCommand>,
 }
 
+#[derive(Debug, Args)]
+pub struct AgentArgs {
+    /// Path to configuration YAML file (default: ~/.config/ai/isolate.yaml)
+    #[arg(short, long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Override the container backend (docker or bwrap)
+    #[arg(long, value_enum)]
+    pub backend: Option<BackendKind>,
+
+    /// Ubuntu image version for the Docker backend (default: 26.04)
+    #[arg(long, value_name = "VERSION")]
+    pub ubuntu: Option<String>,
+
+    /// Print the container command for the first iteration without running it
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Maximum number of autonomous iterations before stopping
+    #[arg(long, default_value_t = DEFAULT_MAX_ITERATIONS, value_name = "N")]
+    pub max_iterations: usize,
+
+    /// Skip the interactive commit approval prompt and leave changes in the working tree
+    #[arg(long)]
+    pub no_prompt: bool,
+
+    /// Directory to expose inside the container
+    #[arg(value_name = "CWD")]
+    pub cwd: PathBuf,
+
+    /// Agent command to run (currently only 'agy' is supported)
+    #[arg(value_name = "COMMAND")]
+    pub command: String,
+
+    /// Task prompt for the agent
+    #[arg(value_name = "PROMPT", required = true, num_args = 1..)]
+    pub prompt: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ExternalCommand {
     #[command(external_subcommand)]
     Run(Vec<String>),
+}
+
+fn load_or_init_config(config_path: Option<&Path>, home: &Path) -> Result<Config> {
+    match config_path {
+        Some(path) => load_config(path),
+        None => {
+            let path = default_config_path(home);
+            if ensure_default_config(&path)? {
+                eprintln!("Created default configuration at '{}'", path.display());
+            }
+            load_config(&path)
+        }
+    }
 }
 
 fn print_isolate_help() -> Result<()> {
@@ -72,16 +133,7 @@ fn print_isolate_help() -> Result<()> {
 
 fn run_isolate(args: IsolateArgs) -> Result<()> {
     let ctx = HostContext::from_current_env()?;
-    let config = match args.config {
-        Some(path) => load_config(&path)?,
-        None => {
-            let path = default_config_path(&ctx.home);
-            if ensure_default_config(&path)? {
-                eprintln!("Created default configuration at '{}'", path.display());
-            }
-            load_config(&path)?
-        }
-    };
+    let config = load_or_init_config(args.config.as_deref(), &ctx.home)?;
 
     if args.list {
         for (name, cmd) in &config.commands {
@@ -122,10 +174,135 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     invocation.exec()
 }
 
+fn run_agent(args: AgentArgs) -> Result<()> {
+    validate_agent_command(&args.command)?;
+    let prompt = args.prompt.join(" ");
+    if prompt.trim().is_empty() {
+        bail!("PROMPT cannot be empty");
+    }
+    if args.max_iterations == 0 {
+        bail!("--max-iterations must be at least 1");
+    }
+
+    let ctx = HostContext::from_current_env()?;
+    let is_interactive = ctx.is_tty;
+    let config = load_or_init_config(args.config.as_deref(), &ctx.home)?;
+    let ctx = ctx.with_workdir(&args.cwd)?;
+
+    let opts = AgentOptions {
+        command: args.command,
+        prompt,
+        max_iterations: args.max_iterations,
+        overrides: InvocationOverrides {
+            backend: args.backend,
+            docker_image: args.ubuntu.as_deref().map(ubuntu_image).transpose()?,
+        },
+    };
+
+    let inspector = GitWorktreeInspector;
+    if args.dry_run {
+        let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
+        println!("{}", invocation.format_shell_command());
+        return Ok(());
+    }
+
+    let result = run_agent_loop(&config, &opts, &ctx, &inspector, |inv| {
+        inv.run_capturing_stdout()
+    })?;
+
+    let iter_label = if result.iterations_run == 1 {
+        "iteration"
+    } else {
+        "iterations"
+    };
+    println!(
+        "\n=== Agent Completed ({} {}) ===",
+        result.iterations_run, iter_label
+    );
+
+    if !result.summary.is_empty() {
+        println!("\nSummary:\n{}", result.summary);
+    }
+
+    if result.head_moved {
+        eprintln!(
+            "\nWarning: git HEAD changed during the agent run; review 'git log' carefully before committing."
+        );
+    }
+
+    if result.final_worktree.is_git_repo {
+        println!("\nWorking tree changes:");
+        if result.final_worktree.has_changes() {
+            println!("{}", result.final_worktree.status_short);
+            if !result.final_worktree.diff_stat.is_empty() {
+                println!("\n{}", result.final_worktree.diff_stat);
+            }
+        } else {
+            println!("(no uncommitted changes detected in '{}')", ctx.cwd.display());
+        }
+    }
+
+    println!("\nPrepared git commit message:");
+    println!("----------------------------------------");
+    println!("{}", result.commit_message);
+    println!("----------------------------------------");
+
+    let saved_msg_path = match &result.final_worktree.git_dir {
+        Some(git_dir) => {
+            let path = write_commit_message(git_dir, &result.commit_message)?;
+            println!("Saved commit message to: {}", path.display());
+            Some(path)
+        }
+        None => None,
+    };
+
+    if result.final_worktree.is_git_repo && result.final_worktree.has_changes() {
+        if let Some(msg_path) = &saved_msg_path {
+            if is_interactive && !args.no_prompt && prompt_for_commit_approval()? {
+                let commit_out = stage_and_commit(&ctx.cwd, msg_path)?;
+                if commit_out.is_empty() {
+                    println!("Committed changes.");
+                } else {
+                    println!("{commit_out}");
+                }
+                return Ok(());
+            }
+
+            let cwd_esc = shell_escape(&ctx.cwd.to_string_lossy());
+            let msg_esc = shell_escape(&msg_path.to_string_lossy());
+            println!("\nChanges left in the working tree for your approval.");
+            println!("To commit them with the prepared message:");
+            println!("  git -C {cwd_esc} add -A -- . && git -C {cwd_esc} commit -F {msg_esc}");
+        }
+    } else if !result.final_worktree.is_git_repo {
+        println!(
+            "\nNote: '{}' is not inside a git repository (or 'git' is not installed); changes remain in the working tree.",
+            ctx.cwd.display()
+        );
+    }
+
+    Ok(())
+}
+
+fn prompt_for_commit_approval() -> Result<bool> {
+    print!("\nApprove and commit these changes? [y/N]: ");
+    io::stdout().flush()?;
+    let mut input = String::new();
+    let bytes = io::stdin().read_line(&mut input)?;
+    if bytes == 0 {
+        return Ok(false);
+    }
+    Ok(matches!(
+        input.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
         Commands::Isolate(args) => run_isolate(args),
+        Commands::Agent(args) => run_agent(args),
     }
 }
 
@@ -146,7 +323,9 @@ mod tests {
             "hello",
         ])
         .unwrap();
-        let Commands::Isolate(iso) = cli.command;
+        let Commands::Isolate(iso) = cli.command else {
+            panic!("expected isolate subcommand");
+        };
         assert_eq!(iso.dir, Some(PathBuf::from("/tmp/proj")));
         let Some(ExternalCommand::Run(args)) = iso.command else {
             panic!("expected external command");
@@ -174,7 +353,9 @@ mod tests {
             "foo",
         ])
         .unwrap();
-        let Commands::Isolate(iso) = cli.command;
+        let Commands::Isolate(iso) = cli.command else {
+            panic!("expected isolate subcommand");
+        };
         assert!(iso.dry_run);
         assert!(iso.config.is_none());
         assert_eq!(iso.backend, Some(BackendKind::Bwrap));
@@ -185,17 +366,88 @@ mod tests {
         };
         assert_eq!(
             args,
-            vec!["agy", "--version", "--dry-run", "--ubuntu", "22.04", "-c", "foo"]
+            vec![
+                "agy",
+                "--version",
+                "--dry-run",
+                "--ubuntu",
+                "22.04",
+                "-c",
+                "foo"
+            ]
         );
     }
 
     #[test]
     fn parses_isolate_list_without_dir_or_command() {
         let cli = Cli::try_parse_from(["ai", "isolate", "--list"]).unwrap();
-        let Commands::Isolate(iso) = cli.command;
+        let Commands::Isolate(iso) = cli.command else {
+            panic!("expected isolate subcommand");
+        };
         assert!(iso.list);
         assert!(iso.dir.is_none());
         assert!(iso.command.is_none());
+    }
+
+    #[test]
+    fn parses_agent_cwd_command_and_prompt() {
+        let cli = Cli::try_parse_from([
+            "ai",
+            "agent",
+            "/tmp/proj",
+            "agy",
+            "add unit tests for config parsing",
+        ])
+        .unwrap();
+        let Commands::Agent(agent) = cli.command else {
+            panic!("expected agent subcommand");
+        };
+        assert_eq!(agent.cwd, PathBuf::from("/tmp/proj"));
+        assert_eq!(agent.command, "agy");
+        assert_eq!(agent.prompt, vec!["add unit tests for config parsing"]);
+        assert_eq!(agent.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert!(!agent.dry_run);
+        assert!(!agent.no_prompt);
+    }
+
+    #[test]
+    fn parses_agent_options_and_multi_word_prompt() {
+        let cli = Cli::try_parse_from([
+            "ai",
+            "agent",
+            "--dry-run",
+            "--backend",
+            "bwrap",
+            "--ubuntu",
+            "24.04",
+            "--max-iterations",
+            "4",
+            "--no-prompt",
+            ".",
+            "agy",
+            "fix",
+            "the",
+            "bug",
+        ])
+        .unwrap();
+        let Commands::Agent(agent) = cli.command else {
+            panic!("expected agent subcommand");
+        };
+        assert!(agent.dry_run);
+        assert!(agent.no_prompt);
+        assert_eq!(agent.backend, Some(BackendKind::Bwrap));
+        assert_eq!(agent.ubuntu.as_deref(), Some("24.04"));
+        assert_eq!(agent.max_iterations, 4);
+        assert_eq!(agent.cwd, PathBuf::from("."));
+        assert_eq!(agent.command, "agy");
+        assert_eq!(agent.prompt, vec!["fix", "the", "bug"]);
+    }
+
+    #[test]
+    fn agent_requires_cwd_command_and_prompt() {
+        assert!(Cli::try_parse_from(["ai", "agent"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "agent", "."]).is_err());
+        assert!(Cli::try_parse_from(["ai", "agent", ".", "agy"]).is_err());
     }
 
     #[test]
@@ -206,5 +458,7 @@ mod tests {
         assert_eq!(err_v.kind(), ErrorKind::DisplayVersion);
         let err_sub_h = Cli::try_parse_from(["ai", "isolate", "--help"]).unwrap_err();
         assert_eq!(err_sub_h.kind(), ErrorKind::DisplayHelp);
+        let err_agent_h = Cli::try_parse_from(["ai", "agent", "--help"]).unwrap_err();
+        assert_eq!(err_agent_h.kind(), ErrorKind::DisplayHelp);
     }
 }

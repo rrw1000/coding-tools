@@ -9,7 +9,7 @@ use std::fs;
 use std::io::IsTerminal;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 /// Host execution context captured once at startup (or mocked in tests).
 #[derive(Debug, Clone)]
@@ -96,6 +96,14 @@ pub struct Invocation {
     pub create_dirs: Vec<PathBuf>,
 }
 
+/// Result of running a container invocation as a child process with captured stdout.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunOutput {
+    pub exit_code: Option<i32>,
+    pub success: bool,
+    pub stdout: String,
+}
+
 impl Invocation {
     /// Formats the invocation as a shell-escaped command string for `--dry-run`.
     pub fn format_shell_command(&self) -> String {
@@ -106,14 +114,52 @@ impl Invocation {
             .join(" ")
     }
 
-    /// Creates any missing directories queued via `create_if_missing` and replaces the
-    /// current process with the configured container command.
-    pub fn exec(self) -> Result<()> {
+    /// Creates any missing host directories queued via `create_if_missing`.
+    pub fn ensure_create_dirs(&self) -> Result<()> {
         for dir in &self.create_dirs {
             fs::create_dir_all(dir).with_context(|| {
                 format!("failed to create missing mount directory '{}'", dir.display())
             })?;
         }
+        Ok(())
+    }
+
+    /// Runs the container invocation as a child process with stdin closed, stderr inherited
+    /// (for live progress/diagnostics), and stdout captured.
+    pub fn run_capturing_stdout(&self) -> Result<RunOutput> {
+        self.ensure_create_dirs()?;
+
+        let child = Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .with_context(|| {
+                format!(
+                    "failed to execute container runtime '{}'",
+                    self.program
+                )
+            })?;
+
+        let output = child.wait_with_output().with_context(|| {
+            format!(
+                "failed while waiting for container runtime '{}'",
+                self.program
+            )
+        })?;
+
+        Ok(RunOutput {
+            exit_code: output.status.code(),
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        })
+    }
+
+    /// Creates any missing directories queued via `create_if_missing` and replaces the
+    /// current process with the configured container command.
+    pub fn exec(self) -> Result<()> {
+        self.ensure_create_dirs()?;
 
         let err = Command::new(&self.program).args(&self.args).exec();
         Err(anyhow::Error::new(err)).with_context(|| {
@@ -652,7 +698,7 @@ fn append_bwrap_system_dir(args: &mut Vec<String>, path: &str) {
     }
 }
 
-fn shell_escape(s: &str) -> String {
+pub fn shell_escape(s: &str) -> String {
     if !s.is_empty()
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b"-_./:=@+".contains(&b))
