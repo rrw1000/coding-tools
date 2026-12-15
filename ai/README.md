@@ -1,6 +1,6 @@
-# isolate
+# ai
 
-Run configured CLI commands inside an isolated container restricted to a target directory.
+CLI toolkit for AI workflows, including running configured CLI commands inside an isolated container restricted to a target directory (`ai isolate`).
 
 ## Build
 
@@ -8,12 +8,14 @@ Run configured CLI commands inside an isolated container restricted to a target 
 cargo build --release
 ```
 
-The compiled binary is at `target/release/isolate`.
+The compiled binary is at `target/release/ai`.
 
-## Configuration
+## `ai isolate`
 
-Configuration lives at `~/.config/isolate/isolate.yaml` (override with `-c` / `--config`).
-On first start, if `~/.config/isolate/isolate.yaml` does not already exist, `isolate` writes the default configuration shown below.
+### Configuration
+
+Configuration lives at `~/.config/ai/isolate.yaml` (override with `-c` / `--config`).
+On first start, if `~/.config/ai/isolate.yaml` does not already exist, `ai isolate` writes the default configuration shown below.
 
 Example / default configuration:
 
@@ -74,15 +76,15 @@ commands:
       - LC_ALL
 ```
 
-## Usage
+### Usage
 
 ```bash
-isolate <DIR> <COMMAND> [ARGS...]
-isolate . agy [ARGS...]
-isolate /path/to/project bash [ARGS...]
-isolate --list
-isolate --dry-run . agy --help
-isolate --backend bwrap --dry-run . agy
+ai isolate <DIR> <COMMAND> [ARGS...]
+ai isolate . agy [ARGS...]
+ai isolate /path/to/project bash [ARGS...]
+ai isolate --list
+ai isolate --dry-run . agy --help
+ai isolate --backend bwrap --dry-run . agy
 ```
 
 Notes:

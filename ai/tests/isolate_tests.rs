@@ -1,8 +1,8 @@
-use isolate::config::{
+use ai::isolate::config::{
     default_config_path, ensure_default_config, expand_env_template, expand_tilde, load_config,
     resolve_host_binary, BackendKind, Config, DEFAULT_CONFIG_YAML,
 };
-use isolate::runner::{build_invocation, resolve_workdir, HostContext};
+use ai::isolate::runner::{build_invocation, resolve_workdir, HostContext};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -63,8 +63,8 @@ fn expands_tilde_and_env_templates() {
     let home = Path::new("/home/alice");
     assert_eq!(expand_tilde("~", home), PathBuf::from("/home/alice"));
     assert_eq!(
-        expand_tilde("~/.config/isolate/isolate.yaml", home),
-        PathBuf::from("/home/alice/.config/isolate/isolate.yaml")
+        expand_tilde("~/.config/ai/isolate.yaml", home),
+        PathBuf::from("/home/alice/.config/ai/isolate.yaml")
     );
     assert_eq!(expand_tilde("/etc/ssl", home), PathBuf::from("/etc/ssl"));
 
@@ -88,7 +88,7 @@ fn expands_tilde_and_env_templates() {
 fn default_config_path_matches_xdg_location() {
     assert_eq!(
         default_config_path(Path::new("/home/rrw")),
-        PathBuf::from("/home/rrw/.config/isolate/isolate.yaml")
+        PathBuf::from("/home/rrw/.config/ai/isolate.yaml")
     );
 }
 
@@ -383,12 +383,12 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&target_dir).unwrap();
 
-    let bin = env!("CARGO_BIN_EXE_isolate");
+    let bin = env!("CARGO_BIN_EXE_ai");
 
-    // First run: --list should initialize ~/.config/isolate/isolate.yaml and list default commands.
+    // First run: `ai isolate --list` should initialize ~/.config/ai/isolate.yaml and list default commands.
     let list_out = Command::new(bin)
         .env("HOME", &home)
-        .arg("--list")
+        .args(["isolate", "--list"])
         .output()
         .unwrap();
     assert!(
@@ -402,14 +402,21 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     assert!(stdout.contains("agy\t(docker)"));
     assert!(stdout.contains("bash\t(docker)"));
 
-    // Second run: existing config is preserved, and <dir> <cmd> mounts <dir> and passes args verbatim.
+    // Second run: existing config is preserved, and `ai isolate <dir> <cmd>` mounts <dir> and passes args verbatim.
     let sentinel_marker = "# keep-user-edits\n";
     let existing = fs::read_to_string(&cfg_path).unwrap();
     fs::write(&cfg_path, format!("{sentinel_marker}{existing}")).unwrap();
 
     let dry_run = Command::new(bin)
         .env("HOME", &home)
-        .args(["--dry-run", target_dir.to_str().unwrap(), "bash", "-c", "echo hi"])
+        .args([
+            "isolate",
+            "--dry-run",
+            target_dir.to_str().unwrap(),
+            "bash",
+            "-c",
+            "echo hi",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -435,7 +442,12 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     // Missing or invalid directory fails cleanly.
     let bad_dir = Command::new(bin)
         .env("HOME", &home)
-        .args(["--dry-run", tmp.path().join("does-not-exist").to_str().unwrap(), "bash"])
+        .args([
+            "isolate",
+            "--dry-run",
+            tmp.path().join("does-not-exist").to_str().unwrap(),
+            "bash",
+        ])
         .output()
         .unwrap();
     assert!(!bad_dir.status.success());
@@ -444,7 +456,7 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     fs::write(&regular_file, "x").unwrap();
     let file_dir = Command::new(bin)
         .env("HOME", &home)
-        .args(["--dry-run", regular_file.to_str().unwrap(), "bash"])
+        .args(["isolate", "--dry-run", regular_file.to_str().unwrap(), "bash"])
         .output()
         .unwrap();
     assert!(!file_dir.status.success());
@@ -454,7 +466,16 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     let bwrap_dry_run = Command::new(bin)
         .env("HOME", &home)
         .current_dir(&target_dir)
-        .args(["--backend", "bwrap", "--dry-run", ".", "bash", "-c", "pwd"])
+        .args([
+            "isolate",
+            "--backend",
+            "bwrap",
+            "--dry-run",
+            ".",
+            "bash",
+            "-c",
+            "pwd",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -475,18 +496,25 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     let missing_cfg = tmp.path().join("custom-missing.yaml");
     let custom_cfg_out = Command::new(bin)
         .env("HOME", &home)
-        .args(["-c", missing_cfg.to_str().unwrap(), "--list"])
+        .args(["isolate", "-c", missing_cfg.to_str().unwrap(), "--list"])
         .output()
         .unwrap();
     assert!(!custom_cfg_out.status.success());
     assert!(!missing_cfg.exists());
 
-    // Missing DIR or COMMAND fails cleanly.
-    let no_args = Command::new(bin).env("HOME", &home).output().unwrap();
+    // Missing subcommand, DIR, or COMMAND fails cleanly.
+    let no_subcmd = Command::new(bin).env("HOME", &home).output().unwrap();
+    assert!(!no_subcmd.status.success());
+    let no_args = Command::new(bin)
+        .env("HOME", &home)
+        .arg("isolate")
+        .output()
+        .unwrap();
     assert!(!no_args.status.success());
+    assert!(String::from_utf8_lossy(&no_args.stdout).contains("Usage: ai isolate"));
     let no_cmd = Command::new(bin)
         .env("HOME", &home)
-        .arg(target_dir.to_str().unwrap())
+        .args(["isolate", target_dir.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!no_cmd.status.success());

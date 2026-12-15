@@ -1,4 +1,4 @@
-use crate::config::{
+use crate::isolate::config::{
     expand_env_template, expand_tilde, resolve_host_binary, BackendKind, CommandConfig, Config,
     WorkdirAccess,
 };

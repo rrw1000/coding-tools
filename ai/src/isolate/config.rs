@@ -160,7 +160,7 @@ pub struct CommandConfig {
     pub args: Vec<String>,
 }
 
-/// Top-level `~/.config/isolate/isolate.yaml` configuration.
+/// Top-level `~/.config/ai/isolate.yaml` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -238,9 +238,9 @@ commands:
       - LC_ALL
 "#;
 
-/// Returns the default configuration file path (`~/.config/isolate/isolate.yaml`).
+/// Returns the default configuration file path (`~/.config/ai/isolate.yaml`).
 pub fn default_config_path(home: &Path) -> PathBuf {
-    home.join(".config").join("isolate").join("isolate.yaml")
+    home.join(".config").join("ai").join("isolate.yaml")
 }
 
 /// Ensures a default configuration file exists at `path`, writing `DEFAULT_CONFIG_YAML`
