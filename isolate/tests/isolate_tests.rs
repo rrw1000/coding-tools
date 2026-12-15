@@ -1,11 +1,12 @@
 use isolate::config::{
-    default_config_path, expand_env_template, expand_tilde, load_config, resolve_host_binary,
-    BackendKind, Config,
+    default_config_path, ensure_default_config, expand_env_template, expand_tilde, load_config,
+    resolve_host_binary, BackendKind, Config, DEFAULT_CONFIG_YAML,
 };
-use isolate::runner::{build_invocation, HostContext};
+use isolate::runner::{build_invocation, resolve_workdir, HostContext};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempDir(PathBuf);
@@ -293,4 +294,200 @@ commands:
         "ubuntu:24.04".to_string(),
         "/usr/local/bin/bash".to_string()
     ]));
+}
+
+#[test]
+fn default_config_yaml_parses_with_expected_defaults() {
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    assert_eq!(cfg.backend, BackendKind::Docker);
+    assert_eq!(cfg.docker.image, "ubuntu:24.04");
+    assert!(cfg.bwrap.share_net);
+    assert!(cfg.commands.contains_key("agy"));
+    assert!(cfg.commands.contains_key("bash"));
+}
+
+#[test]
+fn ensure_default_config_writes_once_and_preserves_existing() {
+    let tmp = TempDir::new("default-cfg");
+    let cfg_path = default_config_path(tmp.path());
+    assert!(!cfg_path.exists());
+
+    let created = ensure_default_config(&cfg_path).unwrap();
+    assert!(created);
+    assert!(cfg_path.exists());
+    let loaded = load_config(&cfg_path).unwrap();
+    assert!(loaded.commands.contains_key("agy"));
+    assert!(loaded.commands.contains_key("bash"));
+
+    let custom_yaml = "backend: bwrap\ncommands: {}\n";
+    fs::write(&cfg_path, custom_yaml).unwrap();
+    let created_again = ensure_default_config(&cfg_path).unwrap();
+    assert!(!created_again);
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), custom_yaml);
+}
+
+#[test]
+fn resolve_workdir_and_with_workdir_validate_directory() {
+    let tmp = TempDir::new("workdir");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let target_dir = tmp.path().join("other-project");
+    fs::create_dir_all(&target_dir).unwrap();
+    let regular_file = tmp.path().join("not-a-dir.txt");
+    fs::write(&regular_file, "hello").unwrap();
+
+    let resolved = resolve_workdir(&target_dir).unwrap();
+    assert_eq!(resolved, fs::canonicalize(&target_dir).unwrap());
+
+    assert!(resolve_workdir(&tmp.path().join("missing")).is_err());
+    let file_err = resolve_workdir(&regular_file).unwrap_err();
+    assert!(file_err.to_string().contains("not a directory"));
+
+    let updated_ctx = ctx.with_workdir(&target_dir).unwrap();
+    assert_eq!(updated_ctx.cwd, resolved);
+
+    let cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+commands:
+  agy:
+    bin: ~/.local/bin/agy
+"#,
+    )
+    .unwrap();
+    let inv = build_invocation(&cfg, "agy", &[], None, &updated_ctx).unwrap();
+    let dir_mount = format!("{}:{}", resolved.display(), resolved.display());
+    assert!(inv.args.windows(2).any(|w| w == ["-v", &dir_mount]));
+    assert!(inv
+        .args
+        .windows(2)
+        .any(|w| w == ["-w", &resolved.display().to_string()]));
+
+    let bwrap_inv =
+        build_invocation(&cfg, "agy", &[], Some(BackendKind::Bwrap), &updated_ctx).unwrap();
+    let resolved_str = resolved.display().to_string();
+    assert!(bwrap_inv
+        .args
+        .windows(3)
+        .any(|w| w == ["--bind", &resolved_str, &resolved_str]));
+    assert!(bwrap_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--chdir", &resolved_str]));
+}
+
+#[test]
+fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
+    let tmp = TempDir::new("cli-e2e");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_isolate");
+
+    // First run: --list should initialize ~/.config/isolate/isolate.yaml and list default commands.
+    let list_out = Command::new(bin)
+        .env("HOME", &home)
+        .arg("--list")
+        .output()
+        .unwrap();
+    assert!(
+        list_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&list_out.stderr)
+    );
+    let cfg_path = default_config_path(&home);
+    assert!(cfg_path.exists());
+    let stdout = String::from_utf8_lossy(&list_out.stdout);
+    assert!(stdout.contains("agy\t(docker)"));
+    assert!(stdout.contains("bash\t(docker)"));
+
+    // Second run: existing config is preserved, and <dir> <cmd> mounts <dir> and passes args verbatim.
+    let sentinel_marker = "# keep-user-edits\n";
+    let existing = fs::read_to_string(&cfg_path).unwrap();
+    fs::write(&cfg_path, format!("{sentinel_marker}{existing}")).unwrap();
+
+    let dry_run = Command::new(bin)
+        .env("HOME", &home)
+        .args(["--dry-run", target_dir.to_str().unwrap(), "bash", "-c", "echo hi"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    assert!(fs::read_to_string(&cfg_path)
+        .unwrap()
+        .starts_with(sentinel_marker));
+
+    let dry_stdout = String::from_utf8_lossy(&dry_run.stdout);
+    let canonical_target = fs::canonicalize(&target_dir).unwrap();
+    let expected_mount = format!(
+        "{}:{}",
+        canonical_target.display(),
+        canonical_target.display()
+    );
+    assert!(dry_stdout.contains(&expected_mount));
+    assert!(dry_stdout.contains(&format!("-w {}", canonical_target.display())));
+    assert!(dry_stdout.contains("/usr/local/bin/bash -c 'echo hi'"));
+
+    // Missing or invalid directory fails cleanly.
+    let bad_dir = Command::new(bin)
+        .env("HOME", &home)
+        .args(["--dry-run", tmp.path().join("does-not-exist").to_str().unwrap(), "bash"])
+        .output()
+        .unwrap();
+    assert!(!bad_dir.status.success());
+
+    let regular_file = tmp.path().join("not-a-dir");
+    fs::write(&regular_file, "x").unwrap();
+    let file_dir = Command::new(bin)
+        .env("HOME", &home)
+        .args(["--dry-run", regular_file.to_str().unwrap(), "bash"])
+        .output()
+        .unwrap();
+    assert!(!file_dir.status.success());
+    assert!(String::from_utf8_lossy(&file_dir.stderr).contains("not a directory"));
+
+    // Relative <DIR> resolves from process cwd, and bwrap backend binds and chdirs to it.
+    let bwrap_dry_run = Command::new(bin)
+        .env("HOME", &home)
+        .current_dir(&target_dir)
+        .args(["--backend", "bwrap", "--dry-run", ".", "bash", "-c", "pwd"])
+        .output()
+        .unwrap();
+    assert!(
+        bwrap_dry_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&bwrap_dry_run.stderr)
+    );
+    let bwrap_stdout = String::from_utf8_lossy(&bwrap_dry_run.stdout);
+    assert!(bwrap_stdout.contains(&format!(
+        "--bind {} {}",
+        canonical_target.display(),
+        canonical_target.display()
+    )));
+    assert!(bwrap_stdout.contains(&format!("--chdir {}", canonical_target.display())));
+    assert!(bwrap_stdout.contains("-- /run/isolate-bin/bash -c pwd"));
+
+    // Explicit --config path does not auto-create a missing config file.
+    let missing_cfg = tmp.path().join("custom-missing.yaml");
+    let custom_cfg_out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["-c", missing_cfg.to_str().unwrap(), "--list"])
+        .output()
+        .unwrap();
+    assert!(!custom_cfg_out.status.success());
+    assert!(!missing_cfg.exists());
+
+    // Missing DIR or COMMAND fails cleanly.
+    let no_args = Command::new(bin).env("HOME", &home).output().unwrap();
+    assert!(!no_args.status.success());
+    let no_cmd = Command::new(bin)
+        .env("HOME", &home)
+        .arg(target_dir.to_str().unwrap())
+        .output()
+        .unwrap();
+    assert!(!no_cmd.status.success());
 }

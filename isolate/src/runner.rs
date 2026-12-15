@@ -49,6 +49,26 @@ impl HostContext {
             env_vars,
         })
     }
+
+    /// Sets the exposed working directory to `dir` after verifying it exists and is a directory.
+    pub fn with_workdir(mut self, dir: &Path) -> Result<Self> {
+        self.cwd = resolve_workdir(dir)?;
+        Ok(self)
+    }
+}
+
+/// Validates and canonicalizes the target working directory exposed inside the container.
+pub fn resolve_workdir(dir: &Path) -> Result<PathBuf> {
+    let canonical = fs::canonicalize(dir).with_context(|| {
+        format!(
+            "directory '{}' does not exist or is not accessible",
+            dir.display()
+        )
+    })?;
+    if !canonical.is_dir() {
+        bail!("'{}' is not a directory", dir.display());
+    }
+    Ok(canonical)
 }
 
 /// Resolved bind mount ready for container runtime argument generation.

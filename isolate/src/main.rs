@@ -1,10 +1,10 @@
 use anyhow::{bail, Result};
 use clap::{CommandFactory, Parser, Subcommand};
-use isolate::config::{default_config_path, load_config, BackendKind};
+use isolate::config::{default_config_path, ensure_default_config, load_config, BackendKind};
 use isolate::runner::{build_invocation, HostContext};
 use std::path::PathBuf;
 
-/// Run a configured command inside an isolated container limited to the current directory.
+/// Run a configured command inside an isolated container limited to a directory.
 #[derive(Debug, Parser)]
 #[command(name = "isolate", version, about, disable_help_subcommand = true)]
 pub struct Cli {
@@ -24,6 +24,10 @@ pub struct Cli {
     #[arg(short, long)]
     pub list: bool,
 
+    /// Directory to expose inside the container
+    #[arg(value_name = "DIR")]
+    pub dir: Option<PathBuf>,
+
     /// Command name followed by arguments passed verbatim to it
     #[command(subcommand)]
     pub command: Option<ExternalCommand>,
@@ -38,10 +42,16 @@ pub enum ExternalCommand {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     let ctx = HostContext::from_current_env()?;
-    let config_path = cli
-        .config
-        .unwrap_or_else(|| default_config_path(&ctx.home));
-    let config = load_config(&config_path)?;
+    let config = match cli.config {
+        Some(path) => load_config(&path)?,
+        None => {
+            let path = default_config_path(&ctx.home);
+            if ensure_default_config(&path)? {
+                eprintln!("Created default configuration at '{}'", path.display());
+            }
+            load_config(&path)?
+        }
+    };
 
     if cli.list {
         for (name, cmd) in &config.commands {
@@ -55,6 +65,11 @@ fn main() -> Result<()> {
         return Ok(());
     }
 
+    let Some(dir) = cli.dir else {
+        Cli::command().print_help()?;
+        println!();
+        bail!("missing DIR and COMMAND");
+    };
     let Some(ExternalCommand::Run(command_and_args)) = cli.command else {
         Cli::command().print_help()?;
         println!();
@@ -64,6 +79,7 @@ fn main() -> Result<()> {
         bail!("missing COMMAND");
     };
 
+    let ctx = ctx.with_workdir(&dir)?;
     let invocation = build_invocation(&config, cmd_name, user_args, cli.backend, &ctx)?;
 
     if cli.dry_run {
@@ -80,8 +96,9 @@ mod tests {
     use clap::error::ErrorKind;
 
     #[test]
-    fn parses_command_with_hyphenated_subcommand_args() {
-        let cli = Cli::try_parse_from(["isolate", "agy", "--help", "-p", "hello"]).unwrap();
+    fn parses_dir_and_command_with_hyphenated_subcommand_args() {
+        let cli = Cli::try_parse_from(["isolate", "/tmp/proj", "agy", "--help", "-p", "hello"]).unwrap();
+        assert_eq!(cli.dir, Some(PathBuf::from("/tmp/proj")));
         let Some(ExternalCommand::Run(args)) = cli.command else {
             panic!("expected external command");
         };
@@ -89,23 +106,36 @@ mod tests {
     }
 
     #[test]
-    fn parses_isolate_flags_before_command() {
+    fn parses_isolate_flags_before_dir_and_command() {
         let cli = Cli::try_parse_from([
             "isolate",
             "--dry-run",
             "--backend",
             "bwrap",
+            ".",
             "agy",
             "--version",
             "--dry-run",
+            "-c",
+            "foo",
         ])
         .unwrap();
         assert!(cli.dry_run);
+        assert!(cli.config.is_none());
         assert_eq!(cli.backend, Some(BackendKind::Bwrap));
+        assert_eq!(cli.dir, Some(PathBuf::from(".")));
         let Some(ExternalCommand::Run(args)) = cli.command else {
             panic!("expected external command");
         };
-        assert_eq!(args, vec!["agy", "--version", "--dry-run"]);
+        assert_eq!(args, vec!["agy", "--version", "--dry-run", "-c", "foo"]);
+    }
+
+    #[test]
+    fn parses_list_without_dir_or_command() {
+        let cli = Cli::try_parse_from(["isolate", "--list"]).unwrap();
+        assert!(cli.list);
+        assert!(cli.dir.is_none());
+        assert!(cli.command.is_none());
     }
 
     #[test]

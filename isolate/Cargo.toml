@@ -2,7 +2,7 @@
 name = "isolate"
 version = "0.1.0"
 edition = "2021"
-description = "Run configured commands inside an isolated container restricted to the current directory"
+description = "Run configured commands inside an isolated container restricted to a target directory"
 
 [dependencies]
 anyhow = "1"

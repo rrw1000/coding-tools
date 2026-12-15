@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 use std::env;
 use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 /// Container runtime backend used to isolate commands.
@@ -15,7 +16,7 @@ pub enum BackendKind {
     Bwrap,
 }
 
-/// How the current working directory is exposed inside the container.
+/// How the target working directory is exposed inside the container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkdirAccess {
@@ -180,9 +181,103 @@ impl Default for Config {
     }
 }
 
+/// Default YAML configuration written on first start when no config file exists.
+pub const DEFAULT_CONFIG_YAML: &str = r#"backend: docker
+
+docker:
+  image: ubuntu:24.04
+  cap_drop_all: true
+  no_new_privileges: true
+  read_only_rootfs: false
+
+bwrap:
+  share_net: true
+
+commands:
+  agy:
+    bin: ~/.local/bin/agy
+    workdir_access: read_write
+    mounts:
+      - source: ~/.gemini/antigravity-cli
+        target: ~/.gemini/antigravity-cli
+        readonly: false
+        create_if_missing: true
+      - source: ~/.config/antigravity
+        target: ~/.config/antigravity
+        readonly: false
+        create_if_missing: true
+      - source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        readonly: true
+        optional: true
+    passthrough_env:
+      - TERM
+      - COLORTERM
+      - LANG
+      - LC_ALL
+  bash:
+    bin: /bin/bash
+    workdir_access: read_write
+    mounts:
+      - source: ~/.gemini/antigravity-cli
+        target: ~/.gemini/antigravity-cli
+        readonly: false
+        create_if_missing: true
+      - source: ~/.config/antigravity
+        target: ~/.config/antigravity
+        readonly: false
+        create_if_missing: true
+      - source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        readonly: true
+        optional: true
+    passthrough_env:
+      - TERM
+      - COLORTERM
+      - LANG
+      - LC_ALL
+"#;
+
 /// Returns the default configuration file path (`~/.config/isolate/isolate.yaml`).
 pub fn default_config_path(home: &Path) -> PathBuf {
     home.join(".config").join("isolate").join("isolate.yaml")
+}
+
+/// Ensures a default configuration file exists at `path`, writing `DEFAULT_CONFIG_YAML`
+/// if `path` does not yet exist. Returns `true` if a new file was created.
+pub fn ensure_default_config(path: &Path) -> Result<bool> {
+    if path.exists() {
+        return Ok(false);
+    }
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create config directory '{}'", parent.display())
+            })?;
+        }
+    }
+    match fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+    {
+        Ok(mut file) => {
+            file.write_all(DEFAULT_CONFIG_YAML.as_bytes()).with_context(|| {
+                format!(
+                    "failed to write default isolate config at '{}'",
+                    path.display()
+                )
+            })?;
+            Ok(true)
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e) => Err(e).with_context(|| {
+            format!(
+                "failed to create default isolate config at '{}'",
+                path.display()
+            )
+        }),
+    }
 }
 
 /// Loads and parses the YAML configuration from `path`.
