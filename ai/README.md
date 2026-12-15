@@ -23,7 +23,7 @@ Example / default configuration:
 backend: docker
 
 docker:
-  image: ubuntu:24.04
+  image: ubuntu:26.04
   cap_drop_all: true
   no_new_privileges: true
   read_only_rootfs: false
@@ -84,6 +84,7 @@ ai isolate . agy [ARGS...]
 ai isolate /path/to/project bash [ARGS...]
 ai isolate --list
 ai isolate --dry-run . agy --help
+ai isolate --ubuntu 24.04 --dry-run . bash
 ai isolate --backend bwrap --dry-run . agy
 ```
 

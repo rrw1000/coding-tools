@@ -1,5 +1,7 @@
-use ai::isolate::config::{default_config_path, ensure_default_config, load_config, BackendKind};
-use ai::isolate::runner::{build_invocation, HostContext};
+use ai::isolate::config::{
+    default_config_path, ensure_default_config, load_config, ubuntu_image, BackendKind,
+};
+use ai::isolate::runner::{build_invocation, HostContext, InvocationOverrides};
 use anyhow::{bail, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::path::PathBuf;
@@ -28,6 +30,10 @@ pub struct IsolateArgs {
     /// Override the container backend (docker or bwrap)
     #[arg(long, value_enum)]
     pub backend: Option<BackendKind>,
+
+    /// Ubuntu image version for the Docker backend (default: 26.04)
+    #[arg(long, value_name = "VERSION")]
+    pub ubuntu: Option<String>,
 
     /// Print the container command that would be executed without running it
     #[arg(long)]
@@ -102,7 +108,11 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     };
 
     let ctx = ctx.with_workdir(&dir)?;
-    let invocation = build_invocation(&config, cmd_name, user_args, args.backend, &ctx)?;
+    let overrides = InvocationOverrides {
+        backend: args.backend,
+        docker_image: args.ubuntu.as_deref().map(ubuntu_image).transpose()?,
+    };
+    let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
 
     if args.dry_run {
         println!("{}", invocation.format_shell_command());
@@ -152,10 +162,14 @@ mod tests {
             "--dry-run",
             "--backend",
             "bwrap",
+            "--ubuntu",
+            "24.04",
             ".",
             "agy",
             "--version",
             "--dry-run",
+            "--ubuntu",
+            "22.04",
             "-c",
             "foo",
         ])
@@ -164,11 +178,15 @@ mod tests {
         assert!(iso.dry_run);
         assert!(iso.config.is_none());
         assert_eq!(iso.backend, Some(BackendKind::Bwrap));
+        assert_eq!(iso.ubuntu.as_deref(), Some("24.04"));
         assert_eq!(iso.dir, Some(PathBuf::from(".")));
         let Some(ExternalCommand::Run(args)) = iso.command else {
             panic!("expected external command");
         };
-        assert_eq!(args, vec!["agy", "--version", "--dry-run", "-c", "foo"]);
+        assert_eq!(
+            args,
+            vec!["agy", "--version", "--dry-run", "--ubuntu", "22.04", "-c", "foo"]
+        );
     }
 
     #[test]

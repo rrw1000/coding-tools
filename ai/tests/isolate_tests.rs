@@ -1,8 +1,8 @@
 use ai::isolate::config::{
     default_config_path, ensure_default_config, expand_env_template, expand_tilde, load_config,
-    resolve_host_binary, BackendKind, Config, DEFAULT_CONFIG_YAML,
+    resolve_host_binary, ubuntu_image, BackendKind, Config, DockerConfig, DEFAULT_CONFIG_YAML,
 };
-use ai::isolate::runner::{build_invocation, resolve_workdir, HostContext};
+use ai::isolate::runner::{build_invocation, resolve_workdir, HostContext, InvocationOverrides};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -146,7 +146,7 @@ commands:
         &cfg,
         "agy",
         &["-p".to_string(), "hello world".to_string()],
-        None,
+        &InvocationOverrides::default(),
         &ctx,
     )
     .unwrap();
@@ -209,12 +209,24 @@ commands:
 "#;
     let cfg: Config = serde_yaml::from_str(yaml).unwrap();
 
-    let docker_inv = build_invocation(&cfg, "agy", &[], None, &ctx).unwrap();
+    let docker_inv =
+        build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &ctx).unwrap();
     assert!(!docker_inv.args.contains(&"-t".to_string()));
+    assert!(docker_inv.args.contains(&"ubuntu:26.04".to_string()));
     let ro_cwd = format!("{}:{}:ro", ctx.cwd.display(), ctx.cwd.display());
     assert!(docker_inv.args.windows(2).any(|w| w == ["-v", &ro_cwd]));
 
-    let bwrap_inv = build_invocation(&cfg, "agy", &["--help".to_string()], Some(BackendKind::Bwrap), &ctx).unwrap();
+    let bwrap_inv = build_invocation(
+        &cfg,
+        "agy",
+        &["--help".to_string()],
+        &InvocationOverrides {
+            backend: Some(BackendKind::Bwrap),
+            docker_image: None,
+        },
+        &ctx,
+    )
+    .unwrap();
     assert_eq!(bwrap_inv.program, "bwrap");
     assert!(bwrap_inv.args.contains(&"--unshare-net".to_string()));
     assert!(bwrap_inv
@@ -252,10 +264,12 @@ commands:
 "#;
     let cfg: Config = serde_yaml::from_str(yaml).unwrap();
 
-    let unknown = build_invocation(&cfg, "bash", &[], None, &ctx).unwrap_err();
+    let unknown =
+        build_invocation(&cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap_err();
     assert!(unknown.to_string().contains("available: agy"));
 
-    let missing_mount = build_invocation(&cfg, "agy", &[], None, &ctx).unwrap_err();
+    let missing_mount =
+        build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &ctx).unwrap_err();
     assert!(missing_mount.to_string().contains("does not exist"));
 }
 
@@ -283,7 +297,7 @@ commands:
       - TERM
 "#;
     let cfg: Config = serde_yaml::from_str(yaml).unwrap();
-    let inv = build_invocation(&cfg, "bash", &[], None, &ctx).unwrap();
+    let inv = build_invocation(&cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap();
 
     assert_eq!(inv.program, "docker");
     assert!(inv.args.contains(&"-t".to_string()));
@@ -298,12 +312,55 @@ commands:
 
 #[test]
 fn default_config_yaml_parses_with_expected_defaults() {
+    assert_eq!(DockerConfig::default().image, "ubuntu:26.04");
+
     let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
     assert_eq!(cfg.backend, BackendKind::Docker);
-    assert_eq!(cfg.docker.image, "ubuntu:24.04");
+    assert_eq!(cfg.docker.image, "ubuntu:26.04");
     assert!(cfg.bwrap.share_net);
     assert!(cfg.commands.contains_key("agy"));
     assert!(cfg.commands.contains_key("bash"));
+}
+
+#[test]
+fn ubuntu_version_formatting_and_docker_image_override() {
+    assert_eq!(ubuntu_image("26.04").unwrap(), "ubuntu:26.04");
+    assert_eq!(ubuntu_image("24.04").unwrap(), "ubuntu:24.04");
+    assert_eq!(ubuntu_image("ubuntu:22.04").unwrap(), "ubuntu:22.04");
+    assert!(ubuntu_image("").is_err());
+    assert!(ubuntu_image("   ").is_err());
+    assert!(ubuntu_image("ubuntu:").is_err());
+
+    let tmp = TempDir::new("ubuntu-override");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+docker:
+  image: ubuntu:22.04
+commands:
+  agy:
+    bin: ~/.local/bin/agy
+    docker:
+      image: ubuntu:24.04
+"#,
+    )
+    .unwrap();
+
+    let inv = build_invocation(
+        &cfg,
+        "agy",
+        &[],
+        &InvocationOverrides {
+            backend: None,
+            docker_image: Some(ubuntu_image("26.04").unwrap()),
+        },
+        &ctx,
+    )
+    .unwrap();
+    assert!(inv
+        .args
+        .ends_with(&["ubuntu:26.04".to_string(), "/usr/local/bin/agy".to_string()]));
 }
 
 #[test]
@@ -354,7 +411,14 @@ commands:
 "#,
     )
     .unwrap();
-    let inv = build_invocation(&cfg, "agy", &[], None, &updated_ctx).unwrap();
+    let inv = build_invocation(
+        &cfg,
+        "agy",
+        &[],
+        &InvocationOverrides::default(),
+        &updated_ctx,
+    )
+    .unwrap();
     let dir_mount = format!("{}:{}", resolved.display(), resolved.display());
     assert!(inv.args.windows(2).any(|w| w == ["-v", &dir_mount]));
     assert!(inv
@@ -362,8 +426,17 @@ commands:
         .windows(2)
         .any(|w| w == ["-w", &resolved.display().to_string()]));
 
-    let bwrap_inv =
-        build_invocation(&cfg, "agy", &[], Some(BackendKind::Bwrap), &updated_ctx).unwrap();
+    let bwrap_inv = build_invocation(
+        &cfg,
+        "agy",
+        &[],
+        &InvocationOverrides {
+            backend: Some(BackendKind::Bwrap),
+            docker_image: None,
+        },
+        &updated_ctx,
+    )
+    .unwrap();
     let resolved_str = resolved.display().to_string();
     assert!(bwrap_inv
         .args
@@ -437,7 +510,28 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     );
     assert!(dry_stdout.contains(&expected_mount));
     assert!(dry_stdout.contains(&format!("-w {}", canonical_target.display())));
-    assert!(dry_stdout.contains("/usr/local/bin/bash -c 'echo hi'"));
+    assert!(dry_stdout.contains("ubuntu:26.04 /usr/local/bin/bash -c 'echo hi'"));
+
+    // `--ubuntu` overrides the Docker image tag.
+    let ubuntu_dry_run = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "isolate",
+            "--ubuntu",
+            "24.04",
+            "--dry-run",
+            target_dir.to_str().unwrap(),
+            "bash",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ubuntu_dry_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ubuntu_dry_run.stderr)
+    );
+    assert!(String::from_utf8_lossy(&ubuntu_dry_run.stdout)
+        .contains("ubuntu:24.04 /usr/local/bin/bash"));
 
     // Missing or invalid directory fails cleanly.
     let bad_dir = Command::new(bin)

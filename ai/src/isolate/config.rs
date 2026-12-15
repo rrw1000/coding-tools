@@ -38,10 +38,29 @@ pub struct DockerConfig {
     pub extra_args: Vec<String>,
 }
 
+/// Default Ubuntu image tag used when no Docker image is configured.
+pub const DEFAULT_UBUNTU_VERSION: &str = "26.04";
+
+/// Formats an Ubuntu Docker image reference from a version/tag (e.g. `"26.04"` -> `"ubuntu:26.04"`).
+pub fn ubuntu_image(version: &str) -> Result<String> {
+    let trimmed = version.trim();
+    if trimmed.is_empty() {
+        anyhow::bail!("Ubuntu version cannot be empty");
+    }
+    if let Some(tag) = trimmed.strip_prefix("ubuntu:") {
+        if tag.is_empty() {
+            anyhow::bail!("Ubuntu version cannot be empty");
+        }
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("ubuntu:{trimmed}"))
+    }
+}
+
 impl Default for DockerConfig {
     fn default() -> Self {
         Self {
-            image: "ubuntu:24.04".to_string(),
+            image: format!("ubuntu:{DEFAULT_UBUNTU_VERSION}"),
             network: None,
             cap_drop_all: true,
             no_new_privileges: true,
@@ -185,7 +204,7 @@ impl Default for Config {
 pub const DEFAULT_CONFIG_YAML: &str = r#"backend: docker
 
 docker:
-  image: ubuntu:24.04
+  image: ubuntu:26.04
   cap_drop_all: true
   no_new_privileges: true
   read_only_rootfs: false

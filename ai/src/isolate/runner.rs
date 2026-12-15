@@ -116,12 +116,19 @@ impl Invocation {
     }
 }
 
+/// Per-invocation CLI overrides applied on top of YAML configuration.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct InvocationOverrides {
+    pub backend: Option<BackendKind>,
+    pub docker_image: Option<String>,
+}
+
 /// Builds the container `Invocation` for `cmd_name` with `user_args`.
 pub fn build_invocation(
     config: &Config,
     cmd_name: &str,
     user_args: &[String],
-    backend_override: Option<BackendKind>,
+    overrides: &InvocationOverrides,
     ctx: &HostContext,
 ) -> Result<Invocation> {
     let cmd_cfg = config.commands.get(cmd_name).with_context(|| {
@@ -140,7 +147,10 @@ pub fn build_invocation(
         }
     })?;
 
-    let backend = backend_override.or(cmd_cfg.backend).unwrap_or(config.backend);
+    let backend = overrides
+        .backend
+        .or(cmd_cfg.backend)
+        .unwrap_or(config.backend);
     let host_bin = resolve_host_binary(&cmd_cfg.bin, &ctx.home, ctx.path_env.as_deref())?;
     let container_bin = cmd_cfg.container_bin.clone().unwrap_or_else(|| match backend {
         BackendKind::Docker => format!("/usr/local/bin/{}", cmd_name),
@@ -157,6 +167,7 @@ pub fn build_invocation(
         BackendKind::Docker => build_docker_invocation(
             config,
             cmd_cfg,
+            overrides.docker_image.as_deref(),
             &host_bin,
             &container_bin,
             &mounts,
@@ -239,6 +250,7 @@ fn resolve_env(cmd_cfg: &CommandConfig, ctx: &HostContext) -> BTreeMap<String, S
 fn build_docker_invocation(
     config: &Config,
     cmd_cfg: &CommandConfig,
+    docker_image_override: Option<&str>,
     host_bin: &Path,
     container_bin: &str,
     mounts: &[ResolvedMount],
@@ -247,7 +259,10 @@ fn build_docker_invocation(
     command_args: &[String],
     ctx: &HostContext,
 ) -> Result<Invocation> {
-    let docker_cfg = config.docker.with_overrides(cmd_cfg.docker.as_ref());
+    let mut docker_cfg = config.docker.with_overrides(cmd_cfg.docker.as_ref());
+    if let Some(image) = docker_image_override {
+        docker_cfg.image = image.to_string();
+    }
     let mut args = vec!["run".to_string(), "--rm".to_string(), "-i".to_string()];
 
     if ctx.is_tty {
