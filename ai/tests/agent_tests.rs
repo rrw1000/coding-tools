@@ -4,12 +4,14 @@ use ai::agent::git::{
 };
 use ai::agent::{
     build_agent_command_args, build_first_invocation, parse_iteration_status, run_agent_loop,
-    validate_agent_command, AgentOptions, IterationStatus,
+    run_agent_loop_with_log, validate_agent_command, AgentOptions, IterationStatus,
 };
 use ai::isolate::config::{
     default_config_path, ubuntu_image, BackendKind, Config, DEFAULT_CONFIG_YAML,
 };
-use ai::isolate::runner::{build_invocation, HostContext, InvocationOverrides, RunOutput};
+use ai::isolate::runner::{
+    build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
+};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
@@ -720,4 +722,145 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
         .output()
         .unwrap();
     assert!(!empty_prompt.status.success());
+}
+
+#[test]
+fn outputs_detailed_per_iteration_activity_log() {
+    let tmp = TempDir::new("iter-log");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+
+    let opts = AgentOptions {
+        command: "agy".to_string(),
+        prompt: "add core logic and verify tests".to_string(),
+        max_iterations: 5,
+        overrides: InvocationOverrides::default(),
+    };
+
+    let inspector = SequenceInspector::new(vec![
+        // Initial clean snapshot
+        WorktreeSnapshot {
+            is_git_repo: true,
+            git_dir: Some(ctx.cwd.join(".git")),
+            head: Some("abc123".to_string()),
+            status_short: String::new(),
+            diff_stat: String::new(),
+        },
+        // After iteration 1: modified src/lib.rs
+        WorktreeSnapshot {
+            is_git_repo: true,
+            git_dir: Some(ctx.cwd.join(".git")),
+            head: Some("abc123".to_string()),
+            status_short: " M src/lib.rs".to_string(),
+            diff_stat: " src/lib.rs | 8 ++++++++\n 1 file changed, 8 insertions(+)".to_string(),
+        },
+        // After iteration 2: same working tree (verification only)
+        WorktreeSnapshot {
+            is_git_repo: true,
+            git_dir: Some(ctx.cwd.join(".git")),
+            head: Some("abc123".to_string()),
+            status_short: " M src/lib.rs".to_string(),
+            diff_stat: " src/lib.rs | 8 ++++++++\n 1 file changed, 8 insertions(+)".to_string(),
+        },
+    ]);
+
+    let mut log_buf: Vec<u8> = Vec::new();
+    let mut call_num = 0usize;
+
+    let result = run_agent_loop_with_log(
+        &cfg,
+        &opts,
+        &ctx,
+        &inspector,
+        &mut log_buf,
+        |_inv, on_line| {
+            call_num += 1;
+            let stdout = match call_num {
+                1 => concat!(
+                    "Inspecting src/lib.rs...\n",
+                    "Edited src/lib.rs to add core logic.\n",
+                    "<ai_agent_status>\n",
+                    "<done>false</done>\n",
+                    "<summary>Added core logic in src/lib.rs</summary>\n",
+                    "<next_steps>Run tests and verify edge cases</next_steps>\n",
+                    "<commit_message></commit_message>\n",
+                    "</ai_agent_status>\n",
+                ),
+                2 => concat!(
+                    "Running unit tests...\n",
+                    "All unit tests passed.\n",
+                    "<ai_agent_status>\n",
+                    "<done>true</done>\n",
+                    "<summary>Verified tests pass with the new core logic</summary>\n",
+                    "<next_steps></next_steps>\n",
+                    "<commit_message>feat: add core logic\n\nImplement core logic in src/lib.rs.</commit_message>\n",
+                    "</ai_agent_status>\n",
+                ),
+                _ => panic!("unexpected iteration"),
+            };
+
+            for line in stdout.lines() {
+                on_line(line);
+            }
+            Ok(RunOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: stdout.to_string(),
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(result.iterations_run, 2);
+
+    let log_text = String::from_utf8(log_buf).unwrap();
+    assert!(log_text.contains("[ai agent] Starting autonomous run"));
+    assert!(log_text.contains("command: agy"));
+    assert!(log_text.contains("prompt: add core logic and verify tests"));
+
+    // Iteration 1 entries
+    assert!(log_text.contains("=== Iteration 1/5 ==="));
+    assert!(log_text.contains("focus: Initial task execution"));
+    assert!(log_text.contains("[iter 1] Inspecting src/lib.rs..."));
+    assert!(log_text.contains("[iter 1] Edited src/lib.rs to add core logic."));
+    assert!(!log_text.contains("[iter 1] <ai_agent_status>"));
+    assert!(!log_text.contains("[iter 1] <done>false</done>"));
+    assert!(log_text.contains("what the agent did: Added core logic in src/lib.rs"));
+    assert!(log_text.contains("working tree changes:"));
+    assert!(log_text.contains("M src/lib.rs"));
+    assert!(log_text.contains("diff summary: 1 file changed, 8 insertions(+)"));
+    assert!(log_text.contains("status: continuing"));
+    assert!(log_text.contains("next steps: Run tests and verify edge cases"));
+
+    // Iteration 2 entries
+    assert!(log_text.contains("=== Iteration 2/5 ==="));
+    assert!(log_text.contains("focus: Run tests and verify edge cases"));
+    assert!(log_text.contains("[iter 2] Running unit tests..."));
+    assert!(log_text.contains("[iter 2] All unit tests passed."));
+    assert!(log_text.contains("what the agent did: Verified tests pass with the new core logic"));
+    assert!(log_text.contains("working tree: no new changes detected in this iteration"));
+    assert!(log_text.contains("status: complete"));
+    assert!(log_text.contains("commit subject: feat: add core logic"));
+}
+
+#[test]
+fn invocation_streams_stdout_lines_live_while_capturing_full_output() {
+    let inv = Invocation {
+        program: "/bin/sh".to_string(),
+        args: vec![
+            "-c".to_string(),
+            "printf 'alpha\\nbeta\\ngamma\\n'".to_string(),
+        ],
+        create_dirs: Vec::new(),
+    };
+
+    let mut streamed = Vec::new();
+    let out = inv
+        .run_capturing_stdout_with_line_cb(|line| streamed.push(line.to_string()))
+        .unwrap();
+
+    assert!(out.success);
+    assert_eq!(out.exit_code, Some(0));
+    assert_eq!(streamed, vec!["alpha", "beta", "gamma"]);
+    assert_eq!(out.stdout, "alpha\nbeta\ngamma\n");
 }

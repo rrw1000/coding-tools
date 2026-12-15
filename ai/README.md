@@ -113,6 +113,7 @@ ai agent /path/to/project agy "Fix the login redirect bug"
 ai agent --max-iterations 5 . agy "Refactor runner error handling"
 ai agent --dry-run . agy "Add a README"
 ai agent --no-prompt . agy "Update dependencies"
+ai agent --log-file /tmp/agent.log . agy "Investigate flaky test"
 ai agent --ubuntu 24.04 . agy "Fix clippy warnings"
 ai agent --backend bwrap . agy "Improve CLI help text"
 ```
@@ -121,5 +122,6 @@ ai agent --backend bwrap . agy "Improve CLI help text"
 
 1. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s exact container isolation (tmpfs `$HOME`, staged config copies, `<CWD>` mount, `--ubuntu`, `--backend`, `--config`).
 2. Invokes `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) in a loop up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and the previous iteration's summary/next steps into each subsequent iteration.
-3. Instructs the agent not to commit or push, leaving a single cohesive change in the working tree and emitting a structured `<ai_agent_status>` block with `<done>true</done>` and `<commit_message>...</commit_message>`.
-4. On completion, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<CWD>`. Declining leaves the change in the working tree along with the exact `git commit -F` command.
+3. Outputs a live per-iteration activity log to `stderr` (and optionally to `--log-file <PATH>`) showing each iteration's focus, streamed agent narrative output, elapsed time, what the agent did, working-tree changes, and next steps.
+4. Instructs the agent not to commit or push, leaving a single cohesive change in the working tree and emitting a structured `<ai_agent_status>` block with `<done>true</done>` and `<commit_message>...</commit_message>`.
+5. On completion, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<CWD>`. Declining leaves the change in the working tree along with the exact `git commit -F` command.

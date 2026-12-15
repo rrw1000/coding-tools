@@ -7,6 +7,8 @@ use crate::isolate::runner::{
 };
 use anyhow::{bail, Result};
 use serde::Deserialize;
+use std::io::{self, Write};
+use std::time::Instant;
 
 /// Default maximum number of autonomous iterations before stopping.
 pub const DEFAULT_MAX_ITERATIONS: usize = 10;
@@ -182,7 +184,7 @@ pub fn build_iteration_prompt(pctx: &IterationPromptContext<'_>) -> String {
          <ai_agent_status>\n\
          <done>true or false</done>\n\
          <summary>\n\
-         Concise summary of what was accomplished in this iteration.\n\
+         Concise log of what you did in this iteration (files inspected/edited, commands or checks run, and key findings).\n\
          </summary>\n\
          <next_steps>\n\
          Concrete remaining work for the next iteration (leave empty if done is true).\n\
@@ -340,6 +342,9 @@ pub fn build_first_invocation(
 
 /// Runs the autonomous agent loop, invoking the isolated container repeatedly until the agent
 /// reports completion with a commit message or `max_iterations` is exhausted.
+///
+/// Iteration logs are written to `stderr`. Use [`run_agent_loop_with_log`] to capture or tee logs
+/// and stream live agent output lines.
 pub fn run_agent_loop<F>(
     config: &Config,
     opts: &AgentOptions,
@@ -350,24 +355,57 @@ pub fn run_agent_loop<F>(
 where
     F: FnMut(&Invocation) -> Result<RunOutput>,
 {
+    let mut stderr = io::stderr();
+    run_agent_loop_with_log(
+        config,
+        opts,
+        ctx,
+        inspector,
+        &mut stderr,
+        |inv, _on_line| runner(inv),
+    )
+}
+
+/// Runs the autonomous agent loop while writing a detailed per-iteration activity log to `log`.
+///
+/// The `runner` receives a live `on_line` callback for streaming stdout lines as the container
+/// runs. Any lines outside `<ai_agent_status>...</ai_agent_status>` are logged in real time.
+pub fn run_agent_loop_with_log<F>(
+    config: &Config,
+    opts: &AgentOptions,
+    ctx: &HostContext,
+    inspector: &dyn WorktreeInspector,
+    log: &mut dyn Write,
+    mut runner: F,
+) -> Result<AgentRunResult>
+where
+    F: FnMut(&Invocation, &mut dyn FnMut(&str)) -> Result<RunOutput>,
+{
     validate_agent_options(opts)?;
 
     let mut container_ctx = ctx.clone();
     container_ctx.is_tty = false;
 
-    let initial_worktree = inspector.snapshot(&container_ctx.cwd);
-    let initial_head = initial_worktree.head.clone();
-    let initially_dirty = initial_worktree.has_changes();
+    let mut current_worktree = inspector.snapshot(&container_ctx.cwd);
+    let initial_head = current_worktree.head.clone();
+    let initially_dirty = current_worktree.has_changes();
 
-    eprintln!(
-        "[ai agent] Starting autonomous run in '{}' using '{}' (max {} iterations)",
-        container_ctx.cwd.display(),
-        opts.command,
-        opts.max_iterations
+    let _ = writeln!(log, "[ai agent] Starting autonomous run");
+    let _ = writeln!(log, "[ai agent]   workdir: {}", container_ctx.cwd.display());
+    let _ = writeln!(log, "[ai agent]   command: {}", opts.command);
+    let _ = writeln!(log, "[ai agent]   max_iterations: {}", opts.max_iterations);
+    let _ = writeln!(
+        log,
+        "[ai agent]   prompt: {}",
+        single_line_preview(opts.prompt.trim(), 200)
     );
     if initially_dirty {
-        eprintln!("[ai agent] Warning: working tree already has uncommitted changes");
+        let _ = writeln!(
+            log,
+            "[ai agent]   warning: working tree already has uncommitted changes"
+        );
     }
+    let _ = log.flush();
 
     let mut history = Vec::new();
     let mut previous_summary: Option<String> = None;
@@ -375,12 +413,6 @@ where
     let mut feedback_note: Option<String> = None;
 
     for iteration in 1..=opts.max_iterations {
-        let worktree = if iteration == 1 {
-            initial_worktree.clone()
-        } else {
-            inspector.snapshot(&container_ctx.cwd)
-        };
-
         let iter_prompt = build_iteration_prompt(&IterationPromptContext {
             user_prompt: &opts.prompt,
             iteration,
@@ -388,7 +420,7 @@ where
             previous_summary: previous_summary.as_deref(),
             previous_next_steps: previous_next_steps.as_deref(),
             feedback_note: feedback_note.as_deref(),
-            worktree: &worktree,
+            worktree: &current_worktree,
         });
 
         let cmd_args = build_agent_command_args(&opts.command, &iter_prompt)?;
@@ -400,16 +432,50 @@ where
             &container_ctx,
         )?;
 
-        eprintln!(
-            "[ai agent] Iteration {}/{}...",
+        let focus = if iteration == 1 {
+            "Initial task execution".to_string()
+        } else if let Some(note) = feedback_note.as_deref() {
+            single_line_preview(note, 200)
+        } else if let Some(next) = previous_next_steps.as_deref() {
+            single_line_preview(next, 200)
+        } else {
+            "Continuing from previous iteration".to_string()
+        };
+
+        let _ = writeln!(
+            log,
+            "\n[ai agent] === Iteration {}/{} ===",
             iteration, opts.max_iterations
         );
-        let run_out = runner(&invocation)?;
+        let _ = writeln!(log, "[ai agent]   focus: {focus}");
+        let _ = log.flush();
+
+        let started_at = Instant::now();
+        let mut streamed_any_line = false;
+        let mut status_filter = StatusBlockLineFilter::new();
+        let run_out = {
+            let mut on_line = |line: &str| {
+                streamed_any_line = true;
+                if let Some(visible) = status_filter.filter_line(line) {
+                    let _ = writeln!(log, "[ai agent]   [iter {iteration}] {visible}");
+                    let _ = log.flush();
+                }
+            };
+            runner(&invocation, &mut on_line)?
+        };
+        let elapsed_secs = started_at.elapsed().as_secs_f64();
+
         if !run_out.success {
             let code_desc = match run_out.exit_code {
                 Some(code) => format!("exit code {code}"),
                 None => "terminated by signal".to_string(),
             };
+            let _ = writeln!(
+                log,
+                "[ai agent]   status: failed ({code_desc}) after {elapsed_secs:.1}s"
+            );
+            let _ = log.flush();
+
             let snippet = truncate_utf8(run_out.stdout.trim(), 512);
             if snippet.is_empty() {
                 bail!(
@@ -429,6 +495,18 @@ where
             }
         }
 
+        // If the runner did not invoke the live line callback (e.g. buffered runner in tests),
+        // log any visible agent narrative lines outside <ai_agent_status> now.
+        if !streamed_any_line {
+            let mut replay_filter = StatusBlockLineFilter::new();
+            for line in run_out.stdout.lines() {
+                if let Some(visible) = replay_filter.filter_line(line) {
+                    let _ = writeln!(log, "[ai agent]   [iter {iteration}] {visible}");
+                }
+            }
+        }
+
+        let after_worktree = inspector.snapshot(&container_ctx.cwd);
         let parsed = parse_iteration_status(&run_out.stdout);
         history.push(IterationRecord {
             iteration,
@@ -436,31 +514,38 @@ where
             raw_stdout: run_out.stdout.clone(),
         });
 
+        let _ = writeln!(log, "[ai agent]   duration: {elapsed_secs:.1}s");
+
         match parsed {
             Some(status) if status.done => {
+                log_multiline_field(log, "what the agent did", &status.summary);
+                log_worktree_progress(log, &current_worktree, &after_worktree);
+
                 if let Some(commit_message) = status.commit_message {
-                    eprintln!(
-                        "[ai agent] Iteration {}/{} complete.",
-                        iteration, opts.max_iterations
-                    );
-                    let final_worktree = inspector.snapshot(&container_ctx.cwd);
+                    let subject = commit_message.lines().next().unwrap_or("");
+                    let _ = writeln!(log, "[ai agent]   status: complete");
+                    let _ = writeln!(log, "[ai agent]   commit subject: {subject}");
+                    let _ = log.flush();
+
                     let head_moved =
-                        initial_head.is_some() && final_worktree.head != initial_head;
+                        initial_head.is_some() && after_worktree.head != initial_head;
                     return Ok(AgentRunResult {
                         iterations_run: iteration,
                         summary: status.summary,
                         commit_message,
                         initially_dirty,
                         head_moved,
-                        final_worktree,
+                        final_worktree: after_worktree,
                         history,
                     });
                 }
 
-                eprintln!(
-                    "[ai agent] Iteration {}/{}: agent reported done without a commit message; requesting commit message.",
-                    iteration, opts.max_iterations
+                let _ = writeln!(
+                    log,
+                    "[ai agent]   status: incomplete (done reported without a commit message; requesting commit message)"
                 );
+                let _ = log.flush();
+
                 previous_summary = non_empty_multiline(&status.summary);
                 previous_next_steps = None;
                 feedback_note = Some(
@@ -468,20 +553,26 @@ where
                 );
             }
             Some(status) => {
-                let first_line = status.summary.lines().next().unwrap_or("in progress");
-                eprintln!(
-                    "[ai agent] Iteration {}/{} incomplete: {}",
-                    iteration, opts.max_iterations, first_line
-                );
+                log_multiline_field(log, "what the agent did", &status.summary);
+                log_worktree_progress(log, &current_worktree, &after_worktree);
+                let _ = writeln!(log, "[ai agent]   status: continuing");
+                if let Some(next) = &status.next_steps {
+                    log_multiline_field(log, "next steps", next);
+                }
+                let _ = log.flush();
+
                 previous_summary = non_empty_multiline(&status.summary);
                 previous_next_steps = status.next_steps;
                 feedback_note = None;
             }
             None => {
-                eprintln!(
-                    "[ai agent] Iteration {}/{}: no <ai_agent_status> block found; continuing.",
-                    iteration, opts.max_iterations
+                log_worktree_progress(log, &current_worktree, &after_worktree);
+                let _ = writeln!(
+                    log,
+                    "[ai agent]   status: continuing (no <ai_agent_status> block found; reminding agent)"
                 );
+                let _ = log.flush();
+
                 previous_summary = non_empty_multiline(&truncate_utf8(
                     run_out.stdout.trim(),
                     MAX_CONTEXT_SECTION_BYTES,
@@ -492,14 +583,134 @@ where
                 );
             }
         }
+
+        current_worktree = after_worktree;
     }
 
     let last_detail = previous_next_steps
         .or(previous_summary)
         .unwrap_or_else(|| "no status summary reported".to_string());
+    let _ = writeln!(
+        log,
+        "\n[ai agent] Stopped: reached max iterations ({}) without completion.",
+        opts.max_iterations
+    );
+    let _ = log.flush();
     bail!(
         "agent did not complete the task within {} iterations (last status: {}). Any partial changes remain in the working tree.",
         opts.max_iterations,
         last_detail
     )
+}
+
+struct StatusBlockLineFilter {
+    in_block: bool,
+}
+
+impl StatusBlockLineFilter {
+    fn new() -> Self {
+        Self { in_block: false }
+    }
+
+    fn filter_line(&mut self, line: &str) -> Option<String> {
+        let mut rest = line;
+        let mut visible = String::new();
+
+        loop {
+            if self.in_block {
+                if let Some(close_idx) = rest.find(STATUS_CLOSE_TAG) {
+                    self.in_block = false;
+                    rest = &rest[close_idx + STATUS_CLOSE_TAG.len()..];
+                } else {
+                    break;
+                }
+            } else if let Some(open_idx) = rest.find(STATUS_OPEN_TAG) {
+                visible.push_str(&rest[..open_idx]);
+                self.in_block = true;
+                rest = &rest[open_idx + STATUS_OPEN_TAG.len()..];
+            } else {
+                visible.push_str(rest);
+                break;
+            }
+        }
+
+        let trimmed = visible.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+}
+
+fn single_line_preview(raw: &str, max_bytes: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.len() <= max_bytes {
+        return collapsed;
+    }
+    let mut end = 0;
+    for (idx, ch) in collapsed.char_indices() {
+        if idx + ch.len_utf8() > max_bytes {
+            break;
+        }
+        end = idx + ch.len_utf8();
+    }
+    format!("{}...", &collapsed[..end])
+}
+
+fn log_multiline_field(log: &mut dyn Write, label: &str, content: &str) {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lines: Vec<&str> = trimmed.lines().collect();
+    if lines.len() == 1 {
+        let _ = writeln!(log, "[ai agent]   {label}: {}", lines[0]);
+    } else {
+        let _ = writeln!(log, "[ai agent]   {label}:");
+        for line in lines {
+            let _ = writeln!(log, "[ai agent]     {line}");
+        }
+    }
+}
+
+fn log_worktree_progress(
+    log: &mut dyn Write,
+    before: &WorktreeSnapshot,
+    after: &WorktreeSnapshot,
+) {
+    if !after.is_git_repo {
+        return;
+    }
+    if !after.has_changes() {
+        let _ = writeln!(log, "[ai agent]   working tree: clean");
+        return;
+    }
+    if before.status_short == after.status_short && before.diff_stat == after.diff_stat {
+        let _ = writeln!(
+            log,
+            "[ai agent]   working tree: no new changes detected in this iteration"
+        );
+        return;
+    }
+    let _ = writeln!(log, "[ai agent]   working tree changes:");
+    for line in after.status_short.lines().take(20) {
+        let _ = writeln!(log, "[ai agent]     {line}");
+    }
+    let total_lines = after.status_short.lines().count();
+    if total_lines > 20 {
+        let _ = writeln!(
+            log,
+            "[ai agent]     ... ({} more entries)",
+            total_lines - 20
+        );
+    }
+    if !after.diff_stat.is_empty() {
+        if let Some(summary_line) = after.diff_stat.lines().last() {
+            let trimmed = summary_line.trim();
+            if !trimmed.is_empty() {
+                let _ = writeln!(log, "[ai agent]   diff summary: {trimmed}");
+            }
+        }
+    }
 }

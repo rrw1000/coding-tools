@@ -6,7 +6,7 @@ use anyhow::{bail, Context, Result};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
-use std::io::IsTerminal;
+use std::io::{BufRead, BufReader, IsTerminal};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -127,9 +127,19 @@ impl Invocation {
     /// Runs the container invocation as a child process with stdin closed, stderr inherited
     /// (for live progress/diagnostics), and stdout captured.
     pub fn run_capturing_stdout(&self) -> Result<RunOutput> {
+        self.run_capturing_stdout_with_line_cb(|_| {})
+    }
+
+    /// Runs the container invocation as a child process with stdin closed, stderr inherited
+    /// (for live progress/diagnostics), and stdout captured while streaming each completed line
+    /// to `on_line`.
+    pub fn run_capturing_stdout_with_line_cb<F>(&self, mut on_line: F) -> Result<RunOutput>
+    where
+        F: FnMut(&str),
+    {
         self.ensure_create_dirs()?;
 
-        let child = Command::new(&self.program)
+        let mut child = Command::new(&self.program)
             .args(&self.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -142,7 +152,29 @@ impl Invocation {
                 )
             })?;
 
-        let output = child.wait_with_output().with_context(|| {
+        let mut stdout_buf = String::new();
+        if let Some(child_stdout) = child.stdout.take() {
+            let mut reader = BufReader::new(child_stdout);
+            let mut line_bytes = Vec::new();
+            loop {
+                line_bytes.clear();
+                let n = reader.read_until(b'\n', &mut line_bytes).with_context(|| {
+                    format!(
+                        "failed reading stdout from container runtime '{}'",
+                        self.program
+                    )
+                })?;
+                if n == 0 {
+                    break;
+                }
+                let line = String::from_utf8_lossy(&line_bytes);
+                stdout_buf.push_str(&line);
+                let trimmed_line = line.trim_end_matches(|c| c == '\r' || c == '\n');
+                on_line(trimmed_line);
+            }
+        }
+
+        let status = child.wait().with_context(|| {
             format!(
                 "failed while waiting for container runtime '{}'",
                 self.program
@@ -150,9 +182,9 @@ impl Invocation {
         })?;
 
         Ok(RunOutput {
-            exit_code: output.status.code(),
-            success: output.status.success(),
-            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            exit_code: status.code(),
+            success: status.success(),
+            stdout: stdout_buf,
         })
     }
 

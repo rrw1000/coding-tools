@@ -1,14 +1,15 @@
 use ai::agent::git::{stage_and_commit, write_commit_message, GitWorktreeInspector};
 use ai::agent::{
-    build_first_invocation, run_agent_loop, validate_agent_command, AgentOptions,
+    build_first_invocation, run_agent_loop_with_log, validate_agent_command, AgentOptions,
     DEFAULT_MAX_ITERATIONS,
 };
 use ai::isolate::config::{
     default_config_path, ensure_default_config, load_config, ubuntu_image, BackendKind, Config,
 };
 use ai::isolate::runner::{build_invocation, shell_escape, HostContext, InvocationOverrides};
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
@@ -86,6 +87,10 @@ pub struct AgentArgs {
     /// Skip the interactive commit approval prompt and leave changes in the working tree
     #[arg(long)]
     pub no_prompt: bool,
+
+    /// Also write the per-iteration agent activity log to a file
+    #[arg(long, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
 
     /// Directory to expose inside the container
     #[arg(value_name = "CWD")]
@@ -206,9 +211,15 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         return Ok(());
     }
 
-    let result = run_agent_loop(&config, &opts, &ctx, &inspector, |inv| {
-        inv.run_capturing_stdout()
-    })?;
+    let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
+    let result = run_agent_loop_with_log(
+        &config,
+        &opts,
+        &ctx,
+        &inspector,
+        &mut log_writer,
+        |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+    )?;
 
     let iter_label = if result.iterations_run == 1 {
         "iteration"
@@ -256,6 +267,10 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         None => None,
     };
 
+    if let Some(log_path) = &args.log_file {
+        println!("Saved activity log to: {}", log_path.display());
+    }
+
     if result.final_worktree.is_git_repo && result.final_worktree.has_changes() {
         if let Some(msg_path) = &saved_msg_path {
             if is_interactive && !args.no_prompt && prompt_for_commit_approval()? {
@@ -282,6 +297,54 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     }
 
     Ok(())
+}
+
+struct DualWriter {
+    stderr: io::Stderr,
+    file: Option<fs::File>,
+}
+
+impl DualWriter {
+    fn new(log_file: Option<&Path>) -> Result<Self> {
+        let file = match log_file {
+            Some(path) => {
+                if let Some(parent) = path.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).with_context(|| {
+                            format!("failed to create log directory '{}'", parent.display())
+                        })?;
+                    }
+                }
+                let f = fs::File::create(path).with_context(|| {
+                    format!("failed to create agent log file '{}'", path.display())
+                })?;
+                Some(f)
+            }
+            None => None,
+        };
+        Ok(Self {
+            stderr: io::stderr(),
+            file,
+        })
+    }
+}
+
+impl Write for DualWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.stderr.write_all(buf)?;
+        if let Some(file) = &mut self.file {
+            file.write_all(buf)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.stderr.flush()?;
+        if let Some(file) = &mut self.file {
+            file.flush()?;
+        }
+        Ok(())
+    }
 }
 
 fn prompt_for_commit_approval() -> Result<bool> {
@@ -423,6 +486,8 @@ mod tests {
             "--max-iterations",
             "4",
             "--no-prompt",
+            "--log-file",
+            "/tmp/agent.log",
             ".",
             "agy",
             "fix",
@@ -435,6 +500,7 @@ mod tests {
         };
         assert!(agent.dry_run);
         assert!(agent.no_prompt);
+        assert_eq!(agent.log_file, Some(PathBuf::from("/tmp/agent.log")));
         assert_eq!(agent.backend, Some(BackendKind::Bwrap));
         assert_eq!(agent.ubuntu.as_deref(), Some("24.04"));
         assert_eq!(agent.max_iterations, 4);
