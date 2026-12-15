@@ -79,6 +79,15 @@ pub struct ResolvedMount {
     pub readonly: bool,
 }
 
+/// Host path mounted read-only into the container and copied to `target` at startup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCopy {
+    pub source: PathBuf,
+    pub staging: PathBuf,
+    pub target: PathBuf,
+    pub is_dir: bool,
+}
+
 /// Complete container invocation plan before execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
@@ -147,6 +156,20 @@ pub fn build_invocation(
         }
     })?;
 
+    let is_agy = cmd_name == "agy";
+    let writable_home = cmd_cfg.writable_home.unwrap_or(is_agy);
+    let canonical_home = fs::canonicalize(&ctx.home).unwrap_or_else(|_| ctx.home.clone());
+    if writable_home
+        && cmd_cfg.workdir_access != WorkdirAccess::None
+        && (ctx.cwd == ctx.home || ctx.cwd == canonical_home)
+    {
+        bail!(
+            "cannot use HOME ('{}') directly as the target directory for '{}': writable isolated home prevents direct host HOME access",
+            ctx.home.display(),
+            cmd_name
+        );
+    }
+
     let backend = overrides
         .backend
         .or(cmd_cfg.backend)
@@ -157,7 +180,8 @@ pub fn build_invocation(
         BackendKind::Bwrap => format!("/run/isolate-bin/{}", cmd_name),
     });
 
-    let (mounts, create_dirs) = resolve_mounts(cmd_cfg, ctx)?;
+    let (mounts, copies, create_dirs) =
+        resolve_mounts(is_agy, cmd_cfg, ctx, &canonical_home)?;
     let env_map = resolve_env(cmd_cfg, ctx);
 
     let mut command_args = cmd_cfg.args.clone();
@@ -168,9 +192,11 @@ pub fn build_invocation(
             config,
             cmd_cfg,
             overrides.docker_image.as_deref(),
+            writable_home,
             &host_bin,
             &container_bin,
             &mounts,
+            &copies,
             create_dirs,
             &env_map,
             &command_args,
@@ -182,6 +208,7 @@ pub fn build_invocation(
             &host_bin,
             &container_bin,
             &mounts,
+            &copies,
             create_dirs,
             &env_map,
             &command_args,
@@ -190,11 +217,24 @@ pub fn build_invocation(
     }
 }
 
+fn path_is_within(path: &Path, base: &Path, canonical_base: &Path) -> bool {
+    if path.starts_with(base) || path.starts_with(canonical_base) {
+        return true;
+    }
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon.starts_with(base) || canon.starts_with(canonical_base);
+    }
+    false
+}
+
 fn resolve_mounts(
+    is_agy: bool,
     cmd_cfg: &CommandConfig,
     ctx: &HostContext,
-) -> Result<(Vec<ResolvedMount>, Vec<PathBuf>)> {
+    canonical_home: &Path,
+) -> Result<(Vec<ResolvedMount>, Vec<ResolvedCopy>, Vec<PathBuf>)> {
     let mut resolved = Vec::with_capacity(cmd_cfg.mounts.len());
+    let mut copies = Vec::new();
     let mut create_dirs = Vec::new();
 
     for m in &cmd_cfg.mounts {
@@ -206,6 +246,31 @@ fn resolve_mounts(
         let expanded_tgt = expand_env_template(target_raw, |k| ctx.env_vars.get(k).cloned())
             .unwrap_or_else(|| target_raw.to_string());
         let tgt_path = expand_tilde(&expanded_tgt, &ctx.home);
+
+        // For `agy`, never bind-mount host $HOME paths read-write directly; copy them at startup.
+        let force_copy =
+            is_agy && !m.readonly && path_is_within(&src_path, &ctx.home, canonical_home);
+        if m.copy || force_copy {
+            if src_path.exists() {
+                let final_src = fs::canonicalize(&src_path).unwrap_or(src_path);
+                let is_dir = final_src.is_dir();
+                let staging = PathBuf::from(format!("/run/isolate-seed/{}", copies.len()));
+                copies.push(ResolvedCopy {
+                    source: final_src,
+                    staging,
+                    target: tgt_path,
+                    is_dir,
+                });
+            } else if m.optional || m.create_if_missing {
+                continue;
+            } else {
+                bail!(
+                    "configured mount source '{}' does not exist",
+                    src_path.display()
+                );
+            }
+            continue;
+        }
 
         let final_src = if src_path.exists() {
             fs::canonicalize(&src_path).unwrap_or(src_path)
@@ -228,7 +293,74 @@ fn resolve_mounts(
         });
     }
 
-    Ok((resolved, create_dirs))
+    if is_agy {
+        let gemini_config = ctx.home.join(".gemini").join("config");
+        let already_configured = copies.iter().any(|c| c.target == gemini_config)
+            || resolved.iter().any(|m| m.target == gemini_config);
+        if !already_configured && gemini_config.exists() {
+            let final_src =
+                fs::canonicalize(&gemini_config).unwrap_or_else(|_| gemini_config.clone());
+            let is_dir = final_src.is_dir();
+            let staging = PathBuf::from(format!("/run/isolate-seed/{}", copies.len()));
+            copies.push(ResolvedCopy {
+                source: final_src,
+                staging,
+                target: gemini_config,
+                is_dir,
+            });
+        }
+    }
+
+    Ok((resolved, copies, create_dirs))
+}
+
+fn build_startup_copy_script(copies: &[ResolvedCopy]) -> String {
+    let mut steps = vec!["set -e".to_string()];
+    for c in copies {
+        let staging_str = c.staging.to_string_lossy();
+        let target_str = c.target.to_string_lossy();
+        let target_esc = shell_escape(&target_str);
+        if c.is_dir {
+            let src_dot = format!("{}/.", staging_str);
+            let src_esc = shell_escape(&src_dot);
+            steps.push(format!(
+                "mkdir -p {target_esc} && cp -RL {src_esc} {target_esc} && chmod -R u+w {target_esc}"
+            ));
+        } else {
+            let src_esc = shell_escape(&staging_str);
+            if let Some(parent) = c.target.parent().filter(|p| !p.as_os_str().is_empty()) {
+                let parent_esc = shell_escape(&parent.to_string_lossy());
+                steps.push(format!(
+                    "mkdir -p {parent_esc} && cp -L {src_esc} {target_esc} && chmod u+w {target_esc}"
+                ));
+            } else {
+                steps.push(format!(
+                    "cp -L {src_esc} {target_esc} && chmod u+w {target_esc}"
+                ));
+            }
+        }
+    }
+    steps.push("exec \"$@\"".to_string());
+    steps.join("; ")
+}
+
+fn push_container_command(
+    args: &mut Vec<String>,
+    container_bin: &str,
+    copies: &[ResolvedCopy],
+    command_args: &[String],
+) {
+    if copies.is_empty() {
+        args.push(container_bin.to_string());
+        args.extend(command_args.iter().cloned());
+    } else {
+        args.push("/bin/sh".to_string());
+        args.push("-c".to_string());
+        args.push(build_startup_copy_script(copies));
+        args.push("isolate-init".to_string());
+        args.push(container_bin.to_string());
+        args.extend(command_args.iter().cloned());
+    }
 }
 
 fn resolve_env(cmd_cfg: &CommandConfig, ctx: &HostContext) -> BTreeMap<String, String> {
@@ -251,9 +383,11 @@ fn build_docker_invocation(
     config: &Config,
     cmd_cfg: &CommandConfig,
     docker_image_override: Option<&str>,
+    writable_home: bool,
     host_bin: &Path,
     container_bin: &str,
     mounts: &[ResolvedMount],
+    copies: &[ResolvedCopy],
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -295,6 +429,21 @@ fn build_docker_invocation(
         args.push(format!("{}={}", k, v));
     }
 
+    if writable_home {
+        let home_str = ctx.home.to_string_lossy();
+        if home_str.contains(':') {
+            bail!(
+                "HOME path cannot contain ':' when mounting tmpfs ('{}')",
+                home_str
+            );
+        }
+        args.push("--tmpfs".to_string());
+        args.push(format!(
+            "{}:rw,uid={},gid={},mode=0700",
+            home_str, ctx.uid, ctx.gid
+        ));
+    }
+
     match cmd_cfg.workdir_access {
         WorkdirAccess::ReadWrite => {
             push_docker_volume(&mut args, &ctx.cwd, &ctx.cwd, false)?;
@@ -318,10 +467,13 @@ fn build_docker_invocation(
         push_docker_volume(&mut args, &m.source, &m.target, m.readonly)?;
     }
 
+    for c in copies {
+        push_docker_volume(&mut args, &c.source, &c.staging, true)?;
+    }
+
     args.extend(docker_cfg.extra_args);
     args.push(docker_cfg.image);
-    args.push(container_bin.to_string());
-    args.extend(command_args.iter().cloned());
+    push_container_command(&mut args, container_bin, copies, command_args);
 
     Ok(Invocation {
         program: "docker".to_string(),
@@ -362,6 +514,7 @@ fn build_bwrap_invocation(
     host_bin: &Path,
     container_bin: &str,
     mounts: &[ResolvedMount],
+    copies: &[ResolvedCopy],
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -446,6 +599,16 @@ fn build_bwrap_invocation(
         args.push(m.target.display().to_string());
     }
 
+    if !copies.is_empty() {
+        args.push("--tmpfs".to_string());
+        args.push("/run/isolate-seed".to_string());
+        for c in copies {
+            args.push("--ro-bind".to_string());
+            args.push(c.source.display().to_string());
+            args.push(c.staging.display().to_string());
+        }
+    }
+
     args.push("--clearenv".to_string());
     args.push("--setenv".to_string());
     args.push("HOME".to_string());
@@ -462,8 +625,7 @@ fn build_bwrap_invocation(
 
     args.extend(bwrap_cfg.extra_args);
     args.push("--".to_string());
-    args.push(container_bin.to_string());
-    args.extend(command_args.iter().cloned());
+    push_container_command(&mut args, container_bin, copies, command_args);
 
     Ok(Invocation {
         program: "bwrap".to_string(),

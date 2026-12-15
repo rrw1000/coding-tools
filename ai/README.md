@@ -35,15 +35,20 @@ commands:
   agy:
     bin: ~/.local/bin/agy
     workdir_access: read_write
+    writable_home: true
     mounts:
+      - source: ~/.gemini/config
+        target: ~/.gemini/config
+        copy: true
+        optional: true
       - source: ~/.gemini/antigravity-cli
         target: ~/.gemini/antigravity-cli
-        readonly: false
-        create_if_missing: true
+        copy: true
+        optional: true
       - source: ~/.config/antigravity
         target: ~/.config/antigravity
-        readonly: false
-        create_if_missing: true
+        copy: true
+        optional: true
       - source: /etc/ssl/certs/ca-certificates.crt
         target: /etc/ssl/certs/ca-certificates.crt
         readonly: true
@@ -90,4 +95,5 @@ ai isolate --backend bwrap --dry-run . agy
 
 Notes:
 - Arguments after `<COMMAND>` are passed verbatim to `<COMMAND>` (including `--help` and `--version`).
+- When running `agy`, the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config (including `~/.gemini/config`) is mounted read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly.
 - On Ubuntu 24.04+, `bwrap` may fail if `kernel.apparmor_restrict_unprivileged_userns=1` is active; `docker` is the default backend for this reason.

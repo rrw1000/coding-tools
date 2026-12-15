@@ -141,7 +141,7 @@ impl BwrapConfig {
     }
 }
 
-/// Additional bind mount specification for a command.
+/// Additional bind mount or startup-copy specification for a command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MountConfig {
     pub source: String,
@@ -153,6 +153,10 @@ pub struct MountConfig {
     pub optional: bool,
     #[serde(default)]
     pub create_if_missing: bool,
+    /// Copy `source` into `target` inside the container at startup (mounted read-only from host)
+    /// instead of bind-mounting directly.
+    #[serde(default)]
+    pub copy: bool,
 }
 
 /// Configuration for a single isolated command.
@@ -169,6 +173,10 @@ pub struct CommandConfig {
     pub bwrap: Option<BwrapOverrides>,
     #[serde(default)]
     pub workdir_access: WorkdirAccess,
+    /// Mount an ephemeral writable tmpfs at `$HOME` inside the container.
+    /// Defaults to `true` for `agy` and `false` for other commands when omitted.
+    #[serde(default)]
+    pub writable_home: Option<bool>,
     #[serde(default)]
     pub mounts: Vec<MountConfig>,
     #[serde(default)]
@@ -216,15 +224,20 @@ commands:
   agy:
     bin: ~/.local/bin/agy
     workdir_access: read_write
+    writable_home: true
     mounts:
+      - source: ~/.gemini/config
+        target: ~/.gemini/config
+        copy: true
+        optional: true
       - source: ~/.gemini/antigravity-cli
         target: ~/.gemini/antigravity-cli
-        readonly: false
-        create_if_missing: true
+        copy: true
+        optional: true
       - source: ~/.config/antigravity
         target: ~/.config/antigravity
-        readonly: false
-        create_if_missing: true
+        copy: true
+        optional: true
       - source: /etc/ssl/certs/ca-certificates.crt
         target: /etc/ssl/certs/ca-certificates.crt
         readonly: true

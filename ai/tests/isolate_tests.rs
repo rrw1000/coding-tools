@@ -121,7 +121,7 @@ backend: docker
 docker:
   image: ubuntu:24.04
 commands:
-  agy:
+  tool:
     bin: ~/.local/bin/agy
     mounts:
       - source: ~/.gemini/antigravity-cli
@@ -144,7 +144,7 @@ commands:
 
     let inv = build_invocation(
         &cfg,
-        "agy",
+        "tool",
         &["-p".to_string(), "hello world".to_string()],
         &InvocationOverrides::default(),
         &ctx,
@@ -167,7 +167,7 @@ commands:
         .windows(2)
         .any(|w| w == ["-w", &ctx.cwd.display().to_string()]));
 
-    let bin_mount = format!("{}:/usr/local/bin/agy:ro", fs::canonicalize(&agy_bin).unwrap().display());
+    let bin_mount = format!("{}:/usr/local/bin/tool:ro", fs::canonicalize(&agy_bin).unwrap().display());
     assert!(inv.args.windows(2).any(|w| w == ["-v", &bin_mount]));
 
     let auth_mount = format!(
@@ -188,7 +188,7 @@ commands:
     let tail: Vec<&str> = inv.args[inv.args.len() - 5..].iter().map(String::as_str).collect();
     assert_eq!(
         tail,
-        ["ubuntu:24.04", "/usr/local/bin/agy", "--sandbox", "-p", "hello world"]
+        ["ubuntu:24.04", "/usr/local/bin/tool", "--sandbox", "-p", "hello world"]
     );
     assert!(inv.format_shell_command().contains("'hello world'"));
 }
@@ -308,6 +308,169 @@ commands:
         "ubuntu:24.04".to_string(),
         "/usr/local/bin/bash".to_string()
     ]));
+}
+
+#[test]
+fn agy_gets_writable_tmpfs_home_and_copies_gemini_config_without_direct_home_access() {
+    let tmp = TempDir::new("agy-home");
+    let (ctx, home, _agy_bin) = make_ctx(tmp.path(), false);
+
+    // Host has a ~/.gemini/config directory and legacy RW mount entries in config.
+    let gemini_config = home.join(".gemini/config");
+    fs::create_dir_all(&gemini_config).unwrap();
+    fs::write(gemini_config.join("settings.json"), r#"{"theme":"dark"}"#).unwrap();
+
+    let legacy_auth = home.join(".gemini/antigravity-cli");
+    fs::create_dir_all(&legacy_auth).unwrap();
+
+    // Even a legacy config that doesn't list ~/.gemini/config and mounts ~/.gemini/antigravity-cli RW
+    // must keep host $HOME untouched and copy both into the container's writable tmpfs $HOME.
+    let cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+commands:
+  agy:
+    bin: ~/.local/bin/agy
+    mounts:
+      - source: ~/.gemini/antigravity-cli
+        readonly: false
+      - source: ~/.config/antigravity
+        readonly: false
+        create_if_missing: true
+"#,
+    )
+    .unwrap();
+
+    let docker_inv =
+        build_invocation(&cfg, "agy", &["--help".to_string()], &InvocationOverrides::default(), &ctx)
+            .unwrap();
+
+    // Must not queue creating host $HOME directories.
+    assert!(docker_inv.create_dirs.is_empty());
+
+    // Must mount an ephemeral writable tmpfs at $HOME owned by uid:gid.
+    let expected_tmpfs = format!("{}:rw,uid=1000,gid=1000,mode=0700", home.display());
+    assert!(docker_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--tmpfs", &expected_tmpfs]));
+
+    // Must mount host configs read-only to staging paths, never directly RW to $HOME targets.
+    let auth_ro_seed = format!(
+        "{}:/run/isolate-seed/0:ro",
+        fs::canonicalize(&legacy_auth).unwrap().display()
+    );
+    let config_ro_seed = format!(
+        "{}:/run/isolate-seed/1:ro",
+        fs::canonicalize(&gemini_config).unwrap().display()
+    );
+    assert!(docker_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["-v", &auth_ro_seed]));
+    assert!(docker_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["-v", &config_ro_seed]));
+
+    let direct_auth_rw = format!(
+        "{}:{}",
+        fs::canonicalize(&legacy_auth).unwrap().display(),
+        legacy_auth.display()
+    );
+    let direct_cfg_rw = format!(
+        "{}:{}",
+        fs::canonicalize(&gemini_config).unwrap().display(),
+        gemini_config.display()
+    );
+    assert!(!docker_inv.args.contains(&direct_auth_rw));
+    assert!(!docker_inv.args.contains(&direct_cfg_rw));
+
+    // Must copy staged configs at startup and exec /usr/local/bin/agy with args verbatim.
+    let sh_idx = docker_inv
+        .args
+        .iter()
+        .position(|a| a == "/bin/sh")
+        .expect("expected startup /bin/sh wrapper");
+    assert_eq!(docker_inv.args[sh_idx + 1], "-c");
+    let script = &docker_inv.args[sh_idx + 2];
+    assert!(script.contains("/run/isolate-seed/0/."));
+    assert!(script.contains(&legacy_auth.display().to_string()));
+    assert!(script.contains("/run/isolate-seed/1/."));
+    assert!(script.contains(&gemini_config.display().to_string()));
+    assert!(script.contains("exec \"$@\""));
+    assert_eq!(
+        &docker_inv.args[sh_idx + 3..],
+        ["isolate-init", "/usr/local/bin/agy", "--help"]
+    );
+
+    // Same copy-at-startup behavior on bwrap backend.
+    let bwrap_inv = build_invocation(
+        &cfg,
+        "agy",
+        &["-p".to_string(), "hi".to_string()],
+        &InvocationOverrides {
+            backend: Some(BackendKind::Bwrap),
+            docker_image: None,
+        },
+        &ctx,
+    )
+    .unwrap();
+    assert!(bwrap_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--tmpfs", &home.display().to_string()]));
+    assert!(bwrap_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--tmpfs", "/run/isolate-seed"]));
+    assert!(bwrap_inv.args.windows(3).any(|w| {
+        w == [
+            "--ro-bind",
+            &fs::canonicalize(&gemini_config).unwrap().display().to_string(),
+            "/run/isolate-seed/1",
+        ]
+    }));
+    let bwrap_sh_idx = bwrap_inv
+        .args
+        .iter()
+        .position(|a| a == "/bin/sh")
+        .expect("expected startup /bin/sh wrapper for bwrap");
+    assert_eq!(
+        &bwrap_inv.args[bwrap_sh_idx + 3..],
+        ["isolate-init", "/run/isolate-bin/agy", "-p", "hi"]
+    );
+}
+
+#[test]
+fn agy_copies_single_file_gemini_config_and_refuses_direct_home_workdir() {
+    let tmp = TempDir::new("agy-file-cfg");
+    let (ctx, home, _agy_bin) = make_ctx(tmp.path(), false);
+
+    // ~/.gemini/config as a regular file instead of a directory.
+    fs::create_dir_all(home.join(".gemini")).unwrap();
+    let gemini_config_file = home.join(".gemini/config");
+    fs::write(&gemini_config_file, "key=value\n").unwrap();
+
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    let inv =
+        build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &ctx).unwrap();
+
+    let sh_idx = inv
+        .args
+        .iter()
+        .position(|a| a == "/bin/sh")
+        .expect("expected startup /bin/sh wrapper");
+    let script = &inv.args[sh_idx + 2];
+    assert!(script.contains("cp -L /run/isolate-seed/0 "));
+    assert!(script.contains(&gemini_config_file.display().to_string()));
+    assert!(!script.contains("/run/isolate-seed/0/."));
+
+    // Passing $HOME directly as <DIR> must be rejected for agy.
+    let home_ctx = ctx.with_workdir(&home).unwrap();
+    let err = build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &home_ctx)
+        .unwrap_err();
+    assert!(err.to_string().contains("cannot use HOME"));
 }
 
 #[test]
@@ -532,6 +695,39 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     );
     assert!(String::from_utf8_lossy(&ubuntu_dry_run.stdout)
         .contains("ubuntu:24.04 /usr/local/bin/bash"));
+
+    // `ai isolate <dir> agy` gets a writable tmpfs $HOME and copies ~/.gemini/config at startup.
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+    let host_gemini_cfg = home.join(".gemini/config");
+    fs::create_dir_all(&host_gemini_cfg).unwrap();
+    fs::write(host_gemini_cfg.join("prefs.yaml"), "foo: bar\n").unwrap();
+
+    let agy_dry_run = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "isolate",
+            "--dry-run",
+            target_dir.to_str().unwrap(),
+            "agy",
+            "--help",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        agy_dry_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&agy_dry_run.stderr)
+    );
+    let agy_stdout = String::from_utf8_lossy(&agy_dry_run.stdout);
+    assert!(agy_stdout.contains(&format!("--tmpfs '{}:rw,", home.display())));
+    assert!(agy_stdout.contains(&format!(
+        "-v {}:/run/isolate-seed/0:ro",
+        fs::canonicalize(&host_gemini_cfg).unwrap().display()
+    )));
+    assert!(agy_stdout.contains("/bin/sh -c "));
+    assert!(agy_stdout.contains("isolate-init /usr/local/bin/agy --help"));
 
     // Missing or invalid directory fails cleanly.
     let bad_dir = Command::new(bin)
