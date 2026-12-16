@@ -14,8 +14,14 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-/// Path inside the container where the shared inter-agent communication directory is mounted.
+/// Path inside the comms server container where the host log directory is mounted.
 pub const COMMS_CONTAINER_PATH: &str = "/comms";
+
+/// Directory inside containers where the shared comms Unix domain socket is mounted.
+pub const COMMS_SOCKET_CONTAINER_DIR: &str = "/run/isolate-comms";
+
+/// Full path to the comms Unix domain socket inside containers.
+pub const COMMS_SOCKET_CONTAINER_PATH: &str = "/run/isolate-comms/comms.sock";
 
 /// Host execution context captured once at startup (or mocked in tests).
 #[derive(Debug, Clone)]
@@ -391,8 +397,11 @@ pub struct InvocationOverrides {
     pub backend: Option<BackendKind>,
     pub docker_image: Option<String>,
     pub workdir_access: Option<WorkdirAccess>,
-    pub comms_dir: Option<PathBuf>,
+    /// Host socket directory mounted at `/run/isolate-comms` so agents talk to the comms server
+    /// over `/run/isolate-comms/comms.sock` instead of accessing `<commdir>` directly.
+    pub comms_socket_dir: Option<PathBuf>,
     pub extra_copies: Vec<SeedCopy>,
+    pub extra_env: BTreeMap<String, String>,
 }
 
 /// Resolved Docker target settings for pre-flight image validation.
@@ -503,14 +512,17 @@ pub fn build_invocation(
         BackendKind::Bwrap => format!("/run/isolate-bin/{}", cmd_name),
     });
 
-    let env_map = resolve_env(is_agy, cmd_cfg, ctx);
+    let mut env_map = resolve_env(is_agy, cmd_cfg, ctx);
+    for (k, v) in &overrides.extra_env {
+        env_map.insert(k.clone(), v.clone());
+    }
     let (mounts, copies, create_dirs) = resolve_mounts(
         is_agy,
         cmd_cfg,
         ctx,
         &canonical_home,
         &env_map,
-        overrides.comms_dir.as_deref(),
+        overrides.comms_socket_dir.as_deref(),
         &overrides.extra_copies,
     )?;
 
@@ -565,7 +577,7 @@ fn resolve_mounts(
     ctx: &HostContext,
     canonical_home: &Path,
     env_map: &BTreeMap<String, String>,
-    comms_dir: Option<&Path>,
+    comms_socket_dir: Option<&Path>,
     extra_copies: &[SeedCopy],
 ) -> Result<(Vec<ResolvedMount>, Vec<ResolvedCopy>, Vec<PathBuf>)> {
     let mut resolved = Vec::with_capacity(cmd_cfg.mounts.len());
@@ -680,15 +692,29 @@ fn resolve_mounts(
         }
     }
 
-    // Mount shared inter-agent communication directory read-write at `/comms` when configured.
-    if let Some(commdir) = comms_dir {
-        let (resolved_comms, needs_create) = resolve_commdir(commdir)?;
-        if needs_create {
-            create_dirs.push(resolved_comms.clone());
-        }
+    // Mount the communication server's Unix socket directory at `/run/isolate-comms` so agents
+    // communicate solely via the comms server (never directly reading/writing `<commdir>`).
+    if let Some(sock_dir) = comms_socket_dir {
+        let resolved_sock = if sock_dir.exists() {
+            let canonical = fs::canonicalize(sock_dir).with_context(|| {
+                format!(
+                    "comms socket directory '{}' is not accessible",
+                    sock_dir.display()
+                )
+            })?;
+            if !canonical.is_dir() {
+                bail!(
+                    "comms socket path '{}' is not a directory",
+                    sock_dir.display()
+                );
+            }
+            canonical
+        } else {
+            sock_dir.to_path_buf()
+        };
         resolved.push(ResolvedMount {
-            source: resolved_comms,
-            target: PathBuf::from(COMMS_CONTAINER_PATH),
+            source: resolved_sock,
+            target: PathBuf::from(COMMS_SOCKET_CONTAINER_DIR),
             readonly: false,
         });
     }
@@ -1069,7 +1095,9 @@ fn build_bwrap_invocation(
     args.push(ctx.home.display().to_string());
     args.push("--setenv".to_string());
     args.push("PATH".to_string());
-    args.push("/run/isolate-bin:/usr/local/bin:/usr/bin:/bin".to_string());
+    args.push(format!(
+        "/run/isolate-bin:{COMMS_SOCKET_CONTAINER_DIR}:/usr/local/bin:/usr/bin:/bin"
+    ));
 
     for (k, v) in env_map {
         args.push("--setenv".to_string());

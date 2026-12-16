@@ -1,25 +1,31 @@
 use ai::agent::git::{
     stage_and_commit, write_commit_message, GitReviewInspector, GitWorktreeInspector,
+    WorktreeInspector,
 };
 use ai::agent::{
-    build_first_invocation, run_agent_loop_with_log, validate_agent_command, validate_agent_name,
-    AgentOptions, DEFAULT_MAX_ITERATIONS,
+    build_first_invocation, run_agent_composition_with_log, run_agent_loop_with_log,
+    validate_agent_name, AgentOptions, DEFAULT_MAX_ITERATIONS,
 };
+use ai::comms::{allocate_socket_dir_path, build_comms_server_plan, start_comms_server};
 use ai::isolate::config::{
     default_config_path, ensure_default_config, load_config, BackendKind, Config, WorkdirAccess,
 };
 use ai::isolate::credentials::stage_agy_host_credentials;
-use ai::isolate::image::{ensure_docker_image_ready_with_config, run_image_build};
+use ai::isolate::image::{
+    ensure_docker_image_ready_for, ensure_docker_image_ready_with_config, run_image_build,
+};
 use ai::isolate::runner::{
     build_invocation, resolve_commdir, resolve_docker_target, shell_escape, HostContext,
     InvocationOverrides,
 };
+use ai::project::{create_project_file, load_project, NewProjectOptions};
 use ai::review::{
     build_first_review_invocation, format_review_report, run_review_loop_with_log, ReviewOptions,
     DEFAULT_REVIEW_AGENT, DEFAULT_REVIEW_MAX_ITERATIONS,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -44,11 +50,53 @@ pub enum Commands {
     #[command(disable_help_subcommand = true)]
     Isolate(IsolateArgs),
 
+    /// Manage project YAML files (cwd, commdir, agent name, and prompt)
+    Project(ProjectArgs),
+
     /// Run an AI coding agent autonomously inside an isolated container until a prompt is complete
     Agent(AgentArgs),
 
     /// Run an AI code review for style, logic, and security issues inside a read-only isolated container
     Review(ReviewArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectArgs {
+    #[command(subcommand)]
+    pub command: ProjectCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ProjectCommands {
+    /// Create a new default project YAML file
+    New(ProjectNewArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ProjectNewArgs {
+    /// Target working directory to write into the project YAML (default: .)
+    #[arg(long, value_name = "DIR")]
+    pub cwd: Option<String>,
+
+    /// Shared inter-agent communication directory to write into the project YAML (default: ./comms)
+    #[arg(long, value_name = "DIR")]
+    pub commdir: Option<String>,
+
+    /// Agent name to write into the project YAML (default: derived from filename/directory)
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
+
+    /// Initial prompt text to write into the project YAML
+    #[arg(long, value_name = "PROMPT")]
+    pub prompt: Option<String>,
+
+    /// Overwrite the project YAML file if it already exists
+    #[arg(short, long)]
+    pub force: bool,
+
+    /// Filename to write the project YAML to
+    #[arg(value_name = "FILENAME")]
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -115,24 +163,20 @@ pub struct AgentArgs {
     #[arg(long, value_name = "PATH")]
     pub log_file: Option<PathBuf>,
 
-    /// Directory to expose inside the container
-    #[arg(value_name = "CWD")]
-    pub cwd: PathBuf,
+    /// Override the agent name (single-agent mode when no multi-agent 'agents' stanza is set)
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
 
-    /// Shared host directory mapped to /comms inside the container for inter-agent communication
-    #[arg(value_name = "COMMDIR")]
-    pub commdir: PathBuf,
+    /// Path to project YAML file defining cwd, commdir, prompt, and optional agents composition
+    #[arg(value_name = "PROJECT")]
+    pub project: PathBuf,
 
-    /// Name identifying this agent (used in /comms filenames: <date>_<time>_<name>.txt)
-    #[arg(value_name = "NAME")]
-    pub name: String,
-
-    /// Agent command to run (currently only 'agy' is supported)
+    /// Optional agent command override (defaults to per-agent command in project YAML, or 'agy')
     #[arg(value_name = "COMMAND")]
-    pub command: String,
+    pub command: Option<String>,
 
-    /// Task prompt for the agent
-    #[arg(value_name = "PROMPT", required = true, num_args = 1..)]
+    /// Optional task prompt overriding the shared prompt defined in the project YAML
+    #[arg(value_name = "PROMPT", num_args = 0..)]
     pub prompt: Vec<String>,
 }
 
@@ -166,19 +210,15 @@ pub struct ReviewArgs {
     #[arg(long, value_name = "PATH")]
     pub log_file: Option<PathBuf>,
 
-    /// Directory to inspect inside the container (mounted read-only)
-    #[arg(value_name = "CWD")]
-    pub cwd: PathBuf,
+    /// Override the reviewer agent name defined in the project YAML
+    #[arg(long, value_name = "NAME")]
+    pub name: Option<String>,
 
-    /// Shared host directory mapped to /comms inside the container for inter-agent communication
-    #[arg(value_name = "COMMDIR")]
-    pub commdir: PathBuf,
+    /// Path to project YAML file defining cwd, commdir, name, and prompt
+    #[arg(value_name = "PROJECT")]
+    pub project: PathBuf,
 
-    /// Name identifying this agent (used in /comms filenames: <date>_<time>_<name>.txt)
-    #[arg(value_name = "NAME")]
-    pub name: String,
-
-    /// Optional extra review instructions or focus areas
+    /// Optional review instructions/focus overriding the prompt defined in the project YAML
     #[arg(value_name = "FOCUS", num_args = 0..)]
     pub focus: Vec<String>,
 }
@@ -252,11 +292,12 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
         backend: args.backend,
         docker_image: None,
         workdir_access: None,
-        comms_dir: None,
+        comms_socket_dir: None,
         extra_copies: staged_creds
             .as_ref()
             .map(|c| c.seed_copies())
             .unwrap_or_default(),
+        extra_env: BTreeMap::new(),
     };
     let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
 
@@ -288,125 +329,346 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     invocation.exec()
 }
 
-fn run_agent(args: AgentArgs) -> Result<()> {
-    validate_agent_command(&args.command)?;
-    validate_agent_name(&args.name)?;
-    let (commdir, _) = resolve_commdir(&args.commdir)?;
-    let prompt = args.prompt.join(" ");
-    if prompt.trim().is_empty() {
-        bail!("PROMPT cannot be empty");
+fn run_project(args: ProjectArgs) -> Result<()> {
+    match args.command {
+        ProjectCommands::New(new_args) => {
+            let created = create_project_file(&NewProjectOptions {
+                path: new_args.path,
+                name: new_args.name,
+                cwd: new_args.cwd,
+                commdir: new_args.commdir,
+                prompt: new_args.prompt,
+                force: new_args.force,
+            })?;
+            println!("Created project configuration at '{}'", created.display());
+            Ok(())
+        }
     }
+}
+
+fn run_agent(args: AgentArgs) -> Result<()> {
     if args.max_iterations == 0 {
         bail!("--max-iterations must be at least 1");
     }
 
+    let cli_prompt = if !args.prompt.is_empty() {
+        let joined = args.prompt.join(" ");
+        if joined.trim().is_empty() {
+            bail!("PROMPT cannot be empty");
+        }
+        Some(joined)
+    } else {
+        None
+    };
+
     let ctx = HostContext::from_current_env()?;
     let is_interactive = ctx.is_tty;
+    let project = load_project(&args.project, &ctx.home)?;
+    let instances = project.expand_agent_instances(
+        args.command.as_deref(),
+        cli_prompt.as_deref(),
+        args.name.as_deref(),
+        args.max_iterations,
+    )?;
+    let (commdir, _) = resolve_commdir(&project.commdir)?;
+
     let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
-    let ctx = ctx.with_workdir(&args.cwd)?;
-    let staged_creds = if args.command == "agy" && !args.dry_run {
+    let ctx = ctx.with_workdir(&project.cwd)?;
+    let needs_agy_creds = !args.dry_run && instances.iter().any(|inst| inst.command == "agy");
+    let staged_creds = if needs_agy_creds {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
         None
     };
 
-    let opts = AgentOptions {
-        command: args.command,
-        name: args.name,
-        commdir: commdir.clone(),
-        prompt,
-        max_iterations: args.max_iterations,
-        overrides: InvocationOverrides {
-            backend: args.backend,
-            docker_image: None,
-            workdir_access: None,
-            comms_dir: Some(commdir),
-            extra_copies: staged_creds
-                .as_ref()
-                .map(|c| c.seed_copies())
-                .unwrap_or_default(),
-        },
+    let base_overrides = InvocationOverrides {
+        backend: args.backend,
+        docker_image: None,
+        workdir_access: None,
+        comms_socket_dir: None,
+        extra_copies: staged_creds
+            .as_ref()
+            .map(|c| c.seed_copies())
+            .unwrap_or_default(),
+        extra_env: BTreeMap::new(),
     };
 
     let inspector = GitWorktreeInspector;
+    let all_names: Vec<String> = instances.iter().map(|i| i.name.clone()).collect();
+
     if args.dry_run {
-        let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
-        println!("{}", invocation.format_shell_command());
+        let placeholder_sock_dir = allocate_socket_dir_path(&ctx);
+        let comms_plan = build_comms_server_plan(
+            &config,
+            args.backend,
+            None,
+            &commdir,
+            &placeholder_sock_dir,
+            &ctx,
+        )?;
+        println!("# Comms server (logs to {})", commdir.display());
+        println!("{}", comms_plan.invocation.format_shell_command());
+
+        for inst in &instances {
+            let teammates: Vec<String> = all_names
+                .iter()
+                .filter(|n| **n != inst.name)
+                .cloned()
+                .collect();
+            let mut overrides = base_overrides.clone();
+            if inst.readonly {
+                overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
+            }
+            let opts = AgentOptions {
+                command: inst.command.clone(),
+                name: inst.name.clone(),
+                comms_socket_dir: placeholder_sock_dir.clone(),
+                teammates,
+                prompt: inst.prompt.clone(),
+                max_iterations: inst.max_iterations,
+                overrides,
+            };
+            let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
+            let access_tag = if inst.readonly { " [read-only]" } else { "" };
+            println!("\n# Agent '{}'{}", inst.name, access_tag);
+            println!("{}", invocation.format_shell_command());
+        }
         return Ok(());
     }
 
-    if let Some(target) = resolve_docker_target(&config, &opts.command, &opts.overrides)? {
-        ensure_docker_image_ready_with_config(
-            &target.image,
-            target.block_local_network,
-            Some(&config_path),
-        )?;
+    let mut checked_images: BTreeSet<String> = BTreeSet::new();
+    let mut checked_targets: BTreeSet<(String, bool)> = BTreeSet::new();
+    for inst in &instances {
+        if let Some(target) = resolve_docker_target(&config, &inst.command, &base_overrides)? {
+            if checked_targets.insert((target.image.clone(), target.block_local_network)) {
+                ensure_docker_image_ready_for(
+                    &target.image,
+                    target.block_local_network,
+                    true,
+                    Some(&config_path),
+                )?;
+                checked_images.insert(target.image);
+            }
+        }
+    }
+    let comms_backend = args.backend.unwrap_or(config.backend);
+    if comms_backend == BackendKind::Docker && !checked_images.contains(&config.docker.image) {
+        ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
+    let comms_guard = start_comms_server(&config, args.backend, None, &commdir, &ctx)?;
+    let comms_socket_dir = comms_guard.socket_dir().to_path_buf();
     let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
-    let result = run_agent_loop_with_log(
+
+    if instances.len() == 1 {
+        let inst = &instances[0];
+        let mut overrides = base_overrides;
+        if inst.readonly {
+            overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
+        }
+        let opts = AgentOptions {
+            command: inst.command.clone(),
+            name: inst.name.clone(),
+            comms_socket_dir,
+            teammates: Vec::new(),
+            prompt: inst.prompt.clone(),
+            max_iterations: inst.max_iterations,
+            overrides,
+        };
+        let result = run_agent_loop_with_log(
+            &config,
+            &opts,
+            &ctx,
+            &inspector,
+            &mut log_writer,
+            |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+        )?;
+        drop(comms_guard);
+
+        let iter_label = if result.iterations_run == 1 {
+            "iteration"
+        } else {
+            "iterations"
+        };
+        println!(
+            "\n=== Agent Completed ({} {}) ===",
+            result.iterations_run, iter_label
+        );
+
+        if !result.summary.is_empty() {
+            println!("\nSummary:\n{}", result.summary);
+        }
+
+        return finalize_agent_changes(
+            &ctx.cwd,
+            &commdir,
+            &result.final_worktree,
+            result.head_moved,
+            &result.commit_message,
+            args.log_file.as_deref(),
+            is_interactive,
+            args.no_prompt,
+        );
+    }
+
+    let _ = writeln!(
+        log_writer,
+        "[ai agent] Starting agent composition ({} instances: {})",
+        instances.len(),
+        all_names.join(", ")
+    );
+    let _ = writeln!(
+        log_writer,
+        "[ai agent]   comms log directory: {}",
+        commdir.display()
+    );
+    let _ = log_writer.flush();
+
+    let outcomes = run_agent_composition_with_log(
         &config,
-        &opts,
+        &instances,
+        &comms_socket_dir,
+        &base_overrides,
         &ctx,
         &inspector,
         &mut log_writer,
-        |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
-    )?;
-
-    let iter_label = if result.iterations_run == 1 {
-        "iteration"
-    } else {
-        "iterations"
-    };
-    println!(
-        "\n=== Agent Completed ({} {}) ===",
-        result.iterations_run, iter_label
+        |_agent_name, inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
     );
+    drop(comms_guard);
 
-    if !result.summary.is_empty() {
-        println!("\nSummary:\n{}", result.summary);
+    let mut failures = Vec::new();
+    let mut head_moved = false;
+    let mut primary_commit_message: Option<String> = None;
+    let mut fallback_commit_message: Option<String> = None;
+
+    println!(
+        "\n=== Agent Composition Summary ({} instances) ===",
+        outcomes.len()
+    );
+    for outcome in &outcomes {
+        match &outcome.result {
+            Ok(res) => {
+                let iter_label = if res.iterations_run == 1 {
+                    "iteration"
+                } else {
+                    "iterations"
+                };
+                let access_tag = if outcome.instance.readonly {
+                    " [read-only]"
+                } else {
+                    ""
+                };
+                println!(
+                    "\n- '{}'{} completed in {} {}",
+                    outcome.instance.name, access_tag, res.iterations_run, iter_label
+                );
+                if !res.summary.is_empty() {
+                    println!("  Summary:\n{}", indent_block(&res.summary, "    "));
+                }
+                if res.head_moved {
+                    head_moved = true;
+                }
+                if !res.commit_message.trim().is_empty() {
+                    if !outcome.instance.readonly && primary_commit_message.is_none() {
+                        primary_commit_message = Some(res.commit_message.clone());
+                    } else if fallback_commit_message.is_none() {
+                        fallback_commit_message = Some(res.commit_message.clone());
+                    }
+                }
+            }
+            Err(err) => {
+                println!("\n- '{}' FAILED: {err}", outcome.instance.name);
+                failures.push(format!("{}: {err}", outcome.instance.name));
+            }
+        }
     }
 
-    if result.head_moved {
+    if !failures.is_empty() {
+        bail!(
+            "{} of {} agents failed ({}). Any partial changes remain in the working tree; comms logs are in '{}'.",
+            failures.len(),
+            outcomes.len(),
+            failures.join("; "),
+            commdir.display()
+        );
+    }
+
+    let final_worktree = inspector.snapshot(&ctx.cwd);
+    let commit_message = primary_commit_message
+        .or(fallback_commit_message)
+        .unwrap_or_else(|| "Apply changes from agent composition".to_string());
+
+    finalize_agent_changes(
+        &ctx.cwd,
+        &commdir,
+        &final_worktree,
+        head_moved,
+        &commit_message,
+        args.log_file.as_deref(),
+        is_interactive,
+        args.no_prompt,
+    )
+}
+
+fn indent_block(text: &str, prefix: &str) -> String {
+    text.lines()
+        .map(|l| format!("{prefix}{l}"))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_agent_changes(
+    cwd: &Path,
+    commdir: &Path,
+    final_worktree: &ai::agent::git::WorktreeSnapshot,
+    head_moved: bool,
+    commit_message: &str,
+    log_file: Option<&Path>,
+    is_interactive: bool,
+    no_prompt: bool,
+) -> Result<()> {
+    if head_moved {
         eprintln!(
             "\nWarning: git HEAD changed during the agent run; review 'git log' carefully before committing."
         );
     }
 
-    if result.final_worktree.is_git_repo {
+    if final_worktree.is_git_repo {
         println!("\nWorking tree changes:");
-        if result.final_worktree.has_changes() {
-            println!("{}", result.final_worktree.status_short);
-            if !result.final_worktree.diff_stat.is_empty() {
-                println!("\n{}", result.final_worktree.diff_stat);
+        if final_worktree.has_changes() {
+            println!("{}", final_worktree.status_short);
+            if !final_worktree.diff_stat.is_empty() {
+                println!("\n{}", final_worktree.diff_stat);
             }
         } else {
-            println!("(no uncommitted changes detected in '{}')", ctx.cwd.display());
+            println!("(no uncommitted changes detected in '{}')", cwd.display());
         }
     }
 
     println!("\nPrepared git commit message:");
     println!("----------------------------------------");
-    println!("{}", result.commit_message);
+    println!("{commit_message}");
     println!("----------------------------------------");
 
-    let saved_msg_path = match &result.final_worktree.git_dir {
+    let saved_msg_path = match &final_worktree.git_dir {
         Some(git_dir) => {
-            let path = write_commit_message(git_dir, &result.commit_message)?;
+            let path = write_commit_message(git_dir, commit_message)?;
             println!("Saved commit message to: {}", path.display());
             Some(path)
         }
         None => None,
     };
 
-    if let Some(log_path) = &args.log_file {
+    println!("Comms log directory: {}", commdir.display());
+    if let Some(log_path) = log_file {
         println!("Saved activity log to: {}", log_path.display());
     }
 
-    if result.final_worktree.is_git_repo && result.final_worktree.has_changes() {
+    if final_worktree.is_git_repo && final_worktree.has_changes() {
         if let Some(msg_path) = &saved_msg_path {
-            if is_interactive && !args.no_prompt && prompt_for_commit_approval()? {
-                let commit_out = stage_and_commit(&ctx.cwd, msg_path)?;
+            if is_interactive && !no_prompt && prompt_for_commit_approval()? {
+                let commit_out = stage_and_commit(cwd, msg_path)?;
                 if commit_out.is_empty() {
                     println!("Committed changes.");
                 } else {
@@ -415,16 +677,16 @@ fn run_agent(args: AgentArgs) -> Result<()> {
                 return Ok(());
             }
 
-            let cwd_esc = shell_escape(&ctx.cwd.to_string_lossy());
+            let cwd_esc = shell_escape(&cwd.to_string_lossy());
             let msg_esc = shell_escape(&msg_path.to_string_lossy());
             println!("\nChanges left in the working tree for your approval.");
             println!("To commit them with the prepared message:");
             println!("  git -C {cwd_esc} add -A -- . && git -C {cwd_esc} commit -F {msg_esc}");
         }
-    } else if !result.final_worktree.is_git_repo {
+    } else if !final_worktree.is_git_repo {
         println!(
             "\nNote: '{}' is not inside a git repository (or 'git' is not installed); changes remain in the working tree.",
-            ctx.cwd.display()
+            cwd.display()
         );
     }
 
@@ -432,8 +694,6 @@ fn run_agent(args: AgentArgs) -> Result<()> {
 }
 
 fn run_review(args: ReviewArgs) -> Result<()> {
-    validate_agent_name(&args.name)?;
-    let (commdir, _) = resolve_commdir(&args.commdir)?;
     if args.max_iterations == 0 {
         bail!("--max-iterations must be at least 1");
     }
@@ -443,55 +703,97 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         }
     }
 
+    let ctx = HostContext::from_current_env()?;
+    let project = load_project(&args.project, &ctx.home)?;
+    let name = match args.name {
+        Some(n) => {
+            validate_agent_name(&n)?;
+            n
+        }
+        None => project.name,
+    };
+    let (commdir, _) = resolve_commdir(&project.commdir)?;
+
     let focus_joined = args.focus.join(" ");
-    let focus = if focus_joined.trim().is_empty() {
-        None
-    } else {
+    let focus = if !focus_joined.trim().is_empty() {
         Some(focus_joined)
+    } else {
+        project.prompt
     };
 
-    let ctx = HostContext::from_current_env()?;
     let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
-    let ctx = ctx.with_workdir(&args.cwd)?;
+    let ctx = ctx.with_workdir(&project.cwd)?;
     let staged_creds = if !args.dry_run {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
         None
     };
 
-    let opts = ReviewOptions {
-        command: DEFAULT_REVIEW_AGENT.to_string(),
-        name: args.name,
-        commdir: commdir.clone(),
-        focus,
-        base_ref: args.base,
-        max_iterations: args.max_iterations,
-        overrides: InvocationOverrides {
-            backend: args.backend,
-            docker_image: None,
-            workdir_access: Some(WorkdirAccess::ReadOnly),
-            comms_dir: Some(commdir),
-            extra_copies: staged_creds
-                .as_ref()
-                .map(|c| c.seed_copies())
-                .unwrap_or_default(),
-        },
+    let base_overrides = InvocationOverrides {
+        backend: args.backend,
+        docker_image: None,
+        workdir_access: Some(WorkdirAccess::ReadOnly),
+        comms_socket_dir: None,
+        extra_copies: staged_creds
+            .as_ref()
+            .map(|c| c.seed_copies())
+            .unwrap_or_default(),
+        extra_env: BTreeMap::new(),
     };
 
     let inspector = GitReviewInspector;
     if args.dry_run {
+        let placeholder_sock_dir = allocate_socket_dir_path(&ctx);
+        let comms_plan = build_comms_server_plan(
+            &config,
+            args.backend,
+            None,
+            &commdir,
+            &placeholder_sock_dir,
+            &ctx,
+        )?;
+        let opts = ReviewOptions {
+            command: DEFAULT_REVIEW_AGENT.to_string(),
+            name: name.clone(),
+            comms_socket_dir: placeholder_sock_dir,
+            focus,
+            base_ref: args.base,
+            max_iterations: args.max_iterations,
+            overrides: base_overrides,
+        };
         let invocation = build_first_review_invocation(&config, &opts, &ctx, &inspector)?;
+        println!("# Comms server (logs to {})", commdir.display());
+        println!("{}", comms_plan.invocation.format_shell_command());
+        println!("\n# Review agent '{}'", name);
         println!("{}", invocation.format_shell_command());
         return Ok(());
     }
 
-    if let Some(target) = resolve_docker_target(&config, &opts.command, &opts.overrides)? {
-        ensure_docker_image_ready_with_config(
+    let mut checked_images: BTreeSet<String> = BTreeSet::new();
+    if let Some(target) = resolve_docker_target(&config, DEFAULT_REVIEW_AGENT, &base_overrides)? {
+        ensure_docker_image_ready_for(
             &target.image,
             target.block_local_network,
+            true,
             Some(&config_path),
         )?;
+        checked_images.insert(target.image);
     }
+    let comms_backend = args.backend.unwrap_or(config.backend);
+    if comms_backend == BackendKind::Docker && !checked_images.contains(&config.docker.image) {
+        ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
+    }
+
+    let comms_guard = start_comms_server(&config, args.backend, None, &commdir, &ctx)?;
+    let opts = ReviewOptions {
+        command: DEFAULT_REVIEW_AGENT.to_string(),
+        name,
+        comms_socket_dir: comms_guard.socket_dir().to_path_buf(),
+        focus,
+        base_ref: args.base,
+        max_iterations: args.max_iterations,
+        overrides: base_overrides,
+    };
 
     let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
     let result = run_review_loop_with_log(
@@ -502,6 +804,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         &mut log_writer,
         |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
     )?;
+    drop(comms_guard);
 
     let report = format_review_report(&result);
     println!("\n{report}");
@@ -598,6 +901,7 @@ fn main() -> Result<()> {
         Commands::Build(args) => run_image_build(args.ubuntu.as_deref(), false, args.dry_run),
         Commands::Rebuild(args) => run_image_build(args.ubuntu.as_deref(), true, args.dry_run),
         Commands::Isolate(args) => run_isolate(args),
+        Commands::Project(args) => run_project(args),
         Commands::Agent(args) => run_agent(args),
         Commands::Review(args) => run_review(args),
     }
@@ -711,32 +1015,75 @@ mod tests {
     }
 
     #[test]
-    fn parses_agent_cwd_command_and_prompt() {
+    fn parses_project_new_subcommand() {
+        assert!(Cli::try_parse_from(["ai", "project", "new"]).is_err());
+
+        let cli = Cli::try_parse_from(["ai", "project", "new", "project.yaml"]).unwrap();
+        let Commands::Project(ProjectArgs {
+            command: ProjectCommands::New(new_args),
+        }) = cli.command
+        else {
+            panic!("expected project new subcommand");
+        };
+        assert_eq!(new_args.path, PathBuf::from("project.yaml"));
+        assert!(new_args.cwd.is_none());
+        assert!(new_args.commdir.is_none());
+        assert!(new_args.name.is_none());
+        assert!(new_args.prompt.is_none());
+        assert!(!new_args.force);
+
         let cli = Cli::try_parse_from([
             "ai",
-            "agent",
-            "/tmp/proj",
+            "project",
+            "new",
+            "--cwd",
+            "/tmp/repo",
+            "--commdir",
             "/tmp/comms",
+            "--name",
             "coder-1",
-            "agy",
-            "add unit tests for config parsing",
+            "--prompt",
+            "build feature X",
+            "--force",
+            "my-project.yaml",
         ])
         .unwrap();
-        let Commands::Agent(agent) = cli.command else {
-            panic!("expected agent subcommand");
+        let Commands::Project(ProjectArgs {
+            command: ProjectCommands::New(new_args),
+        }) = cli.command
+        else {
+            panic!("expected project new subcommand");
         };
-        assert_eq!(agent.cwd, PathBuf::from("/tmp/proj"));
-        assert_eq!(agent.commdir, PathBuf::from("/tmp/comms"));
-        assert_eq!(agent.name, "coder-1");
-        assert_eq!(agent.command, "agy");
-        assert_eq!(agent.prompt, vec!["add unit tests for config parsing"]);
-        assert_eq!(agent.max_iterations, DEFAULT_MAX_ITERATIONS);
-        assert!(!agent.dry_run);
-        assert!(!agent.no_prompt);
+        assert_eq!(new_args.path, PathBuf::from("my-project.yaml"));
+        assert_eq!(new_args.cwd.as_deref(), Some("/tmp/repo"));
+        assert_eq!(new_args.commdir.as_deref(), Some("/tmp/comms"));
+        assert_eq!(new_args.name.as_deref(), Some("coder-1"));
+        assert_eq!(new_args.prompt.as_deref(), Some("build feature X"));
+        assert!(new_args.force);
     }
 
     #[test]
-    fn parses_agent_options_and_multi_word_prompt() {
+    fn parses_agent_project_optional_command_and_optional_prompt() {
+        let cli = Cli::try_parse_from(["ai", "agent", "project.yaml"]).unwrap();
+        let Commands::Agent(agent) = cli.command else {
+            panic!("expected agent subcommand");
+        };
+        assert_eq!(agent.project, PathBuf::from("project.yaml"));
+        assert!(agent.command.is_none());
+        assert!(agent.prompt.is_empty());
+        assert!(agent.name.is_none());
+        assert_eq!(agent.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert!(!agent.dry_run);
+        assert!(!agent.no_prompt);
+
+        let cli = Cli::try_parse_from(["ai", "agent", "project.yaml", "agy"]).unwrap();
+        let Commands::Agent(agent) = cli.command else {
+            panic!("expected agent subcommand");
+        };
+        assert_eq!(agent.project, PathBuf::from("project.yaml"));
+        assert_eq!(agent.command.as_deref(), Some("agy"));
+        assert!(agent.prompt.is_empty());
+
         let cli = Cli::try_parse_from([
             "ai",
             "agent",
@@ -748,9 +1095,9 @@ mod tests {
             "--no-prompt",
             "--log-file",
             "/tmp/agent.log",
-            ".",
-            "./comms",
+            "--name",
             "worker_a",
+            "my-proj.yaml",
             "agy",
             "fix",
             "the",
@@ -765,26 +1112,21 @@ mod tests {
         assert_eq!(agent.log_file, Some(PathBuf::from("/tmp/agent.log")));
         assert_eq!(agent.backend, Some(BackendKind::Bwrap));
         assert_eq!(agent.max_iterations, 4);
-        assert_eq!(agent.cwd, PathBuf::from("."));
-        assert_eq!(agent.commdir, PathBuf::from("./comms"));
-        assert_eq!(agent.name, "worker_a");
-        assert_eq!(agent.command, "agy");
+        assert_eq!(agent.name.as_deref(), Some("worker_a"));
+        assert_eq!(agent.project, PathBuf::from("my-proj.yaml"));
+        assert_eq!(agent.command.as_deref(), Some("agy"));
         assert_eq!(agent.prompt, vec!["fix", "the", "bug"]);
 
         // `--ubuntu` is no longer an agent option (it moved to `build` / `rebuild`).
-        assert!(Cli::try_parse_from([
-            "ai", "agent", "--ubuntu", "24.04", ".", "./comms", "worker_a", "agy", "hi"
-        ])
-        .is_err());
+        assert!(
+            Cli::try_parse_from(["ai", "agent", "--ubuntu", "24.04", "project.yaml", "agy"])
+                .is_err()
+        );
     }
 
     #[test]
-    fn agent_requires_cwd_command_and_prompt() {
+    fn agent_requires_project() {
         assert!(Cli::try_parse_from(["ai", "agent"]).is_err());
-        assert!(Cli::try_parse_from(["ai", "agent", "."]).is_err());
-        assert!(Cli::try_parse_from(["ai", "agent", ".", "./comms"]).is_err());
-        assert!(Cli::try_parse_from(["ai", "agent", ".", "./comms", "coder"]).is_err());
-        assert!(Cli::try_parse_from(["ai", "agent", ".", "./comms", "coder", "agy"]).is_err());
     }
 
     #[test]
@@ -799,6 +1141,10 @@ mod tests {
         assert_eq!(err_rebuild_h.kind(), ErrorKind::DisplayHelp);
         let err_sub_h = Cli::try_parse_from(["ai", "isolate", "--help"]).unwrap_err();
         assert_eq!(err_sub_h.kind(), ErrorKind::DisplayHelp);
+        let err_proj_h = Cli::try_parse_from(["ai", "project", "--help"]).unwrap_err();
+        assert_eq!(err_proj_h.kind(), ErrorKind::DisplayHelp);
+        let err_proj_new_h = Cli::try_parse_from(["ai", "project", "new", "--help"]).unwrap_err();
+        assert_eq!(err_proj_new_h.kind(), ErrorKind::DisplayHelp);
         let err_agent_h = Cli::try_parse_from(["ai", "agent", "--help"]).unwrap_err();
         assert_eq!(err_agent_h.kind(), ErrorKind::DisplayHelp);
         let err_review_h = Cli::try_parse_from(["ai", "review", "--help"]).unwrap_err();
@@ -807,14 +1153,12 @@ mod tests {
 
     #[test]
     fn parses_review_subcommand_with_and_without_focus() {
-        let cli = Cli::try_parse_from(["ai", "review", "/tmp/proj", "/tmp/comms", "reviewer-1"])
-            .unwrap();
+        let cli = Cli::try_parse_from(["ai", "review", "project.yaml"]).unwrap();
         let Commands::Review(rev) = cli.command else {
             panic!("expected review subcommand");
         };
-        assert_eq!(rev.cwd, PathBuf::from("/tmp/proj"));
-        assert_eq!(rev.commdir, PathBuf::from("/tmp/comms"));
-        assert_eq!(rev.name, "reviewer-1");
+        assert_eq!(rev.project, PathBuf::from("project.yaml"));
+        assert!(rev.name.is_none());
         assert!(rev.focus.is_empty());
         assert!(rev.base.is_none());
         assert!(rev.output.is_none());
@@ -836,9 +1180,9 @@ mod tests {
             "/tmp/review.md",
             "--log-file",
             "/tmp/review.log",
-            ".",
-            "./comms",
+            "--name",
             "sec_reviewer",
+            "my-proj.yaml",
             "check",
             "error",
             "handling",
@@ -853,13 +1197,10 @@ mod tests {
         assert_eq!(rev.max_iterations, 2);
         assert_eq!(rev.output, Some(PathBuf::from("/tmp/review.md")));
         assert_eq!(rev.log_file, Some(PathBuf::from("/tmp/review.log")));
-        assert_eq!(rev.cwd, PathBuf::from("."));
-        assert_eq!(rev.commdir, PathBuf::from("./comms"));
-        assert_eq!(rev.name, "sec_reviewer");
+        assert_eq!(rev.name.as_deref(), Some("sec_reviewer"));
+        assert_eq!(rev.project, PathBuf::from("my-proj.yaml"));
         assert_eq!(rev.focus, vec!["check", "error", "handling"]);
 
         assert!(Cli::try_parse_from(["ai", "review"]).is_err());
-        assert!(Cli::try_parse_from(["ai", "review", "."]).is_err());
-        assert!(Cli::try_parse_from(["ai", "review", ".", "./comms"]).is_err());
     }
 }

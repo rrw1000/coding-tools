@@ -4,12 +4,15 @@ use ai::isolate::config::{
     default_config_path, BackendKind, Config, WorkdirAccess, DEFAULT_CONFIG_YAML,
 };
 use ai::isolate::credentials::{stage_agy_host_credentials_with_lookup, KeyringLookup};
-use ai::isolate::image::ISOLATE_NET_INIT_PATH;
-use ai::isolate::runner::{build_invocation, HostContext, InvocationOverrides, RunOutput};
+use ai::isolate::image::{ISOLATE_COMMS_SERVER_SCRIPT, ISOLATE_NET_INIT_PATH};
+use ai::isolate::runner::{
+    build_invocation, HostContext, InvocationOverrides, RunOutput, COMMS_SOCKET_CONTAINER_DIR,
+    COMMS_SOCKET_CONTAINER_PATH,
+};
 use ai::review::{
-    build_first_review_invocation, build_review_prompt, format_review_report, parse_review_status,
-    run_review_loop, run_review_loop_with_log, ReviewOptions, ReviewPromptContext, ReviewStatus,
-    ReviewVerdict,
+    build_first_review_invocation, build_review_prompt, effective_review_overrides,
+    format_review_report, parse_review_status, run_review_loop, run_review_loop_with_log,
+    ReviewOptions, ReviewPromptContext, ReviewStatus, ReviewVerdict,
 };
 use anyhow::Result;
 use std::collections::BTreeMap;
@@ -182,16 +185,16 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
         },
     };
 
-    let commdir = tmp.path().join("comms");
-    fs::create_dir_all(&commdir).unwrap();
-    let canonical_commdir = fs::canonicalize(&commdir).unwrap();
+    let sock_dir = tmp.path().join("comms-sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let canonical_sock_dir = fs::canonicalize(&sock_dir).unwrap();
 
-    // 1. Docker backend mounts CWD read-only (`:ro`), mounts commdir read-write at `/comms`,
-    //    disables TTY, and reuses isolate's container setup.
+    // 1. Docker backend mounts CWD read-only (`:ro`), mounts comms socket dir at
+    //    `/run/isolate-comms` (never mounting `/comms` directly), disables TTY, and reuses isolate.
     let opts = ReviewOptions {
         command: "agy".to_string(),
         name: "reviewer-1".to_string(),
-        commdir: commdir.clone(),
+        comms_socket_dir: sock_dir.clone(),
         focus: Some("check edge cases".to_string()),
         base_ref: None,
         max_iterations: 3,
@@ -203,11 +206,25 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
 
     let ro_cwd_mount = format!("{}:{}:ro", ctx.cwd.display(), ctx.cwd.display());
     let rw_cwd_mount = format!("{}:{}", ctx.cwd.display(), ctx.cwd.display());
-    let comms_mount = format!("{}:/comms", canonical_commdir.display());
+    let sock_mount = format!(
+        "{}:{COMMS_SOCKET_CONTAINER_DIR}",
+        canonical_sock_dir.display()
+    );
     assert!(docker_inv.args.windows(2).any(|w| w == ["-v", &ro_cwd_mount]));
     assert!(!docker_inv.args.windows(2).any(|w| w == ["-v", &rw_cwd_mount]));
-    assert!(docker_inv.args.windows(2).any(|w| w == ["-v", &comms_mount]));
-    assert!(docker_inv.args.windows(2).any(|w| w == ["--add-dir", "/comms"]));
+    assert!(docker_inv.args.windows(2).any(|w| w == ["-v", &sock_mount]));
+    assert!(!docker_inv.args.iter().any(|a| a.ends_with(":/comms")));
+    assert!(!docker_inv.args.windows(2).any(|w| w == ["--add-dir", "/comms"]));
+    assert!(docker_inv.args.windows(2).any(|w| {
+        w == [
+            "-e",
+            &format!("ISOLATE_COMMS_SOCKET={COMMS_SOCKET_CONTAINER_PATH}"),
+        ]
+    }));
+    assert!(docker_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["-e", "ISOLATE_AGENT_NAME=reviewer-1"]));
 
     let print_idx = docker_inv
         .args
@@ -220,8 +237,8 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     assert!(prompt.contains("**Security**"));
     assert!(prompt.contains("**Style**"));
     assert!(prompt.contains("`reviewer-1`"));
-    assert!(prompt.contains("/comms"));
-    assert!(prompt.contains("<date>_<time>_reviewer-1.txt"));
+    assert!(prompt.contains("comms announce"));
+    assert!(prompt.contains(COMMS_SOCKET_CONTAINER_PATH));
     assert!(prompt.contains("check edge cases"));
     assert!(prompt.contains("uncommitted working tree changes"));
     assert!(prompt.contains("+new"));
@@ -233,32 +250,23 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
         &cfg,
         "agy",
         &expected_args,
-        &InvocationOverrides {
-            backend: None,
-            docker_image: None,
-            workdir_access: Some(WorkdirAccess::ReadOnly),
-            comms_dir: Some(commdir.clone()),
-            extra_copies: Vec::new(),
-        },
+        &effective_review_overrides(&opts),
         &non_tty_ctx,
     )
     .unwrap();
     assert_eq!(docker_inv, isolate_inv);
 
-    // 2. Bubblewrap backend forces `--ro-bind` for CWD and `--bind` for `/comms`.
+    // 2. Bubblewrap backend forces `--ro-bind` for CWD and `--bind` for `/run/isolate-comms`.
     let bwrap_opts = ReviewOptions {
         command: "agy".to_string(),
         name: "reviewer-bwrap".to_string(),
-        commdir: commdir.clone(),
+        comms_socket_dir: sock_dir.clone(),
         focus: None,
         base_ref: None,
         max_iterations: 2,
         overrides: InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
-            docker_image: None,
-            workdir_access: None,
-            comms_dir: None,
-            extra_copies: Vec::new(),
+            ..InvocationOverrides::default()
         },
     };
     let bwrap_inv = build_first_review_invocation(&cfg, &bwrap_opts, &ctx, &inspector).unwrap();
@@ -275,16 +283,17 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     assert!(bwrap_inv.args.windows(3).any(|w| {
         w == [
             "--bind",
-            &canonical_commdir.display().to_string(),
-            "/comms",
+            &canonical_sock_dir.display().to_string(),
+            COMMS_SOCKET_CONTAINER_DIR,
         ]
     }));
+    assert!(!bwrap_inv.args.iter().any(|a| a == "/comms"));
 
     // 3. Rejects unsupported commands like `bash` via shared `validate_agent_command`.
     let bash_opts = ReviewOptions {
         command: "bash".to_string(),
         name: "reviewer-1".to_string(),
-        commdir,
+        comms_socket_dir: sock_dir,
         focus: None,
         base_ref: None,
         max_iterations: 2,
@@ -365,7 +374,7 @@ fn review_loop_streams_logs_handles_retries_and_formats_report() {
     let opts = ReviewOptions {
         command: "agy".to_string(),
         name: "sec-reviewer".to_string(),
-        commdir: tmp.path().join("comms"),
+        comms_socket_dir: tmp.path().join("comms-sock"),
         focus: Some("security and error handling".to_string()),
         base_ref: Some("main".to_string()),
         max_iterations: 4,
@@ -533,6 +542,7 @@ fn cli_review_e2e_dry_run_old_config_error_and_full_run() {
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("rev-project.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let docker_log = tmp.path().join("docker.log");
@@ -542,6 +552,15 @@ fn cli_review_e2e_dry_run_old_config_error_and_full_run() {
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&local_bin).unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
+    fs::write(
+        &project_file,
+        format!(
+            "name: rev-bot\ncwd: {}\ncommdir: {}\nprompt: check logging\n",
+            repo.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
 
     run_git(&repo, &["init"]);
@@ -552,6 +571,9 @@ fn cli_review_e2e_dry_run_old_config_error_and_full_run() {
     run_git(&repo, &["commit", "-m", "init"]);
     fs::write(repo.join("app.rs"), "fn main() { println!(\"hi\"); }\n").unwrap();
 
+    let comms_server_js = tmp.path().join("isolate-comms-server.js");
+    fs::write(&comms_server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
+
     let fake_docker = fake_bin.join("docker");
     let script = format!(
         r#"#!/bin/sh
@@ -559,13 +581,33 @@ set -e
 printf '%s\n' "$*" >> {log}
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
     if [ "$3" = "isolate" ]; then
-        echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1"}}}}}}]'
+        echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1","ai.isolate.comms":"1"}}}}}}]'
         exit 0
     fi
     echo '[{{"Id":"sha256:old","Config":{{"Labels":null}}}}]'
     exit 0
 fi
+if [ "$1" = "stop" ]; then
+    exit 0
+fi
 if [ "$1" = "run" ]; then
+    case " $* " in
+        *" /usr/local/sbin/isolate-comms-server "*)
+            host_comms=""
+            host_sock=""
+            prev=""
+            for arg in "$@"; do
+                if [ "$prev" = "-v" ]; then
+                    case "$arg" in
+                        *:/comms) host_comms="${{arg%:/comms}}" ;;
+                        *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
+                    esac
+                fi
+                prev="$arg"
+            done
+            exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
+            ;;
+    esac
     cat <<'EOF'
 Inspecting app.rs changes...
 <ai_review_status>
@@ -581,6 +623,7 @@ fi
 exit 1
 "#,
         log = docker_log.display(),
+        server_js = comms_server_js.display(),
     );
     fs::write(&fake_docker, script).unwrap();
     let mut perms = fs::metadata(&fake_docker).unwrap().permissions();
@@ -591,20 +634,12 @@ exit 1
     let path_env = format!("{}:{}", fake_bin.display(), existing_path);
     let bin = env!("CARGO_BIN_EXE_ai");
 
-    // 1. `--dry-run` prints a read-only CWD + read-write `/comms` docker command without running docker
-    //    or creating a non-existent `commdir`.
+    // 1. `--dry-run` loads cwd/commdir/name/prompt from the project YAML and prints the comms
+    //    server + read-only CWD review docker command without running docker or creating `commdir`.
     let dry = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args([
-            "review",
-            "--dry-run",
-            repo.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "rev-bot",
-            "check",
-            "logging",
-        ])
+        .args(["review", "--dry-run", project_file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -615,22 +650,27 @@ exit 1
     assert!(!comm_dir.exists(), "--dry-run must not create missing commdir");
     let dry_stdout = String::from_utf8_lossy(&dry.stdout);
     let canonical_repo = fs::canonicalize(&repo).unwrap();
-    assert!(dry_stdout.contains(&format!(
+    let (comms_part, rev_part) = dry_stdout
+        .split_once("# Review agent 'rev-bot'")
+        .expect("expected comms server + review agent sections");
+    assert!(comms_part.contains(&format!(
+        "-v {}:/comms",
+        fs::canonicalize(tmp.path()).unwrap().join("comms").display()
+    )));
+    assert!(rev_part.contains(&format!(
         "-v {}:{}:ro",
         canonical_repo.display(),
         canonical_repo.display()
     )));
-    assert!(dry_stdout.contains(&format!(
-        "-v {}:/comms",
-        fs::canonicalize(tmp.path()).unwrap().join("comms").display()
-    )));
-    assert!(dry_stdout.contains("--add-dir /comms"));
-    assert!(dry_stdout.contains("/usr/local/bin/agy"));
-    assert!(dry_stdout.contains(ISOLATE_NET_INIT_PATH));
-    assert!(dry_stdout.contains("style, logic, and security"));
-    assert!(dry_stdout.contains("rev-bot"));
-    assert!(dry_stdout.contains("<date>_<time>_rev-bot.txt"));
-    assert!(dry_stdout.contains("check logging"));
+    assert!(!rev_part.contains(":/comms"));
+    assert!(rev_part.contains(":/run/isolate-comms"));
+    assert!(!rev_part.contains("--add-dir /comms"));
+    assert!(rev_part.contains("/usr/local/bin/agy"));
+    assert!(rev_part.contains(ISOLATE_NET_INIT_PATH));
+    assert!(rev_part.contains("style, logic, and security"));
+    assert!(rev_part.contains("ISOLATE_AGENT_NAME=rev-bot"));
+    assert!(rev_part.contains("comms announce"));
+    assert!(rev_part.contains("check logging"));
     assert!(!docker_log.exists());
 
     // 2. Full run creates `commdir`, executes review, prints formatted report, and saves `--output` & `--log-file`.
@@ -643,9 +683,7 @@ exit 1
             report_file.to_str().unwrap(),
             "--log-file",
             log_file.to_str().unwrap(),
-            repo.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "rev-bot",
+            project_file.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -677,12 +715,7 @@ exit 1
     let old_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args([
-            "review",
-            repo.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "rev-bot",
-        ])
+        .args(["review", project_file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!old_out.status.success());
@@ -696,16 +729,14 @@ exit 1
     assert!(cfg_path.exists());
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), old_yaml);
 
-    // 4. Rejects `--max-iterations 0`, missing positional args, and invalid `<name>`.
+    // 4. Rejects `--max-iterations 0`, missing project arg, and invalid `--name`.
     let zero_iter = Command::new(bin)
         .env("HOME", &home)
         .args([
             "review",
             "--max-iterations",
             "0",
-            repo.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "rev-bot",
+            project_file.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -715,20 +746,20 @@ exit 1
         .env("HOME", &home)
         .args([
             "review",
-            repo.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
+            "--name",
             "bad/name",
+            project_file.to_str().unwrap(),
         ])
         .output()
         .unwrap();
     assert!(!bad_name.status.success());
 
-    let missing_cwd = Command::new(bin)
+    let missing_proj = Command::new(bin)
         .env("HOME", &home)
         .args(["review"])
         .output()
         .unwrap();
-    assert!(!missing_cwd.status.success());
+    assert!(!missing_proj.status.success());
 }
 
 struct FakeKeyring(BTreeMap<(String, String), String>);
@@ -828,11 +859,9 @@ commands:
             "agy",
             &[],
             &InvocationOverrides {
-                backend: None,
-                docker_image: None,
                 workdir_access: Some(WorkdirAccess::ReadOnly),
-                comms_dir: None,
                 extra_copies: seeds,
+                ..InvocationOverrides::default()
             },
             &ctx,
         )
@@ -886,6 +915,7 @@ fn cli_review_transfers_keyring_credentials_from_host_via_secret_tool_and_cleans
     let runtime_dir = tmp.path().join("runtime");
     let repo = tmp.path().join("repo");
     let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("project.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let captured_token_file = tmp.path().join("captured-token.txt");
@@ -920,8 +950,11 @@ exit 1
     .unwrap();
     fs::set_permissions(&fake_secret_tool, fs::Permissions::from_mode(0o755)).unwrap();
 
-    // Fake `docker` that locates the staged `-v <host_file>:/run/isolate-seed/...:ro` mount
-    // and records its path and contents to verify the token was transferred into the container.
+    let comms_server_js = tmp.path().join("isolate-comms-server.js");
+    fs::write(&comms_server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
+
+    // Fake `docker` that runs the real comms server, locates the staged
+    // `-v <host_file>:/run/isolate-seed/...:ro` mount, and records its path and contents.
     let fake_docker = fake_bin.join("docker");
     fs::write(
         &fake_docker,
@@ -929,10 +962,30 @@ exit 1
             r#"#!/bin/sh
 set -e
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
-    echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1"}}}}}}]'
+    echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1","ai.isolate.comms":"1"}}}}}}]'
+    exit 0
+fi
+if [ "$1" = "stop" ]; then
     exit 0
 fi
 if [ "$1" = "run" ]; then
+    case " $* " in
+        *" /usr/local/sbin/isolate-comms-server "*)
+            host_comms=""
+            host_sock=""
+            prev=""
+            for arg in "$@"; do
+                if [ "$prev" = "-v" ]; then
+                    case "$arg" in
+                        *:/comms) host_comms="${{arg%:/comms}}" ;;
+                        *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
+                    esac
+                fi
+                prev="$arg"
+            done
+            exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
+            ;;
+    esac
     prev=""
     for arg in "$@"; do
         if [ "$prev" = "-v" ]; then
@@ -959,6 +1012,7 @@ EOF
 fi
 exit 1
 "#,
+            server_js = comms_server_js.display(),
             path_out = captured_path_file.display(),
             tok_out = captured_token_file.display(),
         ),
@@ -970,17 +1024,22 @@ exit 1
     let path_env = format!("{}:{}", fake_bin.display(), existing_path);
     let bin = env!("CARGO_BIN_EXE_ai");
 
+    fs::write(
+        &project_file,
+        format!(
+            "name: rev-1\ncwd: {}\ncommdir: {}\n",
+            repo.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+
     let out = Command::new(bin)
         .env("HOME", &home)
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("PATH", &path_env)
-        .args([
-            "review",
-            repo.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "rev-1",
-        ])
+        .args(["review", project_file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(

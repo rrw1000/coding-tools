@@ -249,10 +249,7 @@ commands:
         &["--help".to_string()],
         &InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
-            docker_image: None,
-            workdir_access: None,
-            comms_dir: None,
-            extra_copies: Vec::new(),
+            ..InvocationOverrides::default()
         },
         &ctx,
     )
@@ -445,10 +442,7 @@ commands:
         &["-p".to_string(), "hi".to_string()],
         &InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
-            docker_image: None,
-            workdir_access: None,
-            comms_dir: None,
-            extra_copies: Vec::new(),
+            ..InvocationOverrides::default()
         },
         &ctx,
     )
@@ -556,11 +550,8 @@ commands:
         "agy",
         &[],
         &InvocationOverrides {
-            backend: None,
             docker_image: Some(ubuntu_image("26.04").unwrap()),
-            workdir_access: None,
-            comms_dir: None,
-            extra_copies: Vec::new(),
+            ..InvocationOverrides::default()
         },
         &ctx,
     )
@@ -644,10 +635,7 @@ commands:
         &[],
         &InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
-            docker_image: None,
-            workdir_access: None,
-            comms_dir: None,
-            extra_copies: Vec::new(),
+            ..InvocationOverrides::default()
         },
         &updated_ctx,
     )
@@ -912,10 +900,7 @@ fn dockerfile_and_build_plans_include_ubuntu_node_bun_and_rust() {
             "bash",
             &InvocationOverrides {
                 backend: Some(BackendKind::Bwrap),
-                docker_image: None,
-                workdir_access: None,
-                comms_dir: None,
-                extra_copies: Vec::new(),
+                ..InvocationOverrides::default()
             }
         )
         .unwrap(),
@@ -1248,6 +1233,9 @@ fn isolate_net_init_script_is_valid_posix_sh_and_enforces_rules_or_fails_closed(
     let tmp = TempDir::new("net-init-script");
     let df = generate_dockerfile("ubuntu:26.04");
     assert!(df.contains(&format!("LABEL {ISOLATE_NET_INIT_LABEL}=\"1\"")));
+    assert!(df.contains(&format!("{}=\"1\"", ai::isolate::image::ISOLATE_COMMS_LABEL)));
+    assert!(df.contains(ai::isolate::image::ISOLATE_COMMS_SERVER_PATH));
+    assert!(df.contains(ai::isolate::image::ISOLATE_COMMS_CLI_PATH));
     assert!(df.contains("nftables"));
     assert!(df.contains("iptables"));
     assert!(df.contains("iproute2"));
@@ -1256,8 +1244,13 @@ fn isolate_net_init_script_is_valid_posix_sh_and_enforces_rules_or_fails_closed(
     //    ISOLATE_NET_INIT_SCRIPT cleanly and passes `sh -n` syntax validation.
     let script_path = tmp.path().join("isolate-net-init");
     let run_marker = "RUN printf '%s\\n' \\\n";
+    let end_marker = format!("chmod 0755 {ISOLATE_NET_INIT_PATH}");
     let start = df.find(run_marker).expect("expected printf RUN block in Dockerfile");
-    let snippet = df[start + 4..]
+    let end = df[start..]
+        .find(&end_marker)
+        .map(|off| start + off + end_marker.len())
+        .expect("expected chmod end of isolate-net-init RUN block");
+    let snippet = df[start + 4..end]
         .replace(ISOLATE_NET_INIT_PATH, &script_path.display().to_string());
     let render_out = Command::new("/bin/sh")
         .args(["-c", &snippet])

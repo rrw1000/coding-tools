@@ -11,6 +11,15 @@ pub const ISOLATE_NET_INIT_PATH: &str = "/usr/local/sbin/isolate-net-init";
 /// Docker image label set on `isolate` images that include `ISOLATE_NET_INIT_PATH`.
 pub const ISOLATE_NET_INIT_LABEL: &str = "ai.isolate.net_init";
 
+/// Path inside the `isolate` Docker image where the inter-agent communication server is installed.
+pub const ISOLATE_COMMS_SERVER_PATH: &str = "/usr/local/sbin/isolate-comms-server";
+
+/// Path inside the `isolate` Docker image where the inter-agent communication CLI client is installed.
+pub const ISOLATE_COMMS_CLI_PATH: &str = "/usr/local/bin/comms";
+
+/// Docker image label set on `isolate` images that include the communication server and CLI.
+pub const ISOLATE_COMMS_LABEL: &str = "ai.isolate.comms";
+
 /// POSIX shell init script baked into the `isolate` Docker image.
 ///
 /// Configures outbound firewall rules inside the container's network namespace to block
@@ -171,6 +180,499 @@ fi
 exec setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- "$@"
 "#;
 
+/// Node.js HTTP-over-Unix-socket inter-agent communication server baked into the `isolate` image.
+///
+/// Receives announcements and messages from agent containers over a shared Unix domain socket,
+/// logs every message as `<date>_<time>_<agent_name>.txt` (with a collision suffix if needed)
+/// inside `--log-dir` (`/comms`), and serves message/agent queries so agents can communicate
+/// without direct filesystem access to the log directory.
+pub const ISOLATE_COMMS_SERVER_SCRIPT: &str = r#"#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+
+const MAX_BODY_BYTES = 1024 * 1024;
+const AGENT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
+
+let socketPath = '/run/isolate-comms/comms.sock';
+let logDir = '/comms';
+
+for (let i = 2; i < process.argv.length; i++) {
+  const arg = process.argv[i];
+  if (arg === '--socket' && i + 1 < process.argv.length) {
+    socketPath = process.argv[++i];
+  } else if (arg === '--log-dir' && i + 1 < process.argv.length) {
+    logDir = process.argv[++i];
+  } else {
+    process.stderr.write(`isolate-comms-server: unexpected argument: ${arg}\n`);
+    process.exit(1);
+  }
+}
+
+function validAgentName(name) {
+  return (
+    typeof name === 'string' &&
+    AGENT_NAME_RE.test(name) &&
+    name !== '.' &&
+    name !== '..'
+  );
+}
+
+function validRecipient(to) {
+  if (to === undefined || to === null || to === '' || to === 'all') {
+    return true;
+  }
+  return validAgentName(to);
+}
+
+function formatUtcStamp(date) {
+  const pad = (n) => String(n).padStart(2, '0');
+  const d = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
+  const t = `${pad(date.getUTCHours())}-${pad(date.getUTCMinutes())}-${pad(date.getUTCSeconds())}`;
+  return `${d}_${t}`;
+}
+
+fs.mkdirSync(logDir, { recursive: true });
+fs.mkdirSync(path.dirname(socketPath), { recursive: true });
+try {
+  fs.unlinkSync(socketPath);
+} catch (err) {
+  if (err && err.code !== 'ENOENT') throw err;
+}
+
+const messages = [];
+const agents = new Map();
+let nextId = 1;
+
+function parseExistingLogFile(filename, content) {
+  const sep = content.indexOf('\n\n');
+  if (sep < 0) return null;
+  const headerText = content.slice(0, sep);
+  const body = content.slice(sep + 2).replace(/\n$/, '');
+  const headers = {};
+  for (const line of headerText.split('\n')) {
+    const colon = line.indexOf(':');
+    if (colon > 0) {
+      headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
+    }
+  }
+  if (!headers.from) return null;
+  const parsedId = Number.parseInt(headers.id || '', 10);
+  const id = Number.isFinite(parsedId) && parsedId > 0 ? parsedId : nextId;
+  if (id >= nextId) nextId = id + 1;
+  return {
+    id,
+    timestamp: headers.timestamp || '',
+    kind: headers.kind || 'message',
+    from: headers.from,
+    to: headers.to || 'all',
+    reply_to: headers.reply_to || null,
+    filename,
+    body,
+  };
+}
+
+try {
+  const existing = fs.readdirSync(logDir).filter((f) => f.endsWith('.txt')).sort();
+  for (const file of existing) {
+    try {
+      const text = fs.readFileSync(path.join(logDir, file), 'utf8');
+      const msg = parseExistingLogFile(file, text);
+      if (msg) {
+        messages.push(msg);
+        agents.set(msg.from, {
+          name: msg.from,
+          last_seen: msg.timestamp,
+          status: msg.kind === 'announce' ? msg.body : (agents.get(msg.from)?.status || ''),
+        });
+      }
+    } catch (_) {
+      // Ignore unreadable or non-matching files in log directory.
+    }
+  }
+} catch (_) {
+  // Ignore startup scan errors.
+}
+
+function writeLogEntry(kind, from, to, replyTo, body) {
+  const now = new Date();
+  const timestamp = now.toISOString();
+  const stamp = formatUtcStamp(now);
+  const id = nextId++;
+
+  const headerLines = [
+    `id: ${id}`,
+    `timestamp: ${timestamp}`,
+    `kind: ${kind}`,
+    `from: ${from}`,
+    `to: ${to}`,
+  ];
+  if (replyTo) {
+    headerLines.push(`reply_to: ${replyTo}`);
+  }
+  const fileText = `${headerLines.join('\n')}\n\n${body}\n`;
+
+  let filename = `${stamp}_${from}.txt`;
+  let attempt = 0;
+  while (true) {
+    const fullPath = path.join(logDir, filename);
+    try {
+      fs.writeFileSync(fullPath, fileText, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
+      break;
+    } catch (err) {
+      if (err && err.code === 'EEXIST') {
+        attempt++;
+        const suffix = String(id).padStart(4, '0');
+        filename = attempt === 1
+          ? `${stamp}_${suffix}_${from}.txt`
+          : `${stamp}_${suffix}_${attempt}_${from}.txt`;
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  const record = {
+    id,
+    timestamp,
+    kind,
+    from,
+    to,
+    reply_to: replyTo || null,
+    filename,
+    body,
+  };
+  messages.push(record);
+  const prev = agents.get(from);
+  agents.set(from, {
+    name: from,
+    last_seen: timestamp,
+    status: kind === 'announce' ? body : (prev ? prev.status : ''),
+  });
+  return record;
+}
+
+function sendJson(res, status, obj) {
+  const payload = JSON.stringify(obj);
+  res.writeHead(status, {
+    'Content-Type': 'application/json',
+    'Content-Length': Buffer.byteLength(payload),
+  });
+  res.end(payload);
+}
+
+function readJsonBody(req, callback) {
+  const chunks = [];
+  let total = 0;
+  let aborted = false;
+  req.on('data', (chunk) => {
+    if (aborted) return;
+    total += chunk.length;
+    if (total > MAX_BODY_BYTES) {
+      aborted = true;
+      callback(new Error('payload too large'));
+      return;
+    }
+    chunks.push(chunk);
+  });
+  req.on('end', () => {
+    if (aborted) return;
+    const raw = Buffer.concat(chunks).toString('utf8').trim();
+    if (!raw) {
+      callback(null, {});
+      return;
+    }
+    try {
+      callback(null, JSON.parse(raw));
+    } catch (_) {
+      callback(new Error('invalid JSON body'));
+    }
+  });
+  req.on('error', (err) => {
+    if (!aborted) {
+      aborted = true;
+      callback(err);
+    }
+  });
+}
+
+const server = http.createServer((req, res) => {
+  const url = new URL(req.url || '/', 'http://localhost');
+
+  if (req.method === 'GET' && url.pathname === '/health') {
+    return sendJson(res, 200, { ok: true });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/agents') {
+    const list = Array.from(agents.values()).sort((a, b) => a.name.localeCompare(b.name));
+    return sendJson(res, 200, { agents: list });
+  }
+
+  if (req.method === 'GET' && url.pathname === '/messages') {
+    const sinceRaw = url.searchParams.get('since');
+    const fromFilter = url.searchParams.get('from');
+    const toFilter = url.searchParams.get('to');
+    const sinceId = sinceRaw ? Number.parseInt(sinceRaw, 10) : 0;
+
+    const filtered = messages.filter((m) => {
+      if (Number.isFinite(sinceId) && sinceId > 0 && m.id <= sinceId) return false;
+      if (fromFilter && m.from !== fromFilter) return false;
+      if (toFilter && m.to !== toFilter && m.to !== 'all') return false;
+      return true;
+    });
+    return sendJson(res, 200, { messages: filtered });
+  }
+
+  if (req.method === 'POST' && (url.pathname === '/announce' || url.pathname === '/messages')) {
+    return readJsonBody(req, (err, payload) => {
+      if (err) {
+        return sendJson(res, 400, { error: err.message });
+      }
+      const from = typeof payload.from === 'string' ? payload.from.trim() : '';
+      if (!validAgentName(from)) {
+        return sendJson(res, 400, { error: 'invalid or missing "from" agent name' });
+      }
+
+      if (url.pathname === '/announce') {
+        const status = typeof payload.status === 'string' && payload.status.trim()
+          ? payload.status.trim()
+          : 'online';
+        try {
+          const record = writeLogEntry('announce', from, 'all', null, status);
+          return sendJson(res, 201, record);
+        } catch (writeErr) {
+          return sendJson(res, 500, { error: `failed to log announcement: ${writeErr.message}` });
+        }
+      }
+
+      const to = typeof payload.to === 'string' && payload.to.trim() ? payload.to.trim() : 'all';
+      if (!validRecipient(to)) {
+        return sendJson(res, 400, { error: 'invalid "to" recipient name' });
+      }
+      const body = typeof payload.body === 'string' ? payload.body.trim() : '';
+      if (!body) {
+        return sendJson(res, 400, { error: 'message "body" cannot be empty' });
+      }
+      const replyTo = typeof payload.reply_to === 'string' && payload.reply_to.trim()
+        ? payload.reply_to.trim().replace(/[\r\n]/g, '')
+        : null;
+
+      try {
+        const record = writeLogEntry('message', from, to, replyTo, body);
+        return sendJson(res, 201, record);
+      } catch (writeErr) {
+        return sendJson(res, 500, { error: `failed to log message: ${writeErr.message}` });
+      }
+    });
+  }
+
+  sendJson(res, 404, { error: 'not found' });
+});
+
+function shutdown() {
+  server.close(() => {
+    try {
+      fs.unlinkSync(socketPath);
+    } catch (_) {}
+    process.exit(0);
+  });
+  setTimeout(() => process.exit(0), 1000).unref();
+}
+
+process.on('SIGTERM', shutdown);
+process.on('SIGINT', shutdown);
+
+server.listen(socketPath, () => {
+  try {
+    fs.chmodSync(socketPath, 0o660);
+  } catch (_) {}
+});
+"#;
+
+/// Node.js CLI helper (`/usr/local/bin/comms`) baked into the `isolate` image for agents to talk
+/// to the container communication server over `$ISOLATE_COMMS_SOCKET`.
+pub const ISOLATE_COMMS_CLI_SCRIPT: &str = r#"#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+
+const socketPath = process.env.ISOLATE_COMMS_SOCKET || '/run/isolate-comms/comms.sock';
+const defaultAgent = process.env.ISOLATE_AGENT_NAME || '';
+
+function usage() {
+  process.stderr.write(
+    'Usage:\n' +
+    '  comms announce [--from <name>] [message...]\n' +
+    '  comms send [--from <name>] [--to <agent>] [--reply-to <id|filename>] <message...>\n' +
+    '  comms list [--since <id>] [--from <agent>] [--to <agent>] [--json]\n' +
+    '  comms who [--json]\n' +
+    '  comms health\n'
+  );
+  process.exit(2);
+}
+
+function request(method, reqPath, bodyObj) {
+  return new Promise((resolve, reject) => {
+    const payload = bodyObj !== undefined ? JSON.stringify(bodyObj) : null;
+    const headers = {};
+    if (payload !== null) {
+      headers['Content-Type'] = 'application/json';
+      headers['Content-Length'] = Buffer.byteLength(payload);
+    }
+    const req = http.request({ socketPath, path: reqPath, method, headers }, (res) => {
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => {
+        const raw = Buffer.concat(chunks).toString('utf8');
+        let parsed = null;
+        try {
+          parsed = raw ? JSON.parse(raw) : {};
+        } catch (_) {
+          parsed = { raw };
+        }
+        resolve({ status: res.statusCode || 0, body: parsed });
+      });
+    });
+    req.on('error', reject);
+    if (payload !== null) req.write(payload);
+    req.end();
+  });
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const sub = args[0];
+  if (!sub || sub === '-h' || sub === '--help') usage();
+
+  if (sub === 'health') {
+    const res = await request('GET', '/health');
+    if (res.status !== 200) {
+      process.stderr.write(`comms: unhealthy (${res.status})\n`);
+      process.exit(1);
+    }
+    process.stdout.write('ok\n');
+    return;
+  }
+
+  if (sub === 'who') {
+    const asJson = args.includes('--json');
+    const res = await request('GET', '/agents');
+    if (res.status !== 200) {
+      process.stderr.write(`comms: error (${res.status}): ${JSON.stringify(res.body)}\n`);
+      process.exit(1);
+    }
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(res.body, null, 2)}\n`);
+      return;
+    }
+    const list = res.body.agents || [];
+    if (list.length === 0) {
+      process.stdout.write('(no agents have announced yet)\n');
+      return;
+    }
+    for (const a of list) {
+      const status = a.status ? ` - ${a.status}` : '';
+      process.stdout.write(`${a.name} (last seen ${a.last_seen})${status}\n`);
+    }
+    return;
+  }
+
+  if (sub === 'list') {
+    const params = new URLSearchParams();
+    let asJson = false;
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--since' && i + 1 < args.length) params.set('since', args[++i]);
+      else if (args[i] === '--from' && i + 1 < args.length) params.set('from', args[++i]);
+      else if (args[i] === '--to' && i + 1 < args.length) params.set('to', args[++i]);
+      else if (args[i] === '--json') asJson = true;
+      else usage();
+    }
+    const qs = params.toString();
+    const res = await request('GET', qs ? `/messages?${qs}` : '/messages');
+    if (res.status !== 200) {
+      process.stderr.write(`comms: error (${res.status}): ${JSON.stringify(res.body)}\n`);
+      process.exit(1);
+    }
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(res.body, null, 2)}\n`);
+      return;
+    }
+    const list = res.body.messages || [];
+    if (list.length === 0) {
+      process.stdout.write('(no messages)\n');
+      return;
+    }
+    for (const m of list) {
+      const reply = m.reply_to ? ` reply_to=${m.reply_to}` : '';
+      process.stdout.write(`[#${m.id} ${m.timestamp}] ${m.from} -> ${m.to} (${m.kind}${reply}, file=${m.filename}):\n${m.body}\n\n`);
+    }
+    return;
+  }
+
+  if (sub === 'announce') {
+    let from = defaultAgent;
+    const text = [];
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--from' && i + 1 < args.length) from = args[++i];
+      else text.push(args[i]);
+    }
+    if (!from) {
+      process.stderr.write('comms: agent name not set (set ISOLATE_AGENT_NAME or pass --from)\n');
+      process.exit(1);
+    }
+    const res = await request('POST', '/announce', { from, status: text.join(' ') });
+    if (res.status !== 201) {
+      process.stderr.write(`comms: announce failed (${res.status}): ${res.body.error || JSON.stringify(res.body)}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(`Logged announce #${res.body.id} (${res.body.filename})\n`);
+    return;
+  }
+
+  if (sub === 'send') {
+    let from = defaultAgent;
+    let to = 'all';
+    let replyTo = null;
+    const text = [];
+    for (let i = 1; i < args.length; i++) {
+      if (args[i] === '--from' && i + 1 < args.length) from = args[++i];
+      else if (args[i] === '--to' && i + 1 < args.length) to = args[++i];
+      else if (args[i] === '--reply-to' && i + 1 < args.length) replyTo = args[++i];
+      else text.push(args[i]);
+    }
+    if (!from) {
+      process.stderr.write('comms: agent name not set (set ISOLATE_AGENT_NAME or pass --from)\n');
+      process.exit(1);
+    }
+    let body = text.join(' ');
+    if (!body || body === '-') {
+      body = fs.readFileSync(0, 'utf8').trim();
+    }
+    if (!body) {
+      process.stderr.write('comms: message body cannot be empty\n');
+      process.exit(1);
+    }
+    const res = await request('POST', '/messages', { from, to, reply_to: replyTo, body });
+    if (res.status !== 201) {
+      process.stderr.write(`comms: send failed (${res.status}): ${res.body.error || JSON.stringify(res.body)}\n`);
+      process.exit(1);
+    }
+    process.stdout.write(`Sent message #${res.body.id} (${res.body.filename})\n`);
+    return;
+  }
+
+  usage();
+}
+
+main().catch((err) => {
+  process.stderr.write(`comms: connection failed (${socketPath}): ${err.message}\n`);
+  process.exit(1);
+});
+"#;
+
 /// Result of inspecting a Docker image in the local daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePresence {
@@ -178,6 +680,8 @@ pub enum ImagePresence {
     Present,
     /// Image exists, but lacks `isolate-net-init` support.
     OutdatedNetInit,
+    /// Image exists, but lacks the `isolate-comms-server` / `comms` support.
+    OutdatedComms,
     /// Image does not exist locally.
     Missing,
 }
@@ -265,15 +769,21 @@ fn format_dockerfile_printf_script(script: &str, dest_path: &str) -> String {
 }
 
 /// Generates the Dockerfile for the `"isolate"` container image based on `ubuntu_base_image`,
-/// installing up-to-date Node.js, Bun, Rust toolchains, and the local-network firewall init helper.
+/// installing up-to-date Node.js, Bun, Rust toolchains, the local-network firewall init helper,
+/// and the inter-agent communication server and CLI.
 pub fn generate_dockerfile(ubuntu_base_image: &str) -> String {
     let net_init_install =
         format_dockerfile_printf_script(ISOLATE_NET_INIT_SCRIPT, ISOLATE_NET_INIT_PATH);
+    let comms_server_install =
+        format_dockerfile_printf_script(ISOLATE_COMMS_SERVER_SCRIPT, ISOLATE_COMMS_SERVER_PATH);
+    let comms_cli_install =
+        format_dockerfile_printf_script(ISOLATE_COMMS_CLI_SCRIPT, ISOLATE_COMMS_CLI_PATH);
 
     format!(
         r#"FROM {ubuntu_base_image}
 
-LABEL {ISOLATE_NET_INIT_LABEL}="1"
+LABEL {ISOLATE_NET_INIT_LABEL}="1" \
+      {ISOLATE_COMMS_LABEL}="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV RUSTUP_HOME=/usr/local/rustup \
@@ -325,7 +835,10 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no
     && cargo clippy --version
 
 # Install network-isolation init helper (blocks local/private networks, then drops privileges via setpriv)
-{net_init_install}"#
+{net_init_install}
+# Install inter-agent communication server and CLI helper
+{comms_server_install}
+{comms_cli_install}"#
     )
 }
 
@@ -360,9 +873,14 @@ pub fn plan_image_build(
 
 /// Checks whether `image` exists in the local Docker daemon via `docker image inspect`.
 ///
-/// When `require_net_init` is `true`, inspects JSON output from `docker image inspect`
-/// to verify the image carries `ISOLATE_NET_INIT_LABEL`.
-pub fn inspect_docker_image(image: &str, require_net_init: bool) -> Result<ImagePresence> {
+/// When `require_net_init` / `require_comms` is `true`, inspects JSON output from
+/// `docker image inspect` to verify the image carries `ISOLATE_NET_INIT_LABEL` /
+/// `ISOLATE_COMMS_LABEL`.
+pub fn inspect_docker_image_with_requirements(
+    image: &str,
+    require_net_init: bool,
+    require_comms: bool,
+) -> Result<ImagePresence> {
     let output = Command::new("docker")
         .args(["image", "inspect", image])
         .stdin(Stdio::null())
@@ -377,11 +895,14 @@ pub fn inspect_docker_image(image: &str, require_net_init: bool) -> Result<Image
         })?;
 
     if output.status.success() {
-        if require_net_init {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            let trimmed = stdout.trim();
-            if trimmed.starts_with('[') && !trimmed.contains(ISOLATE_NET_INIT_LABEL) {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let trimmed = stdout.trim();
+        if trimmed.starts_with('[') {
+            if require_net_init && !trimmed.contains(ISOLATE_NET_INIT_LABEL) {
                 return Ok(ImagePresence::OutdatedNetInit);
+            }
+            if require_comms && !trimmed.contains(ISOLATE_COMMS_LABEL) {
+                return Ok(ImagePresence::OutdatedComms);
             }
         }
         return Ok(ImagePresence::Present);
@@ -410,6 +931,11 @@ pub fn inspect_docker_image(image: &str, require_net_init: bool) -> Result<Image
     Ok(ImagePresence::Missing)
 }
 
+/// Checks whether `image` exists in the local Docker daemon via `docker image inspect`.
+pub fn inspect_docker_image(image: &str, require_net_init: bool) -> Result<ImagePresence> {
+    inspect_docker_image_with_requirements(image, require_net_init, false)
+}
+
 /// Checks whether `image` exists in the local Docker daemon.
 pub fn check_docker_image_exists(image: &str) -> Result<ImagePresence> {
     inspect_docker_image(image, false)
@@ -419,15 +945,15 @@ fn is_default_isolate_image(image: &str) -> bool {
     image == DEFAULT_ISOLATE_IMAGE || image == format!("{DEFAULT_ISOLATE_IMAGE}:latest")
 }
 
-/// Verifies that `image` exists locally in Docker (and supports local-network isolation when
-/// `require_net_init` is `true`), returning an actionable error advising `ai build`, `ai rebuild`,
-/// or deleting an outdated config file at `config_path` (without deleting it).
-pub fn ensure_docker_image_ready_with_config(
+/// Verifies that `image` exists locally in Docker and satisfies requested `isolate-net-init`
+/// and `isolate-comms-server` capability checks.
+pub fn ensure_docker_image_ready_for(
     image: &str,
     require_net_init: bool,
+    require_comms: bool,
     config_path: Option<&Path>,
 ) -> Result<()> {
-    match inspect_docker_image(image, require_net_init)? {
+    match inspect_docker_image_with_requirements(image, require_net_init, require_comms)? {
         ImagePresence::Present => Ok(()),
         ImagePresence::OutdatedNetInit => {
             if is_default_isolate_image(image) {
@@ -449,6 +975,26 @@ pub fn ensure_docker_image_ready_with_config(
                 );
             }
         }
+        ImagePresence::OutdatedComms => {
+            if is_default_isolate_image(image) {
+                bail!(
+                    "Docker image '{}' was built without the inter-agent communication server ('{}' not found). Run 'ai rebuild' to update it.",
+                    image,
+                    ISOLATE_COMMS_SERVER_PATH
+                );
+            } else {
+                let cfg_display = match config_path {
+                    Some(path) => path.display().to_string(),
+                    None => "~/.config/ai/isolate.yaml".to_string(),
+                };
+                bail!(
+                    "'{}' was not found in Docker image '{}' (missing inter-agent communication server). You may have an old config file at '{}'; please delete it and try again.",
+                    ISOLATE_COMMS_SERVER_PATH,
+                    image,
+                    cfg_display
+                );
+            }
+        }
         ImagePresence::Missing => {
             if is_default_isolate_image(image) {
                 bail!(
@@ -465,6 +1011,17 @@ pub fn ensure_docker_image_ready_with_config(
             }
         }
     }
+}
+
+/// Verifies that `image` exists locally in Docker (and supports local-network isolation when
+/// `require_net_init` is `true`), returning an actionable error advising `ai build`, `ai rebuild`,
+/// or deleting an outdated config file at `config_path` (without deleting it).
+pub fn ensure_docker_image_ready_with_config(
+    image: &str,
+    require_net_init: bool,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    ensure_docker_image_ready_for(image, require_net_init, false, config_path)
 }
 
 /// Verifies that `image` exists locally in Docker (and supports local-network isolation when

@@ -7,8 +7,8 @@ use crate::agent::{
 };
 use crate::isolate::config::{Config, WorkdirAccess};
 use crate::isolate::runner::{
-    build_invocation, resolve_commdir, HostContext, Invocation, InvocationOverrides, RunOutput,
-    COMMS_CONTAINER_PATH,
+    build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
+    COMMS_SOCKET_CONTAINER_PATH,
 };
 use anyhow::{bail, Result};
 use serde::Deserialize;
@@ -71,7 +71,8 @@ impl fmt::Display for ReviewVerdict {
 pub struct ReviewOptions {
     pub command: String,
     pub name: String,
-    pub commdir: PathBuf,
+    /// Host socket directory mounted at `/run/isolate-comms` for the comms server socket.
+    pub comms_socket_dir: PathBuf,
     pub focus: Option<String>,
     pub base_ref: Option<String>,
     pub max_iterations: usize,
@@ -125,7 +126,9 @@ pub struct ReviewPromptContext<'a> {
 pub fn validate_review_options(opts: &ReviewOptions) -> Result<()> {
     validate_agent_command(&opts.command)?;
     validate_agent_name(&opts.name)?;
-    resolve_commdir(&opts.commdir)?;
+    if opts.comms_socket_dir.as_os_str().is_empty() {
+        bail!("comms_socket_dir cannot be empty");
+    }
     if opts.max_iterations == 0 {
         bail!("--max-iterations must be at least 1");
     }
@@ -138,12 +141,18 @@ pub fn validate_review_options(opts: &ReviewOptions) -> Result<()> {
 }
 
 /// Returns `InvocationOverrides` with `workdir_access` forced to `WorkdirAccess::ReadOnly`
-/// and `comms_dir` set to `opts.commdir` so code reviews cannot modify the target repository
-/// while still being able to write communication files under `/comms`.
+/// and the comms server Unix socket + `ISOLATE_AGENT_NAME` wired in.
 pub fn effective_review_overrides(opts: &ReviewOptions) -> InvocationOverrides {
     let mut effective = opts.overrides.clone();
     effective.workdir_access = Some(WorkdirAccess::ReadOnly);
-    effective.comms_dir = Some(opts.commdir.clone());
+    effective.comms_socket_dir = Some(opts.comms_socket_dir.clone());
+    effective.extra_env.insert(
+        "ISOLATE_COMMS_SOCKET".to_string(),
+        COMMS_SOCKET_CONTAINER_PATH.to_string(),
+    );
+    effective
+        .extra_env
+        .insert("ISOLATE_AGENT_NAME".to_string(), opts.name.clone());
     effective
 }
 
@@ -156,7 +165,7 @@ pub fn build_review_prompt(pctx: &ReviewPromptContext<'_>) -> String {
          target changes in the current working directory for style, logic, and security issues.\n\n",
     );
 
-    out.push_str(&render_comms_prompt_section(pctx.agent_name));
+    out.push_str(&render_comms_prompt_section(pctx.agent_name, &[]));
 
     out.push_str(&format!(
         "## Review Target\nScope: {}.\n\n",
@@ -176,7 +185,7 @@ pub fn build_review_prompt(pctx: &ReviewPromptContext<'_>) -> String {
 
     out.push_str(
         "## Rules\n\
-         1. Do NOT modify any files in the working tree or attempt any git write operations (the working directory is mounted read-only; you may write communication files only under `/comms`).\n\
+         1. Do NOT modify any files in the working tree or attempt any git write operations (the working directory is mounted read-only; communicate via the `comms` CLI).\n\
          2. Inspect the changed code AND read relevant surrounding files, callers, and tests in the working directory to verify correctness.\n\
          3. Review carefully across all three areas:\n\
             - **Logic**: bugs, edge cases, incorrect assumptions, error handling gaps, concurrency/race conditions, resource leaks, API/contract regressions, and missing tests.\n\
@@ -422,11 +431,6 @@ where
 
     let _ = writeln!(log, "[ai review] Starting code review");
     let _ = writeln!(log, "[ai review]   workdir: {}", container_ctx.cwd.display());
-    let _ = writeln!(
-        log,
-        "[ai review]   commdir: {} (mounted as {COMMS_CONTAINER_PATH})",
-        opts.commdir.display()
-    );
     let _ = writeln!(log, "[ai review]   name: {}", opts.name);
     let _ = writeln!(log, "[ai review]   command: {}", opts.command);
     let _ = writeln!(log, "[ai review]   scope: {}", git_ctx.scope.description());

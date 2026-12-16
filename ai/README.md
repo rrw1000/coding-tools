@@ -22,9 +22,9 @@ ai rebuild
 ai rebuild --ubuntu 26.04
 ```
 
-- `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains, and the `/usr/local/sbin/isolate-net-init` firewall helper pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
+- `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains, the `/usr/local/sbin/isolate-net-init` firewall helper, and the inter-agent communication server (`/usr/local/sbin/isolate-comms-server`) + CLI (`/usr/local/bin/comms`) pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
 - `ai rebuild` forcibly rebuilds the `isolate` image from scratch (`docker build --no-cache --pull -t isolate -`), pulling the latest Ubuntu base image and installing fresh toolchains.
-- If `ai isolate` or `ai agent` is run with the Docker backend before the `isolate` image exists (or if an older `isolate` image lacks local-network isolation support), it exits with an error advising you to run `ai build` or `ai rebuild`. If a configured non-`isolate` image lacks `/usr/local/sbin/isolate-net-init` (for example, from an older `~/.config/ai/isolate.yaml`), it exits with an error suggesting you delete the old config file and try again (without deleting it automatically).
+- If `ai isolate`, `ai agent`, or `ai review` is run with the Docker backend before the `isolate` image exists (or if an older `isolate` image lacks local-network isolation or the communication server), it exits with an error advising you to run `ai build` or `ai rebuild`. If a configured non-`isolate` image lacks `/usr/local/sbin/isolate-net-init` (for example, from an older `~/.config/ai/isolate.yaml`), it exits with an error suggesting you delete the old config file and try again (without deleting it automatically).
 
 ## `ai isolate`
 
@@ -118,55 +118,112 @@ Notes:
 - When running `agy` (via `ai isolate`, `ai agent`, or `ai review`), the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config/credentials (`~/.gemini/config`, `~/.gemini/antigravity-cli`, `~/.config/antigravity`, `~/.config/gcloud/application_default_credentials.json`, plus `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `AGY_ADC_AUTH` / `GOOGLE_APPLICATION_CREDENTIALS`) are staged read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly. If the host stores `agy`'s OAuth token in the Linux Secret Service keyring (GNOME Keyring / KWallet) rather than on disk, `ai` automatically extracts it on the host into a temporary `0600` file under `$XDG_RUNTIME_DIR` (cleaned up on exit) and copies it into the container's `~/.gemini/antigravity-cli/` at startup.
 - On Ubuntu 24.04+, `bwrap` may fail if `kernel.apparmor_restrict_unprivileged_userns=1` is active; `docker` is the default backend for this reason.
 
+## `ai project new`
+
+Creates a default project YAML file defining `name`, `cwd`, `commdir`, `prompt`, and an `agents` composition stanza for use with `ai agent` and `ai review`:
+
+```bash
+ai project new <FILENAME>
+ai project new project.yaml
+ai project new my-project.yaml
+ai project new --cwd /path/to/repo --commdir /tmp/comms --name coder-1 --prompt "Add tests" coder.yaml
+ai project new --force project.yaml
+```
+
+Example generated `project.yaml`:
+
+```yaml
+# AI project configuration
+# Run with: ai agent <this-file>   or   ai review <this-file>
+
+name: my-project
+cwd: .
+commdir: ./comms
+prompt: |
+  Describe the task for the agent here.
+
+# Agent composition: define the mix of agents and instance counts to run.
+# Remove or leave empty to run a single agent using the top-level name and prompt.
+agents:
+  - name: coder
+    count: 1
+    command: agy
+    prompt: |
+      Implement the requested changes cleanly with tests, and coordinate with teammates via the comms server.
+  - name: reviewer
+    count: 1
+    command: agy
+    readonly: true
+    prompt: |
+      Review teammate changes for style, logic, and security issues and share feedback via the comms server.
+```
+
+- Relative `cwd` and `commdir` paths are resolved relative to the directory containing the project YAML file, and `~` is expanded to `$HOME`.
+- If `name` is omitted in a hand-written YAML file, it defaults to a sanitized form of the file stem (or parent directory for `project.yaml`).
+- Each entry in `agents:` supports:
+  - `name`: role base name (`count: 1` runs as `<name>`; `count > 1` spawns `<name>-1`, `<name>-2`, ..., `<name>-<count>` concurrently).
+  - `count`: number of instances of this agent to launch (default: `1`).
+  - `command`: agent command to run (default: `agy`).
+  - `prompt`: role-specific prompt (combined with the top-level `prompt` when both are set).
+  - `readonly`: mount `cwd` read-only for this role (default: `false`).
+  - `max_iterations`: optional per-role override of `--max-iterations`.
+- Omitting `agents:` (or setting `agents: []`) runs a single agent using the top-level `name` and `prompt`.
+- `ai project new` refuses to overwrite an existing file unless `--force` is passed.
+
 ## `ai agent`
 
-Runs an AI coding agent autonomously inside the same isolated container that `ai isolate` builds for `<CWD>` and `<COMMAND>`, iterating until the agent reports that `<PROMPT>` is complete and preparing a single working-tree change with a git commit message ready for user approval.
+Runs one or more AI coding agents autonomously inside isolated containers built from `~/.config/ai/isolate.yaml` for the project's `cwd`, routing all inter-agent messages through a dedicated containerized communication server that logs every message to `commdir`.
 
-Currently only `agy` is supported as `<COMMAND>` (using `bash` or other commands exits with an error).
+Currently only `agy` is supported as an agent command (using `bash` or other commands exits with an error).
 
 ### Usage
 
 ```bash
-ai agent <CWD> <COMMDIR> <NAME> <COMMAND> <PROMPT>
-ai agent . ./comms coder-1 agy "Add unit tests for config parsing"
-ai agent /path/to/project /tmp/comms worker-a agy "Fix the login redirect bug"
-ai agent --max-iterations 5 . ./comms refactorer agy "Refactor runner error handling"
-ai agent --dry-run . ./comms docs-agent agy "Add a README"
-ai agent --no-prompt . ./comms deps-agent agy "Update dependencies"
-ai agent --log-file /tmp/agent.log . ./comms debugger agy "Investigate flaky test"
-ai agent --backend bwrap . ./comms cli-agent agy "Improve CLI help text"
+ai agent <PROJECT> [COMMAND] [PROMPT...]
+ai agent project.yaml
+ai agent project.yaml agy
+ai agent project.yaml agy "Override shared project prompt on the command line"
+ai agent --name coder-2 solo-project.yaml
+ai agent --max-iterations 5 project.yaml
+ai agent --dry-run project.yaml
+ai agent --no-prompt project.yaml
+ai agent --log-file /tmp/agent.log project.yaml
+ai agent --backend bwrap project.yaml
 ```
 
 ### How it works
 
-1. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s exact container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config copies, `<CWD>` mount, `--backend`, `--config`), and mounts `<COMMDIR>` read-write as `/comms` (creating it on execution if missing).
-2. Tells the agent its `<NAME>` and that it can drop files named `<date>_<time>_<NAME>.txt` into `/comms` (referencing other files in `/comms` as needed) to announce its existence and communicate with other agents.
-3. Invokes `agy` non-interactively (`--dangerously-skip-permissions --add-dir /comms --output-format text --print <prompt>`) in a loop up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and the previous iteration's summary/next steps into each subsequent iteration.
-4. Outputs a live per-iteration activity log to `stderr` (and optionally to `--log-file <PATH>`) showing each iteration's focus, streamed agent narrative output, elapsed time, what the agent did, working-tree changes, and next steps.
-5. Instructs the agent not to commit or push, leaving a single cohesive change in the working tree and emitting a structured `<ai_agent_status>` block with `<done>true</done>` and `<commit_message>...</commit_message>`.
-6. On completion, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<CWD>`. Declining leaves the change in the working tree along with the exact `git commit -F` command.
+1. Loads `cwd`, `commdir`, `prompt` (overridable with trailing `[PROMPT...]`), and the `agents:` composition stanza from `<PROJECT>` (falling back to single-agent mode if `agents:` is empty).
+2. Starts a dedicated, network-isolated (`--network none` / `--unshare-net`) communication server container (`/usr/local/sbin/isolate-comms-server`) that mounts `commdir` read-write at `/comms` and listens on a private Unix domain socket (`/run/isolate-comms/comms.sock`).
+3. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config/credential copies, `cwd` mount, `--backend`, `--config`). Agent containers mount **only** `/run/isolate-comms` (never `commdir` directly), so all inter-agent communication flows through the comms server and is automatically logged to `commdir` as `<date>_<time>_<agent_name>.txt`.
+4. Tells each agent its name, its teammates, and how to use the built-in `comms` CLI (`comms announce`, `comms send [--to <agent>] [--reply-to <id>]`, `comms list`, `comms who`).
+5. Runs all expanded agent instances concurrently (applying read-only `cwd` mounts for `readonly: true` roles), invoking `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) up to `max_iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and prior summaries into each iteration.
+6. Streams a live per-iteration activity log to `stderr` (and optionally `--log-file <PATH>`), prefixed with `[ai agent:<name>]` for multi-agent compositions.
+7. Stops the communication server cleanly once all agents finish, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `cwd`.
 
 ## `ai review`
 
-Invokes the `agy` agent inside the same isolated container infrastructure used by `ai agent` to perform a code review for **style, logic, and security** issues, with `<CWD>` mounted **read-only** so the reviewer cannot modify your working tree and `<COMMDIR>` mounted **read-write** at `/comms` for inter-agent communication.
+Invokes the `agy` agent inside the same isolated container infrastructure used by `ai agent` to perform a code review for **style, logic, and security** issues, with the project's `cwd` mounted **read-only** so the reviewer cannot modify your working tree and connected to the containerized communication server so all reviewer messages are logged to `commdir`.
 
 ### Usage
 
 ```bash
-ai review <CWD> <COMMDIR> <NAME> [FOCUS...]
-ai review . ./comms reviewer-1
-ai review --base main . ./comms pr-reviewer
-ai review --base HEAD~1 . ./comms sec-reviewer "focus on concurrency and error handling"
-ai review --dry-run . ./comms reviewer-1
-ai review --output review.md --log-file review.log . ./comms reviewer-1
-ai review --backend bwrap . ./comms reviewer-1
+ai review <PROJECT> [FOCUS...]
+ai review project.yaml
+ai review --name reviewer-1 project.yaml
+ai review --base main project.yaml
+ai review --base HEAD~1 project.yaml "focus on concurrency and error handling"
+ai review --dry-run project.yaml
+ai review --output review.md --log-file review.log project.yaml
+ai review --backend bwrap project.yaml
 ```
 
 ### How it works
 
-1. Reuses `~/.config/ai/isolate.yaml`, pre-flight Docker image checks, tmpfs `$HOME`, staged config copies, and `agy` non-interactive invocation from `ai agent`, overriding `<CWD>` access to `read_only` (`-v <CWD>:<CWD>:ro` for Docker, `--ro-bind` for `bwrap`) while mounting `<COMMDIR>` read-write as `/comms` and telling the reviewer its `<NAME>` and the `<date>_<time>_<NAME>.txt` naming convention.
-2. Automatically detects what to review on the host:
+1. Loads `cwd`, `commdir`, `name` (overridable with `--name`), and optional `prompt` (used as default review focus unless overridden by `[FOCUS...]`) from `<PROJECT>`.
+2. Starts the containerized communication server (`commdir` mounted at `/comms` inside the server container only) and mounts `/run/isolate-comms` into the reviewer container while mounting `cwd` read-only (`-v <cwd>:<cwd>:ro` for Docker, `--ro-bind` for `bwrap`).
+3. Automatically detects what to review on the host:
    - With `--base <REF>`: reviews committed and uncommitted changes since `<REF>` (using `git merge-base <REF> HEAD` when available).
    - Without `--base`: reviews uncommitted working tree changes if dirty, the latest commit (`HEAD`) if the working tree is clean, or the directory directly if not in a git repository.
-3. Streams live per-iteration progress to `stderr` (and optionally `--log-file <PATH>`) while iterating up to `--max-iterations` (default: 3) until the reviewer emits a structured `<ai_review_status>` block with `<done>true</done>`, `<verdict>` (`approve`, `comment`, or `request_changes`), `<summary>`, and style/logic/security `<findings>`.
-4. Prints the formatted review report to `stdout` and optionally saves it to `--output <PATH>`.
+4. Streams live per-iteration progress to `stderr` (and optionally `--log-file <PATH>`) while iterating up to `--max-iterations` (default: 3) until the reviewer emits a structured `<ai_review_status>` block with `<done>true</done>`, `<verdict>` (`approve`, `comment`, or `request_changes`), `<summary>`, and style/logic/security `<findings>`.
+5. Stops the communication server, prints the formatted review report to `stdout`, and optionally saves it to `--output <PATH>`.

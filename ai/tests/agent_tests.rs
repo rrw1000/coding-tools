@@ -3,21 +3,26 @@ use ai::agent::git::{
     WorktreeSnapshot, COMMIT_MSG_FILENAME,
 };
 use ai::agent::{
-    build_agent_command_args, build_first_invocation, parse_iteration_status, run_agent_loop,
+    build_agent_command_args, build_first_invocation, effective_agent_overrides,
+    parse_iteration_status, run_agent_composition_with_log, run_agent_loop,
     run_agent_loop_with_log, validate_agent_command, AgentOptions, IterationStatus,
 };
 use ai::isolate::config::{
     default_config_path, ubuntu_image, BackendKind, Config, DEFAULT_CONFIG_YAML,
 };
+use ai::isolate::image::{ISOLATE_COMMS_CLI_SCRIPT, ISOLATE_COMMS_SERVER_SCRIPT};
 use ai::isolate::runner::{
     build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
+    COMMS_SOCKET_CONTAINER_DIR, COMMS_SOCKET_CONTAINER_PATH,
 };
+use ai::project::ResolvedAgentInstance;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 struct TempDir(PathBuf);
@@ -194,15 +199,16 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     fs::create_dir_all(&gemini_config).unwrap();
     fs::write(gemini_config.join("settings.json"), "{}").unwrap();
 
-    let commdir = tmp.path().join("comms");
-    fs::create_dir_all(&commdir).unwrap();
-    let canonical_commdir = fs::canonicalize(&commdir).unwrap();
+    let sock_dir = tmp.path().join("comms-sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let canonical_sock_dir = fs::canonicalize(&sock_dir).unwrap();
 
     let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "coder-1".to_string(),
-        commdir: commdir.clone(),
+        comms_socket_dir: sock_dir.clone(),
+        teammates: vec!["coder-2".to_string(), "reviewer".to_string()],
         prompt: "add a greeting function".to_string(),
         max_iterations: 5,
         overrides: InvocationOverrides::default(),
@@ -214,9 +220,24 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     // Must not pass -t even when host stdin/stdout is a TTY (so stdout can be captured cleanly).
     assert_eq!(agent_inv.program, "docker");
     assert!(!agent_inv.args.contains(&"-t".to_string()));
-    let comms_mount = format!("{}:/comms", canonical_commdir.display());
-    assert!(agent_inv.args.windows(2).any(|w| w == ["-v", &comms_mount]));
-    assert!(agent_inv.args.windows(2).any(|w| w == ["--add-dir", "/comms"]));
+    let sock_mount = format!(
+        "{}:{COMMS_SOCKET_CONTAINER_DIR}",
+        canonical_sock_dir.display()
+    );
+    assert!(agent_inv.args.windows(2).any(|w| w == ["-v", &sock_mount]));
+    // Agent containers must NOT mount `/comms` directly on the filesystem.
+    assert!(!agent_inv.args.iter().any(|a| a.ends_with(":/comms")));
+    assert!(!agent_inv.args.windows(2).any(|w| w == ["--add-dir", "/comms"]));
+    assert!(agent_inv.args.windows(2).any(|w| {
+        w == [
+            "-e",
+            &format!("ISOLATE_COMMS_SOCKET={COMMS_SOCKET_CONTAINER_PATH}"),
+        ]
+    }));
+    assert!(agent_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["-e", "ISOLATE_AGENT_NAME=coder-1"]));
 
     // Extract the prompt passed to `--print` and verify `build_invocation` produces an
     // identical container invocation when given the same non-TTY context and args.
@@ -229,8 +250,10 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     assert!(rendered_prompt.contains("add a greeting function"));
     assert!(rendered_prompt.contains("Iteration 1 of 5"));
     assert!(rendered_prompt.contains("`coder-1`"));
-    assert!(rendered_prompt.contains("/comms"));
-    assert!(rendered_prompt.contains("<date>_<time>_coder-1.txt"));
+    assert!(rendered_prompt.contains("coder-2, reviewer"));
+    assert!(rendered_prompt.contains("comms announce"));
+    assert!(rendered_prompt.contains("comms send"));
+    assert!(rendered_prompt.contains(COMMS_SOCKET_CONTAINER_PATH));
     assert!(rendered_prompt.contains("<ai_agent_status>"));
 
     let expected_args = build_agent_command_args("agy", rendered_prompt).unwrap();
@@ -240,28 +263,23 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
         &cfg,
         "agy",
         &expected_args,
-        &InvocationOverrides {
-            comms_dir: Some(commdir.clone()),
-            ..InvocationOverrides::default()
-        },
+        &effective_agent_overrides(&opts),
         &non_tty_ctx,
     )
     .unwrap();
     assert_eq!(agent_inv, isolate_inv);
 
-    // Same equivalence check for bwrap backend and ubuntu override.
+    // Same equivalence check for bwrap backend.
     let bwrap_opts = AgentOptions {
         command: "agy".to_string(),
         name: "bwrap-agent".to_string(),
-        commdir: commdir.clone(),
+        comms_socket_dir: sock_dir.clone(),
+        teammates: Vec::new(),
         prompt: "check bwrap".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
-            docker_image: None,
-            workdir_access: None,
-            comms_dir: Some(commdir.clone()),
-            extra_copies: Vec::new(),
+            ..InvocationOverrides::default()
         },
     };
     let bwrap_agent = build_first_invocation(&cfg, &bwrap_opts, &ctx, &inspector).unwrap();
@@ -269,10 +287,11 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     assert!(bwrap_agent.args.windows(3).any(|w| {
         w == [
             "--bind",
-            &canonical_commdir.display().to_string(),
-            "/comms",
+            &canonical_sock_dir.display().to_string(),
+            COMMS_SOCKET_CONTAINER_DIR,
         ]
     }));
+    assert!(!bwrap_agent.args.iter().any(|a| a == "/comms"));
     let bwrap_print_idx = bwrap_agent
         .args
         .iter()
@@ -284,7 +303,7 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
         &cfg,
         "agy",
         &bwrap_args,
-        &bwrap_opts.overrides,
+        &effective_agent_overrides(&bwrap_opts),
         &non_tty_ctx,
     )
     .unwrap();
@@ -299,7 +318,8 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     let bash_opts = AgentOptions {
         command: "bash".to_string(),
         name: "coder-1".to_string(),
-        commdir: commdir.clone(),
+        comms_socket_dir: sock_dir.clone(),
+        teammates: Vec::new(),
         prompt: "echo hi".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides::default(),
@@ -312,7 +332,8 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
         let bad_opts = AgentOptions {
             command: "agy".to_string(),
             name: bad_name.to_string(),
-            commdir: commdir.clone(),
+            comms_socket_dir: sock_dir.clone(),
+            teammates: Vec::new(),
             prompt: "hi".to_string(),
             max_iterations: 3,
             overrides: InvocationOverrides::default(),
@@ -323,18 +344,19 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
         );
     }
 
-    // Rejects a regular file as commdir.
-    let file_comm = tmp.path().join("not-a-dir.txt");
-    fs::write(&file_comm, "x").unwrap();
-    let file_comm_opts = AgentOptions {
+    // Rejects a regular file as comms_socket_dir.
+    let file_sock = tmp.path().join("not-a-dir.txt");
+    fs::write(&file_sock, "x").unwrap();
+    let file_sock_opts = AgentOptions {
         command: "agy".to_string(),
         name: "coder-1".to_string(),
-        commdir: file_comm,
+        comms_socket_dir: file_sock,
+        teammates: Vec::new(),
         prompt: "hi".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides::default(),
     };
-    assert!(build_first_invocation(&cfg, &file_comm_opts, &ctx, &inspector)
+    assert!(build_first_invocation(&cfg, &file_sock_opts, &ctx, &inspector)
         .unwrap_err()
         .to_string()
         .contains("not a directory"));
@@ -349,15 +371,13 @@ fn iterates_autonomously_until_done_and_passes_context_between_iterations() {
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "feature-agent".to_string(),
-        commdir: tmp.path().join("comms"),
+        comms_socket_dir: tmp.path().join("comms-sock"),
+        teammates: Vec::new(),
         prompt: "implement feature X with tests".to_string(),
         max_iterations: 5,
         overrides: InvocationOverrides {
-            backend: None,
             docker_image: Some(ubuntu_image("24.04").unwrap()),
-            workdir_access: None,
-            comms_dir: None,
-            extra_copies: Vec::new(),
+            ..InvocationOverrides::default()
         },
     };
 
@@ -479,7 +499,8 @@ fn retries_when_status_block_missing_and_fails_at_max_iterations_or_nonzero_exit
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "typo-fixer".to_string(),
-        commdir: tmp.path().join("comms"),
+        comms_socket_dir: tmp.path().join("comms-sock"),
+        teammates: Vec::new(),
         prompt: "fix typo".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides::default(),
@@ -511,7 +532,8 @@ fn retries_when_status_block_missing_and_fails_at_max_iterations_or_nonzero_exit
     let max_opts = AgentOptions {
         command: "agy".to_string(),
         name: "endless-agent".to_string(),
-        commdir: tmp.path().join("comms"),
+        comms_socket_dir: tmp.path().join("comms-sock"),
+        teammates: Vec::new(),
         prompt: "endless task".to_string(),
         max_iterations: 2,
         overrides: InvocationOverrides::default(),
@@ -576,7 +598,8 @@ fn detects_head_movement_and_writes_commit_message_file() {
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "head-checker".to_string(),
-        commdir: tmp.path().join("comms"),
+        comms_socket_dir: tmp.path().join("comms-sock"),
+        teammates: Vec::new(),
         prompt: "do something".to_string(),
         max_iterations: 2,
         overrides: InvocationOverrides::default(),
@@ -668,6 +691,7 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("coder-project.yaml");
     let local_bin = home.join(".local/bin");
     let host_gemini_cfg = home.join(".gemini/config");
     fs::create_dir_all(&target_dir).unwrap();
@@ -676,20 +700,22 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     fs::create_dir_all(&host_gemini_cfg).unwrap();
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
     fs::write(host_gemini_cfg.join("prefs.yaml"), "foo: bar\n").unwrap();
+    fs::write(
+        &project_file,
+        format!(
+            "name: coder-1\ncwd: {}\ncommdir: {}\nprompt: add a README file\n",
+            target_dir.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
 
     let bin = env!("CARGO_BIN_EXE_ai");
 
     // 1. Using `bash` as the agent command errors out cleanly.
     let bash_out = Command::new(bin)
         .env("HOME", &home)
-        .args([
-            "agent",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
-            "bash",
-            "do something",
-        ])
+        .args(["agent", project_file.to_str().unwrap(), "bash"])
         .output()
         .unwrap();
     assert!(!bash_out.status.success());
@@ -699,19 +725,11 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
         "unexpected stderr: {bash_stderr}"
     );
 
-    // 2. `ai agent --dry-run <cwd> <commdir> <name> agy <prompt>` initializes default config and outputs
-    //    the exact isolated Docker invocation with `/comms` mount and agy headless print flags.
+    // 2. `ai agent --dry-run <project.yaml> agy` initializes default config, loads cwd/commdir/name/prompt
+    //    from the project YAML, and outputs the isolated Docker invocation with `/comms` mount.
     let dry_run = Command::new(bin)
         .env("HOME", &home)
-        .args([
-            "agent",
-            "--dry-run",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
-            "agy",
-            "add a README file",
-        ])
+        .args(["agent", "--dry-run", project_file.to_str().unwrap(), "agy"])
         .output()
         .unwrap();
     assert!(
@@ -729,21 +747,31 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
         canonical_target.display(),
         canonical_target.display()
     );
-    assert!(stdout.contains(&expected_mount));
-    assert!(stdout.contains(&format!("-v {}:/comms", canonical_comm.display())));
-    assert!(stdout.contains("--add-dir /comms"));
-    assert!(stdout.contains(&format!("-w {}", canonical_target.display())));
-    assert!(stdout.contains(&format!("--tmpfs '{}:rw,", home.display())));
-    assert!(stdout.contains(" isolate "));
-    assert!(stdout.contains("/usr/local/bin/agy"));
-    assert!(stdout.contains("--dangerously-skip-permissions"));
-    assert!(stdout.contains("--output-format text"));
-    assert!(stdout.contains("--print"));
-    assert!(stdout.contains("coder-1"));
-    assert!(stdout.contains("<date>_<time>_coder-1.txt"));
-    assert!(stdout.contains("add a README file"));
+    let (comms_part, agent_part) = stdout
+        .split_once("# Agent 'coder-1'")
+        .expect("expected comms server + agent sections");
+    assert!(comms_part.contains("--network none"));
+    assert!(comms_part.contains(&format!("-v {}:/comms", canonical_comm.display())));
+    assert!(comms_part.contains(":/run/isolate-comms"));
+    assert!(agent_part.contains(&expected_mount));
+    assert!(!agent_part.contains(":/comms"));
+    assert!(agent_part.contains(":/run/isolate-comms"));
+    assert!(!agent_part.contains("--add-dir /comms"));
+    assert!(agent_part.contains(&format!("-w {}", canonical_target.display())));
+    assert!(agent_part.contains(&format!("--tmpfs '{}:rw,", home.display())));
+    assert!(agent_part.contains(" isolate "));
+    assert!(agent_part.contains("/usr/local/bin/agy"));
+    assert!(agent_part.contains("--dangerously-skip-permissions"));
+    assert!(agent_part.contains("--output-format text"));
+    assert!(agent_part.contains("--print"));
+    assert!(agent_part.contains("ISOLATE_AGENT_NAME=coder-1"));
+    assert!(agent_part.contains("ISOLATE_COMMS_SOCKET=/run/isolate-comms/comms.sock"));
+    assert!(agent_part.contains("coder-1"));
+    assert!(agent_part.contains("comms announce"));
+    assert!(agent_part.contains("add a README file"));
 
-    // 3. `--ubuntu` is rejected on `agent` (moved to `build` / `rebuild`), while `--backend bwrap` works.
+    // 3. `--ubuntu` is rejected on `agent` (moved to `build` / `rebuild`), while `--backend bwrap`
+    //    and CLI prompt / `--name` overrides work.
     let ubuntu_out = Command::new(bin)
         .env("HOME", &home)
         .args([
@@ -751,11 +779,8 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
             "--ubuntu",
             "24.04",
             "--dry-run",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
+            project_file.to_str().unwrap(),
             "agy",
-            "fix bug",
         ])
         .output()
         .unwrap();
@@ -767,10 +792,10 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
             "agent",
             "--backend",
             "bwrap",
+            "--name",
+            "override-coder",
             "--dry-run",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
+            project_file.to_str().unwrap(),
             "agy",
             "fix bug",
         ])
@@ -782,14 +807,22 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
         String::from_utf8_lossy(&bwrap_out.stderr)
     );
     let bwrap_stdout = String::from_utf8_lossy(&bwrap_out.stdout);
-    assert!(bwrap_stdout.starts_with("bwrap "));
-    assert!(bwrap_stdout.contains(&format!(
+    let (bwrap_comms, bwrap_agent) = bwrap_stdout
+        .split_once("# Agent 'override-coder'")
+        .expect("expected bwrap comms + agent sections");
+    assert!(bwrap_comms.contains("bwrap "));
+    assert!(bwrap_comms.contains(&format!("--bind {} /comms", canonical_comm.display())));
+    assert!(bwrap_agent.contains("bwrap "));
+    assert!(bwrap_agent.contains(&format!(
         "--bind {} {}",
         canonical_target.display(),
         canonical_target.display()
     )));
-    assert!(bwrap_stdout.contains(&format!("--bind {} /comms", canonical_comm.display())));
-    assert!(bwrap_stdout.contains("/run/isolate-bin/agy"));
+    assert!(!bwrap_agent.contains(" /comms"));
+    assert!(bwrap_agent.contains(" /run/isolate-comms"));
+    assert!(bwrap_agent.contains("/run/isolate-bin/agy"));
+    assert!(bwrap_agent.contains("override-coder"));
+    assert!(bwrap_agent.contains("fix bug"));
 
     // 4. Invalid `--max-iterations 0` and blank prompt fail cleanly.
     let zero_iter = Command::new(bin)
@@ -798,11 +831,8 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
             "agent",
             "--max-iterations",
             "0",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
+            project_file.to_str().unwrap(),
             "agy",
-            "fix bug",
         ])
         .output()
         .unwrap();
@@ -810,17 +840,23 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
 
     let empty_prompt = Command::new(bin)
         .env("HOME", &home)
-        .args([
-            "agent",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
-            "agy",
-            "   ",
-        ])
+        .args(["agent", project_file.to_str().unwrap(), "agy", "   "])
         .output()
         .unwrap();
     assert!(!empty_prompt.status.success());
+
+    let no_prompt_proj = tmp.path().join("no-prompt.yaml");
+    fs::write(
+        &no_prompt_proj,
+        format!("cwd: {}\ncommdir: {}\n", target_dir.display(), comm_dir.display()),
+    )
+    .unwrap();
+    let missing_prompt = Command::new(bin)
+        .env("HOME", &home)
+        .args(["agent", no_prompt_proj.to_str().unwrap(), "agy"])
+        .output()
+        .unwrap();
+    assert!(!missing_prompt.status.success());
 }
 
 #[test]
@@ -829,6 +865,7 @@ fn cli_agent_errors_when_isolate_image_is_missing_and_runs_when_present() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("project.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let state_file = tmp.path().join("image-exists");
@@ -838,6 +875,19 @@ fn cli_agent_errors_when_isolate_image_is_missing_and_runs_when_present() {
     fs::create_dir_all(&local_bin).unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+    fs::write(
+        &project_file,
+        format!(
+            "name: coder-1\ncwd: {}\ncommdir: {}\nprompt: do work\n",
+            target_dir.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Stage the real comms server script so fake `docker` launches a real Unix-socket server!
+    let comms_server_js = tmp.path().join("isolate-comms-server.js");
+    fs::write(&comms_server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
 
     let fake_docker = fake_bin.join("docker");
     let script = format!(
@@ -846,12 +896,33 @@ set -e
 printf '%s\n' "$*" >> {log}
 if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
     if [ -f {state} ] && [ "$3" = "isolate" ]; then
+        echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1","ai.isolate.comms":"1"}}}}}}]'
         exit 0
     fi
     echo "Error response from daemon: No such image: $3" >&2
     exit 1
 fi
+if [ "$1" = "stop" ]; then
+    exit 0
+fi
 if [ "$1" = "run" ]; then
+    case " $* " in
+        *" /usr/local/sbin/isolate-comms-server "*)
+            host_comms=""
+            host_sock=""
+            prev=""
+            for arg in "$@"; do
+                if [ "$prev" = "-v" ]; then
+                    case "$arg" in
+                        *:/comms) host_comms="${{arg%:/comms}}" ;;
+                        *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
+                    esac
+                fi
+                prev="$arg"
+            done
+            exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
+            ;;
+    esac
     cat <<'EOF'
 Finished the task.
 <ai_agent_status>
@@ -867,6 +938,7 @@ exit 1
 "#,
         log = docker_log.display(),
         state = state_file.display(),
+        server_js = comms_server_js.display(),
     );
     fs::write(&fake_docker, script).unwrap();
     let mut perms = fs::metadata(&fake_docker).unwrap().permissions();
@@ -884,11 +956,8 @@ exit 1
         .args([
             "agent",
             "--no-prompt",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
+            project_file.to_str().unwrap(),
             "agy",
-            "do work",
         ])
         .output()
         .unwrap();
@@ -911,11 +980,8 @@ exit 1
         .args([
             "agent",
             "--no-prompt",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
+            project_file.to_str().unwrap(),
             "agy",
-            "do work",
         ])
         .output()
         .unwrap();
@@ -938,6 +1004,7 @@ fn cli_agent_suggests_deleting_old_config_when_image_lacks_net_init() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("project.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let docker_log = tmp.path().join("docker.log");
@@ -945,6 +1012,15 @@ fn cli_agent_suggests_deleting_old_config_when_image_lacks_net_init() {
     fs::create_dir_all(&target_dir).unwrap();
     fs::create_dir_all(&comm_dir).unwrap();
     fs::create_dir_all(&local_bin).unwrap();
+    fs::write(
+        &project_file,
+        format!(
+            "name: coder-1\ncwd: {}\ncommdir: {}\nprompt: do work\n",
+            target_dir.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
 
@@ -986,11 +1062,8 @@ exit 1
         .args([
             "agent",
             "--no-prompt",
-            target_dir.to_str().unwrap(),
-            comm_dir.to_str().unwrap(),
-            "coder-1",
+            project_file.to_str().unwrap(),
             "agy",
-            "do work",
         ])
         .output()
         .unwrap();
@@ -1019,7 +1092,8 @@ fn outputs_detailed_per_iteration_activity_log() {
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "logger-agent".to_string(),
-        commdir: tmp.path().join("comms"),
+        comms_socket_dir: tmp.path().join("comms-sock"),
+        teammates: Vec::new(),
         prompt: "add core logic and verify tests".to_string(),
         max_iterations: 5,
         overrides: InvocationOverrides::default(),
@@ -1151,4 +1225,307 @@ fn invocation_streams_stdout_lines_live_while_capturing_full_output() {
     assert_eq!(out.exit_code, Some(0));
     assert_eq!(streamed, vec!["alpha", "beta", "gamma"]);
     assert_eq!(out.stdout, "alpha\nbeta\ngamma\n");
+}
+
+struct SyncWorktreeInspector(WorktreeSnapshot);
+
+impl WorktreeInspector for SyncWorktreeInspector {
+    fn snapshot(&self, _cwd: &Path) -> WorktreeSnapshot {
+        self.0.clone()
+    }
+}
+
+#[test]
+fn runs_multi_agent_composition_concurrently_with_teammates_and_readonly_roles() {
+    let tmp = TempDir::new("composition-concurrent");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let sock_dir = tmp.path().join("comms-sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+
+    let instances = vec![
+        ResolvedAgentInstance {
+            name: "coder-1".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "Implement part 1".to_string(),
+            readonly: false,
+            max_iterations: 3,
+        },
+        ResolvedAgentInstance {
+            name: "coder-2".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "Implement part 2".to_string(),
+            readonly: false,
+            max_iterations: 3,
+        },
+        ResolvedAgentInstance {
+            name: "reviewer".to_string(),
+            role: "reviewer".to_string(),
+            command: "agy".to_string(),
+            prompt: "Review changes".to_string(),
+            readonly: true,
+            max_iterations: 2,
+        },
+    ];
+
+    let inspector = SyncWorktreeInspector(WorktreeSnapshot::default());
+    let mut log_buf: Vec<u8> = Vec::new();
+    let observed: Mutex<BTreeMap<String, (Vec<String>, String)>> = Mutex::new(BTreeMap::new());
+
+    let outcomes = run_agent_composition_with_log(
+        &cfg,
+        &instances,
+        &sock_dir,
+        &InvocationOverrides::default(),
+        &ctx,
+        &inspector,
+        &mut log_buf,
+        |agent_name, inv, on_line| {
+            let print_idx = inv.args.iter().position(|a| a == "--print").unwrap();
+            let prompt = inv.args[print_idx + 1].clone();
+            observed
+                .lock()
+                .unwrap()
+                .insert(agent_name.to_string(), (inv.args.clone(), prompt));
+            on_line(&format!("{agent_name} working..."));
+            Ok(RunOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: format!(
+                    "{agent_name} working...\n\
+                     <ai_agent_status>\n\
+                     <done>true</done>\n\
+                     <summary>{agent_name} completed</summary>\n\
+                     <commit_message>feat({agent_name}): done</commit_message>\n\
+                     </ai_agent_status>\n"
+                ),
+            })
+        },
+    );
+
+    assert_eq!(outcomes.len(), 3);
+    for outcome in &outcomes {
+        assert!(outcome.result.is_ok(), "agent {} failed", outcome.instance.name);
+    }
+
+    let seen = observed.lock().unwrap();
+    let cwd_ro = format!("{}:{}:ro", ctx.cwd.display(), ctx.cwd.display());
+    let cwd_rw = format!("{}:{}", ctx.cwd.display(), ctx.cwd.display());
+
+    // Reviewer gets read-only CWD mount; coders get read-write CWD mount.
+    assert!(seen["reviewer"].0.windows(2).any(|w| w == ["-v", &cwd_ro]));
+    assert!(seen["coder-1"].0.windows(2).any(|w| w == ["-v", &cwd_rw]));
+    assert!(seen["coder-2"].0.windows(2).any(|w| w == ["-v", &cwd_rw]));
+
+    // Every agent gets its own ISOLATE_AGENT_NAME and knows its teammates.
+    assert!(seen["coder-1"]
+        .0
+        .windows(2)
+        .any(|w| w == ["-e", "ISOLATE_AGENT_NAME=coder-1"]));
+    assert!(seen["coder-1"].1.contains("coder-2, reviewer"));
+    assert!(seen["coder-2"].1.contains("coder-1, reviewer"));
+    assert!(seen["reviewer"].1.contains("coder-1, coder-2"));
+
+    let log_text = String::from_utf8(log_buf).unwrap();
+    assert!(log_text.contains("[ai agent:coder-1]"));
+    assert!(log_text.contains("[ai agent:coder-2]"));
+    assert!(log_text.contains("[ai agent:reviewer]"));
+}
+
+#[test]
+fn cli_agent_composition_e2e_routes_comms_through_server_and_logs_to_commdir() {
+    let tmp = TempDir::new("cli-composition-e2e");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("team.yaml");
+    let local_bin = home.join(".local/bin");
+    let fake_bin = tmp.path().join("fake-bin");
+    let server_js = tmp.path().join("isolate-comms-server.js");
+    let cli_js = tmp.path().join("comms-cli.js");
+
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+    fs::write(&server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
+    fs::write(&cli_js, ISOLATE_COMMS_CLI_SCRIPT).unwrap();
+
+    fs::write(
+        &project_file,
+        format!(
+            r#"cwd: {}
+commdir: {}
+prompt: Build widget module
+agents:
+  - name: coder
+    count: 2
+    prompt: Implement and test widget code.
+  - name: reviewer
+    count: 1
+    readonly: true
+    prompt: Review coder output.
+"#,
+            target_dir.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Fake `docker` that runs the real comms server container and has each agent container
+    // invoke the real `comms` CLI over the mounted Unix domain socket!
+    let fake_docker = fake_bin.join("docker");
+    let script = format!(
+        r#"#!/bin/sh
+set -e
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1","ai.isolate.comms":"1"}}}}}}]'
+    exit 0
+fi
+if [ "$1" = "stop" ]; then
+    exit 0
+fi
+if [ "$1" = "run" ]; then
+    host_comms=""
+    host_sock=""
+    agent_name=""
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "-v" ]; then
+            case "$arg" in
+                *:/comms) host_comms="${{arg%:/comms}}" ;;
+                *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
+            esac
+        elif [ "$prev" = "-e" ]; then
+            case "$arg" in
+                ISOLATE_AGENT_NAME=*) agent_name="${{arg#ISOLATE_AGENT_NAME=}}" ;;
+            esac
+        fi
+        prev="$arg"
+    done
+    case " $* " in
+        *" /usr/local/sbin/isolate-comms-server "*)
+            exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
+            ;;
+    esac
+    # Agent container must NEVER receive a `/comms` bind mount.
+    if [ -n "$host_comms" ]; then
+        echo "ERROR: agent container unexpectedly received /comms mount" >&2
+        exit 99
+    fi
+    ISOLATE_COMMS_SOCKET="$host_sock/comms.sock" ISOLATE_AGENT_NAME="$agent_name" node {cli_js} announce "online as $agent_name" >/dev/null
+    ISOLATE_COMMS_SOCKET="$host_sock/comms.sock" ISOLATE_AGENT_NAME="$agent_name" node {cli_js} send --to all "hello from $agent_name" >/dev/null
+    cat <<EOF
+Agent $agent_name finished.
+<ai_agent_status>
+<done>true</done>
+<summary>$agent_name completed its role</summary>
+<next_steps></next_steps>
+<commit_message>feat: completed by $agent_name</commit_message>
+</ai_agent_status>
+EOF
+    exit 0
+fi
+exit 1
+"#,
+        server_js = server_js.display(),
+        cli_js = cli_js.display(),
+    );
+    fs::write(&fake_docker, script).unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fake_bin.display(), existing_path);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["agent", "--no-prompt", project_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("=== Agent Composition Summary (3 instances) ==="));
+    assert!(stdout.contains("'coder-1' completed"));
+    assert!(stdout.contains("'coder-2' completed"));
+    assert!(stdout.contains("'reviewer' [read-only] completed"));
+
+    // All 3 agents announced + sent a message => 6 logged `.txt` files in `comm_dir`!
+    let entries: Vec<String> = fs::read_dir(&comm_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".txt"))
+        .collect();
+    assert_eq!(entries.len(), 6, "expected 6 comms log files, got: {entries:?}");
+    for expected_agent in ["coder-1", "coder-2", "reviewer"] {
+        assert!(
+            entries.iter().any(|f| f.ends_with(&format!("_{expected_agent}.txt"))),
+            "expected log file for {expected_agent} in {entries:?}"
+        );
+    }
+}
+
+#[test]
+fn cli_agent_errors_when_isolate_image_lacks_comms_label() {
+    let tmp = TempDir::new("cli-agent-outdated-comms");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("project.yaml");
+    let local_bin = home.join(".local/bin");
+    let fake_bin = tmp.path().join("fake-bin");
+
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+    fs::write(
+        &project_file,
+        format!(
+            "name: coder-1\ncwd: {}\ncommdir: {}\nprompt: do work\n",
+            target_dir.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+
+    // Image has `ai.isolate.net_init` but lacks `ai.isolate.comms`.
+    let fake_docker = fake_bin.join("docker");
+    fs::write(
+        &fake_docker,
+        r#"#!/bin/sh
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{"Id":"sha256:iso","Config":{"Labels":{"ai.isolate.net_init":"1"}}}]'
+    exit 0
+fi
+exit 1
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fake_bin.display(), existing_path);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["agent", "--no-prompt", project_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("communication server") && stderr.contains("ai rebuild"),
+        "unexpected stderr: {stderr}"
+    );
 }

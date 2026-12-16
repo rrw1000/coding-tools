@@ -1,15 +1,17 @@
 pub mod git;
 
 use crate::agent::git::{WorktreeInspector, WorktreeSnapshot};
-use crate::isolate::config::Config;
+use crate::isolate::config::{Config, WorkdirAccess};
 use crate::isolate::runner::{
-    build_invocation, resolve_commdir, HostContext, Invocation, InvocationOverrides, RunOutput,
-    COMMS_CONTAINER_PATH,
+    build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
+    COMMS_SOCKET_CONTAINER_PATH,
 };
+use crate::project::ResolvedAgentInstance;
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::io::{self, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Instant;
 
 /// Default maximum number of autonomous iterations before stopping.
@@ -60,7 +62,9 @@ pub fn validate_agent_name(name: &str) -> Result<()> {
 pub fn validate_agent_options(opts: &AgentOptions) -> Result<()> {
     validate_agent_command(&opts.command)?;
     validate_agent_name(&opts.name)?;
-    resolve_commdir(&opts.commdir)?;
+    if opts.comms_socket_dir.as_os_str().is_empty() {
+        bail!("comms_socket_dir cannot be empty");
+    }
     if opts.prompt.trim().is_empty() {
         bail!("PROMPT cannot be empty");
     }
@@ -70,17 +74,29 @@ pub fn validate_agent_options(opts: &AgentOptions) -> Result<()> {
     Ok(())
 }
 
-/// Renders the shared prompt section telling an agent its name and how to communicate
-/// with other agents via `/comms`.
-pub fn render_comms_prompt_section(agent_name: &str) -> String {
-    format!(
+/// Renders the shared prompt section telling an agent its name, its teammates, and how to
+/// communicate via the containerized communication server (`comms` CLI / Unix socket).
+pub fn render_comms_prompt_section(agent_name: &str, teammates: &[String]) -> String {
+    let mut out = format!(
         "## Agent Identity & Inter-Agent Communication\n\
-         - Your agent name is `{agent_name}`.\n\
-         - A shared directory is mounted read-write at `{COMMS_CONTAINER_PATH}` for communicating with other agents.\n\
-         - You may drop files into `{COMMS_CONTAINER_PATH}` to announce your existence and to talk to other agents, and read existing files in `{COMMS_CONTAINER_PATH}` left by other agents.\n\
-         - Name every file you write in `{COMMS_CONTAINER_PATH}` as `<date>_<time>_{agent_name}.txt` (for example, `2026-12-16_17-05-00_{agent_name}.txt`, e.g. `$(date -u +%Y-%m-%d_%H-%M-%S)_{agent_name}.txt`).\n\
-         - Messages may refer to other files in `{COMMS_CONTAINER_PATH}` by filename.\n\n"
-    )
+         - Your agent name is `{agent_name}`.\n"
+    );
+    if !teammates.is_empty() {
+        out.push_str(&format!(
+            "- Teammates running alongside you: {}.\n",
+            teammates.join(", ")
+        ));
+    }
+    out.push_str(&format!(
+        "- Inter-agent communication is handled by a dedicated communication server reachable via the `comms` CLI (connected over `{COMMS_SOCKET_CONTAINER_PATH}` with `ISOLATE_AGENT_NAME={agent_name}`).\n\
+         - Do NOT attempt to write directly to a `/comms` filesystem directory; all messages sent through `comms` are automatically logged by the server into the host comms directory as `<date>_<time>_<agent_name>.txt`.\n\
+         - Use `comms` to announce your existence, coordinate work, and talk to other agents:\n\
+           - `comms announce \"<status>\"` — announce yourself and what you are working on\n\
+           - `comms send [--to <agent>] [--reply-to <id|filename>] \"<message>\"` — send a message to all agents or a specific teammate\n\
+           - `comms list [--since <id>] [--from <agent>] [--to <agent>]` — read logged messages from other agents\n\
+           - `comms who` — list agents that have checked in\n\n"
+    ));
+    out
 }
 
 /// Builds the command-specific non-interactive CLI arguments for an agent iteration.
@@ -88,8 +104,6 @@ pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<Stri
     validate_agent_command(cmd_name)?;
     Ok(vec![
         "--dangerously-skip-permissions".to_string(),
-        "--add-dir".to_string(),
-        COMMS_CONTAINER_PATH.to_string(),
         "--output-format".to_string(),
         "text".to_string(),
         "--print".to_string(),
@@ -102,17 +116,146 @@ pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<Stri
 pub struct AgentOptions {
     pub command: String,
     pub name: String,
-    pub commdir: PathBuf,
+    /// Host socket directory mounted at `/run/isolate-comms` for the comms server socket.
+    pub comms_socket_dir: PathBuf,
+    /// Optional peer agent names running concurrently in the same project composition.
+    pub teammates: Vec<String>,
     pub prompt: String,
     pub max_iterations: usize,
     pub overrides: InvocationOverrides,
 }
 
-/// Returns `InvocationOverrides` with `comms_dir` set to `opts.commdir`.
+/// Returns `InvocationOverrides` wired to the comms server socket and `ISOLATE_AGENT_NAME`.
 pub fn effective_agent_overrides(opts: &AgentOptions) -> InvocationOverrides {
     let mut effective = opts.overrides.clone();
-    effective.comms_dir = Some(opts.commdir.clone());
+    effective.comms_socket_dir = Some(opts.comms_socket_dir.clone());
+    effective.extra_env.insert(
+        "ISOLATE_COMMS_SOCKET".to_string(),
+        COMMS_SOCKET_CONTAINER_PATH.to_string(),
+    );
     effective
+        .extra_env
+        .insert("ISOLATE_AGENT_NAME".to_string(), opts.name.clone());
+    effective
+}
+
+/// Outcome of a single agent instance inside a multi-agent composition run.
+#[derive(Debug)]
+pub struct ComposedAgentOutcome {
+    pub instance: ResolvedAgentInstance,
+    pub result: Result<AgentRunResult>,
+}
+
+/// Thread-safe `Write` adapter that serializes line-oriented writes from concurrent agents.
+struct SyncPrefixedWriter<'a, 'b> {
+    inner: &'a Mutex<&'b mut (dyn Write + Send)>,
+    line_buf: Vec<u8>,
+}
+
+impl<'a, 'b> SyncPrefixedWriter<'a, 'b> {
+    fn new(inner: &'a Mutex<&'b mut (dyn Write + Send)>) -> Self {
+        Self {
+            inner,
+            line_buf: Vec::new(),
+        }
+    }
+
+    fn flush_buffer(&mut self) -> io::Result<()> {
+        if self.line_buf.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.write_all(&self.line_buf)?;
+        guard.flush()?;
+        self.line_buf.clear();
+        Ok(())
+    }
+}
+
+impl Write for SyncPrefixedWriter<'_, '_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.line_buf.extend_from_slice(buf);
+        if self.line_buf.contains(&b'\n') {
+            self.flush_buffer()?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.flush_buffer()
+    }
+}
+
+/// Runs all expanded agent instances concurrently against the shared communication server.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent_composition_with_log<F>(
+    config: &Config,
+    instances: &[ResolvedAgentInstance],
+    comms_socket_dir: &Path,
+    base_overrides: &InvocationOverrides,
+    ctx: &HostContext,
+    inspector: &(dyn WorktreeInspector + Sync),
+    log: &mut (dyn Write + Send),
+    runner: F,
+) -> Vec<ComposedAgentOutcome>
+where
+    F: Fn(&str, &Invocation, &mut dyn FnMut(&str)) -> Result<RunOutput> + Sync,
+{
+    let all_names: Vec<String> = instances.iter().map(|i| i.name.clone()).collect();
+    let shared_log = Mutex::new(log);
+
+    std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(instances.len());
+        for inst in instances {
+            let teammates: Vec<String> = all_names
+                .iter()
+                .filter(|n| **n != inst.name)
+                .cloned()
+                .collect();
+            let mut overrides = base_overrides.clone();
+            if inst.readonly {
+                overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
+            }
+            let opts = AgentOptions {
+                command: inst.command.clone(),
+                name: inst.name.clone(),
+                comms_socket_dir: comms_socket_dir.to_path_buf(),
+                teammates,
+                prompt: inst.prompt.clone(),
+                max_iterations: inst.max_iterations,
+                overrides,
+            };
+            let inst_clone = inst.clone();
+            let shared_log_ref = &shared_log;
+            let runner_ref = &runner;
+
+            handles.push(scope.spawn(move || {
+                let mut writer = SyncPrefixedWriter::new(shared_log_ref);
+                let agent_name = inst_clone.name.clone();
+                let res = run_agent_loop_with_log(
+                    config,
+                    &opts,
+                    ctx,
+                    inspector,
+                    &mut writer,
+                    |inv, on_line| runner_ref(&agent_name, inv, on_line),
+                );
+                let _ = writer.flush();
+                ComposedAgentOutcome {
+                    instance: inst_clone,
+                    result: res,
+                }
+            }));
+        }
+
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("agent worker thread panicked"))
+            .collect()
+    })
 }
 
 /// Structured status returned by the agent at the end of an iteration.
@@ -148,6 +291,7 @@ pub struct AgentRunResult {
 #[derive(Debug, Clone)]
 pub struct IterationPromptContext<'a> {
     pub agent_name: &'a str,
+    pub teammates: &'a [String],
     pub user_prompt: &'a str,
     pub iteration: usize,
     pub max_iterations: usize,
@@ -167,7 +311,7 @@ pub fn build_iteration_prompt(pctx: &IterationPromptContext<'_>) -> String {
          approval by the user.\n\n",
     );
 
-    out.push_str(&render_comms_prompt_section(pctx.agent_name));
+    out.push_str(&render_comms_prompt_section(pctx.agent_name, pctx.teammates));
 
     out.push_str("## Task\n");
     out.push_str(pctx.user_prompt.trim());
@@ -375,6 +519,7 @@ pub fn build_first_invocation(
     let worktree = inspector.snapshot(&container_ctx.cwd);
     let prompt = build_iteration_prompt(&IterationPromptContext {
         agent_name: &opts.name,
+        teammates: &opts.teammates,
         user_prompt: &opts.prompt,
         iteration: 1,
         max_iterations: opts.max_iterations,
@@ -444,26 +589,33 @@ where
     let initial_head = current_worktree.head.clone();
     let initially_dirty = current_worktree.has_changes();
     let overrides = effective_agent_overrides(opts);
+    let log_prefix = if opts.teammates.is_empty() {
+        "[ai agent]".to_string()
+    } else {
+        format!("[ai agent:{}]", opts.name)
+    };
 
-    let _ = writeln!(log, "[ai agent] Starting autonomous run");
-    let _ = writeln!(log, "[ai agent]   workdir: {}", container_ctx.cwd.display());
+    let _ = writeln!(log, "{log_prefix} Starting autonomous run");
+    let _ = writeln!(log, "{log_prefix}   workdir: {}", container_ctx.cwd.display());
+    let _ = writeln!(log, "{log_prefix}   name: {}", opts.name);
+    if !opts.teammates.is_empty() {
+        let _ = writeln!(
+            log,
+            "{log_prefix}   teammates: {}",
+            opts.teammates.join(", ")
+        );
+    }
+    let _ = writeln!(log, "{log_prefix}   command: {}", opts.command);
+    let _ = writeln!(log, "{log_prefix}   max_iterations: {}", opts.max_iterations);
     let _ = writeln!(
         log,
-        "[ai agent]   commdir: {} (mounted as {COMMS_CONTAINER_PATH})",
-        opts.commdir.display()
-    );
-    let _ = writeln!(log, "[ai agent]   name: {}", opts.name);
-    let _ = writeln!(log, "[ai agent]   command: {}", opts.command);
-    let _ = writeln!(log, "[ai agent]   max_iterations: {}", opts.max_iterations);
-    let _ = writeln!(
-        log,
-        "[ai agent]   prompt: {}",
+        "{log_prefix}   prompt: {}",
         single_line_preview(opts.prompt.trim(), 200)
     );
     if initially_dirty {
         let _ = writeln!(
             log,
-            "[ai agent]   warning: working tree already has uncommitted changes"
+            "{log_prefix}   warning: working tree already has uncommitted changes"
         );
     }
     let _ = log.flush();
@@ -476,6 +628,7 @@ where
     for iteration in 1..=opts.max_iterations {
         let iter_prompt = build_iteration_prompt(&IterationPromptContext {
             agent_name: &opts.name,
+            teammates: &opts.teammates,
             user_prompt: &opts.prompt,
             iteration,
             max_iterations: opts.max_iterations,
@@ -506,10 +659,10 @@ where
 
         let _ = writeln!(
             log,
-            "\n[ai agent] === Iteration {}/{} ===",
+            "\n{log_prefix} === Iteration {}/{} ===",
             iteration, opts.max_iterations
         );
-        let _ = writeln!(log, "[ai agent]   focus: {focus}");
+        let _ = writeln!(log, "{log_prefix}   focus: {focus}");
         let _ = log.flush();
 
         let started_at = Instant::now();
@@ -519,7 +672,7 @@ where
             let mut on_line = |line: &str| {
                 streamed_any_line = true;
                 if let Some(visible) = status_filter.filter_line(line) {
-                    let _ = writeln!(log, "[ai agent]   [iter {iteration}] {visible}");
+                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
                     let _ = log.flush();
                 }
             };
@@ -534,21 +687,23 @@ where
             };
             let _ = writeln!(
                 log,
-                "[ai agent]   status: failed ({code_desc}) after {elapsed_secs:.1}s"
+                "{log_prefix}   status: failed ({code_desc}) after {elapsed_secs:.1}s"
             );
             let _ = log.flush();
 
             let snippet = truncate_utf8(run_out.stdout.trim(), 512);
             if snippet.is_empty() {
                 bail!(
-                    "agent command '{}' failed on iteration {} ({})",
+                    "agent '{}' ('{}') failed on iteration {} ({})",
+                    opts.name,
                     opts.command,
                     iteration,
                     code_desc
                 );
             } else {
                 bail!(
-                    "agent command '{}' failed on iteration {} ({}):\n{}",
+                    "agent '{}' ('{}') failed on iteration {} ({}):\n{}",
+                    opts.name,
                     opts.command,
                     iteration,
                     code_desc,
@@ -563,7 +718,7 @@ where
             let mut replay_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
             for line in run_out.stdout.lines() {
                 if let Some(visible) = replay_filter.filter_line(line) {
-                    let _ = writeln!(log, "[ai agent]   [iter {iteration}] {visible}");
+                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
                 }
             }
         }
@@ -576,17 +731,17 @@ where
             raw_stdout: run_out.stdout.clone(),
         });
 
-        let _ = writeln!(log, "[ai agent]   duration: {elapsed_secs:.1}s");
+        let _ = writeln!(log, "{log_prefix}   duration: {elapsed_secs:.1}s");
 
         match parsed {
             Some(status) if status.done => {
-                log_multiline_field(log, "what the agent did", &status.summary);
-                log_worktree_progress(log, &current_worktree, &after_worktree);
+                log_multiline_field_with_prefix(log, &log_prefix, "what the agent did", &status.summary);
+                log_worktree_progress_with_prefix(log, &log_prefix, &current_worktree, &after_worktree);
 
                 if let Some(commit_message) = status.commit_message {
                     let subject = commit_message.lines().next().unwrap_or("");
-                    let _ = writeln!(log, "[ai agent]   status: complete");
-                    let _ = writeln!(log, "[ai agent]   commit subject: {subject}");
+                    let _ = writeln!(log, "{log_prefix}   status: complete");
+                    let _ = writeln!(log, "{log_prefix}   commit subject: {subject}");
                     let _ = log.flush();
 
                     let head_moved =
@@ -604,7 +759,7 @@ where
 
                 let _ = writeln!(
                     log,
-                    "[ai agent]   status: incomplete (done reported without a commit message; requesting commit message)"
+                    "{log_prefix}   status: incomplete (done reported without a commit message; requesting commit message)"
                 );
                 let _ = log.flush();
 
@@ -615,11 +770,11 @@ where
                 );
             }
             Some(status) => {
-                log_multiline_field(log, "what the agent did", &status.summary);
-                log_worktree_progress(log, &current_worktree, &after_worktree);
-                let _ = writeln!(log, "[ai agent]   status: continuing");
+                log_multiline_field_with_prefix(log, &log_prefix, "what the agent did", &status.summary);
+                log_worktree_progress_with_prefix(log, &log_prefix, &current_worktree, &after_worktree);
+                let _ = writeln!(log, "{log_prefix}   status: continuing");
                 if let Some(next) = &status.next_steps {
-                    log_multiline_field(log, "next steps", next);
+                    log_multiline_field_with_prefix(log, &log_prefix, "next steps", next);
                 }
                 let _ = log.flush();
 
@@ -628,10 +783,10 @@ where
                 feedback_note = None;
             }
             None => {
-                log_worktree_progress(log, &current_worktree, &after_worktree);
+                log_worktree_progress_with_prefix(log, &log_prefix, &current_worktree, &after_worktree);
                 let _ = writeln!(
                     log,
-                    "[ai agent]   status: continuing (no <ai_agent_status> block found; reminding agent)"
+                    "{log_prefix}   status: continuing (no <ai_agent_status> block found; reminding agent)"
                 );
                 let _ = log.flush();
 
@@ -654,7 +809,7 @@ where
         .unwrap_or_else(|| "no status summary reported".to_string());
     let _ = writeln!(
         log,
-        "\n[ai agent] Stopped: reached max iterations ({}) without completion.",
+        "\n{log_prefix} Stopped: reached max iterations ({}) without completion.",
         opts.max_iterations
     );
     let _ = log.flush();
@@ -747,12 +902,9 @@ pub(crate) fn log_multiline_field_with_prefix(
     }
 }
 
-fn log_multiline_field(log: &mut dyn Write, label: &str, content: &str) {
-    log_multiline_field_with_prefix(log, "[ai agent]", label, content);
-}
-
-fn log_worktree_progress(
+fn log_worktree_progress_with_prefix(
     log: &mut dyn Write,
+    prefix: &str,
     before: &WorktreeSnapshot,
     after: &WorktreeSnapshot,
 ) {
@@ -760,25 +912,25 @@ fn log_worktree_progress(
         return;
     }
     if !after.has_changes() {
-        let _ = writeln!(log, "[ai agent]   working tree: clean");
+        let _ = writeln!(log, "{prefix}   working tree: clean");
         return;
     }
     if before.status_short == after.status_short && before.diff_stat == after.diff_stat {
         let _ = writeln!(
             log,
-            "[ai agent]   working tree: no new changes detected in this iteration"
+            "{prefix}   working tree: no new changes detected in this iteration"
         );
         return;
     }
-    let _ = writeln!(log, "[ai agent]   working tree changes:");
+    let _ = writeln!(log, "{prefix}   working tree changes:");
     for line in after.status_short.lines().take(20) {
-        let _ = writeln!(log, "[ai agent]     {line}");
+        let _ = writeln!(log, "{prefix}     {line}");
     }
     let total_lines = after.status_short.lines().count();
     if total_lines > 20 {
         let _ = writeln!(
             log,
-            "[ai agent]     ... ({} more entries)",
+            "{prefix}     ... ({} more entries)",
             total_lines - 20
         );
     }
@@ -786,7 +938,7 @@ fn log_worktree_progress(
         if let Some(summary_line) = after.diff_stat.lines().last() {
             let trimmed = summary_line.trim();
             if !trimmed.is_empty() {
-                let _ = writeln!(log, "[ai agent]   diff summary: {trimmed}");
+                let _ = writeln!(log, "{prefix}   diff summary: {trimmed}");
             }
         }
     }
