@@ -3,11 +3,13 @@ pub mod git;
 use crate::agent::git::{WorktreeInspector, WorktreeSnapshot};
 use crate::isolate::config::Config;
 use crate::isolate::runner::{
-    build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
+    build_invocation, resolve_commdir, HostContext, Invocation, InvocationOverrides, RunOutput,
+    COMMS_CONTAINER_PATH,
 };
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// Default maximum number of autonomous iterations before stopping.
@@ -33,9 +35,32 @@ pub fn validate_agent_command(cmd_name: &str) -> Result<()> {
     }
 }
 
+/// Validates that an agent name is safe for use in `/comms` filenames (`<date>_<time>_<name>.txt`).
+pub fn validate_agent_name(name: &str) -> Result<()> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        bail!("agent NAME cannot be empty");
+    }
+    if trimmed != name
+        || trimmed == "."
+        || trimmed == ".."
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        bail!(
+            "invalid agent NAME '{}': must contain only ASCII letters, digits, '-', '_', or '.' (and cannot be '.' or '..')",
+            name
+        );
+    }
+    Ok(())
+}
+
 /// Validates agent options before launching any container.
 pub fn validate_agent_options(opts: &AgentOptions) -> Result<()> {
     validate_agent_command(&opts.command)?;
+    validate_agent_name(&opts.name)?;
+    resolve_commdir(&opts.commdir)?;
     if opts.prompt.trim().is_empty() {
         bail!("PROMPT cannot be empty");
     }
@@ -45,11 +70,26 @@ pub fn validate_agent_options(opts: &AgentOptions) -> Result<()> {
     Ok(())
 }
 
+/// Renders the shared prompt section telling an agent its name and how to communicate
+/// with other agents via `/comms`.
+pub fn render_comms_prompt_section(agent_name: &str) -> String {
+    format!(
+        "## Agent Identity & Inter-Agent Communication\n\
+         - Your agent name is `{agent_name}`.\n\
+         - A shared directory is mounted read-write at `{COMMS_CONTAINER_PATH}` for communicating with other agents.\n\
+         - You may drop files into `{COMMS_CONTAINER_PATH}` to announce your existence and to talk to other agents, and read existing files in `{COMMS_CONTAINER_PATH}` left by other agents.\n\
+         - Name every file you write in `{COMMS_CONTAINER_PATH}` as `<date>_<time>_{agent_name}.txt` (for example, `2026-12-16_17-05-00_{agent_name}.txt`, e.g. `$(date -u +%Y-%m-%d_%H-%M-%S)_{agent_name}.txt`).\n\
+         - Messages may refer to other files in `{COMMS_CONTAINER_PATH}` by filename.\n\n"
+    )
+}
+
 /// Builds the command-specific non-interactive CLI arguments for an agent iteration.
 pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<String>> {
     validate_agent_command(cmd_name)?;
     Ok(vec![
         "--dangerously-skip-permissions".to_string(),
+        "--add-dir".to_string(),
+        COMMS_CONTAINER_PATH.to_string(),
         "--output-format".to_string(),
         "text".to_string(),
         "--print".to_string(),
@@ -61,9 +101,18 @@ pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<Stri
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
     pub command: String,
+    pub name: String,
+    pub commdir: PathBuf,
     pub prompt: String,
     pub max_iterations: usize,
     pub overrides: InvocationOverrides,
+}
+
+/// Returns `InvocationOverrides` with `comms_dir` set to `opts.commdir`.
+pub fn effective_agent_overrides(opts: &AgentOptions) -> InvocationOverrides {
+    let mut effective = opts.overrides.clone();
+    effective.comms_dir = Some(opts.commdir.clone());
+    effective
 }
 
 /// Structured status returned by the agent at the end of an iteration.
@@ -98,6 +147,7 @@ pub struct AgentRunResult {
 /// Context used to render the prompt for a single iteration.
 #[derive(Debug, Clone)]
 pub struct IterationPromptContext<'a> {
+    pub agent_name: &'a str,
     pub user_prompt: &'a str,
     pub iteration: usize,
     pub max_iterations: usize,
@@ -116,6 +166,8 @@ pub fn build_iteration_prompt(pctx: &IterationPromptContext<'_>) -> String {
          single, clean, cohesive change in the working tree with a git commit message ready for \
          approval by the user.\n\n",
     );
+
+    out.push_str(&render_comms_prompt_section(pctx.agent_name));
 
     out.push_str("## Task\n");
     out.push_str(pctx.user_prompt.trim());
@@ -322,6 +374,7 @@ pub fn build_first_invocation(
 
     let worktree = inspector.snapshot(&container_ctx.cwd);
     let prompt = build_iteration_prompt(&IterationPromptContext {
+        agent_name: &opts.name,
         user_prompt: &opts.prompt,
         iteration: 1,
         max_iterations: opts.max_iterations,
@@ -331,11 +384,12 @@ pub fn build_first_invocation(
         worktree: &worktree,
     });
     let cmd_args = build_agent_command_args(&opts.command, &prompt)?;
+    let overrides = effective_agent_overrides(opts);
     build_invocation(
         config,
         &opts.command,
         &cmd_args,
-        &opts.overrides,
+        &overrides,
         &container_ctx,
     )
 }
@@ -389,9 +443,16 @@ where
     let mut current_worktree = inspector.snapshot(&container_ctx.cwd);
     let initial_head = current_worktree.head.clone();
     let initially_dirty = current_worktree.has_changes();
+    let overrides = effective_agent_overrides(opts);
 
     let _ = writeln!(log, "[ai agent] Starting autonomous run");
     let _ = writeln!(log, "[ai agent]   workdir: {}", container_ctx.cwd.display());
+    let _ = writeln!(
+        log,
+        "[ai agent]   commdir: {} (mounted as {COMMS_CONTAINER_PATH})",
+        opts.commdir.display()
+    );
+    let _ = writeln!(log, "[ai agent]   name: {}", opts.name);
     let _ = writeln!(log, "[ai agent]   command: {}", opts.command);
     let _ = writeln!(log, "[ai agent]   max_iterations: {}", opts.max_iterations);
     let _ = writeln!(
@@ -414,6 +475,7 @@ where
 
     for iteration in 1..=opts.max_iterations {
         let iter_prompt = build_iteration_prompt(&IterationPromptContext {
+            agent_name: &opts.name,
             user_prompt: &opts.prompt,
             iteration,
             max_iterations: opts.max_iterations,
@@ -428,7 +490,7 @@ where
             config,
             &opts.command,
             &cmd_args,
-            &opts.overrides,
+            &overrides,
             &container_ctx,
         )?;
 

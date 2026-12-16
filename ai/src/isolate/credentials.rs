@@ -1,5 +1,7 @@
 use crate::isolate::runner::HostContext;
 use anyhow::{Context, Result};
+use secret_service::{EncryptionType, SecretService};
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -48,6 +50,31 @@ struct KeyringTokenSpec {
 }
 
 const PRIMARY_KEYRING_TOKENS: &[KeyringTokenSpec] = &[
+    // `agy` stores OAuth tokens via `zalando/go-keyring` under service="gemini" with
+    // username="antigravity" (standard) and username="antigravity-unified" (unified login).
+    KeyringTokenSpec {
+        service: "gemini",
+        username: "antigravity",
+        target_filename: "antigravity-oauth-token",
+    },
+    KeyringTokenSpec {
+        service: "gemini",
+        username: "antigravity-unified",
+        target_filename: "antigravity-oauth-token-unified",
+    },
+];
+
+const FALLBACK_KEYRING_TOKENS: &[KeyringTokenSpec] = &[
+    KeyringTokenSpec {
+        service: "gemini",
+        username: "jetski-cli",
+        target_filename: "antigravity-oauth-token",
+    },
+    KeyringTokenSpec {
+        service: "gemini",
+        username: "jetski-cli-unified",
+        target_filename: "antigravity-oauth-token-unified",
+    },
     KeyringTokenSpec {
         service: "antigravity",
         username: "antigravity-oauth-token",
@@ -56,24 +83,6 @@ const PRIMARY_KEYRING_TOKENS: &[KeyringTokenSpec] = &[
     KeyringTokenSpec {
         service: "antigravity",
         username: "antigravity-oauth-token-unified",
-        target_filename: "antigravity-oauth-token-unified",
-    },
-];
-
-const FALLBACK_KEYRING_TOKENS: &[KeyringTokenSpec] = &[
-    KeyringTokenSpec {
-        service: "antigravity",
-        username: "oauth-token",
-        target_filename: "antigravity-oauth-token",
-    },
-    KeyringTokenSpec {
-        service: "jetski-cli",
-        username: "jetski-oauth-token",
-        target_filename: "antigravity-oauth-token",
-    },
-    KeyringTokenSpec {
-        service: "jetski-cli",
-        username: "jetski-oauth-token-unified",
         target_filename: "antigravity-oauth-token-unified",
     },
 ];
@@ -124,7 +133,7 @@ impl<'a> HostKeyringLookup<'a> {
 impl KeyringLookup for HostKeyringLookup<'_> {
     fn lookup(&self, service: &str, username: &str) -> Option<String> {
         if self.has_dbus_session() {
-            if let Some(secret) = lookup_via_keyring_crate(service, username) {
+            if let Some(secret) = lookup_via_secret_service(service, username) {
                 return Some(secret);
             }
         }
@@ -132,15 +141,29 @@ impl KeyringLookup for HostKeyringLookup<'_> {
     }
 }
 
-fn lookup_via_keyring_crate(service: &str, username: &str) -> Option<String> {
-    let entry = keyring::Entry::new(service, username).ok()?;
-    match entry.get_password() {
-        Ok(secret) if !secret.trim().is_empty() => Some(secret),
-        Err(keyring::Error::Ambiguous(candidates)) => candidates
-            .into_iter()
-            .find_map(|cred| cred.get_password().ok().filter(|s| !s.trim().is_empty())),
-        _ => None,
-    }
+fn lookup_via_secret_service(service: &str, username: &str) -> Option<String> {
+    futures_lite::future::block_on(async {
+        let ss = match SecretService::connect(EncryptionType::Dh).await {
+            Ok(ss) => ss,
+            Err(_) => SecretService::connect(EncryptionType::Plain).await.ok()?,
+        };
+        let attrs = HashMap::from([("service", service), ("username", username)]);
+        let search = ss.search_items(attrs).await.ok()?;
+
+        for item in search.unlocked.into_iter().chain(search.locked) {
+            if item.is_locked().await.unwrap_or(false) && item.unlock().await.is_err() {
+                continue;
+            }
+            if let Ok(bytes) = item.get_secret().await {
+                if let Ok(secret) = String::from_utf8(bytes) {
+                    if !secret.trim().is_empty() {
+                        return Some(secret);
+                    }
+                }
+            }
+        }
+        None
+    })
 }
 
 fn lookup_via_secret_tool(
@@ -315,16 +338,24 @@ pub fn stage_agy_host_credentials_with_lookup(
         }
     }
 
-    // If only a unified token was extracted from the keyring and no standard token exists,
-    // also mirror it to `antigravity-oauth-token` when no unified session marker exists on disk
-    // so `agy` inside the container finds it regardless of unified-login mode.
-    if !has_std && has_unified && !cli_dir.join("antigravity-unified-session").exists() {
+    // Mirror between standard and unified token slots when only one slot was found in the keyring
+    // so `agy` inside the container finds the token regardless of whether unified login is active.
+    let has_unified_marker = cli_dir.join("antigravity-unified-session").exists();
+    if !has_std && has_unified {
         if let Some((_, secret)) = extracted
             .iter()
             .find(|(name, _)| *name == "antigravity-oauth-token-unified")
             .cloned()
         {
             extracted.push(("antigravity-oauth-token", secret));
+        }
+    } else if has_std && !has_unified && has_unified_marker {
+        if let Some((_, secret)) = extracted
+            .iter()
+            .find(|(name, _)| *name == "antigravity-oauth-token")
+            .cloned()
+        {
+            extracted.push(("antigravity-oauth-token-unified", secret));
         }
     }
 

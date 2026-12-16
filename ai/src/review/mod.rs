@@ -1,17 +1,20 @@
 use crate::agent::git::{ReviewContextInspector, ReviewGitContext, ReviewScope};
 use crate::agent::{
     build_agent_command_args, extract_tag, log_multiline_field_with_prefix, non_empty_multiline,
-    normalize_multiline, parse_bool_str, single_line_preview, strip_code_fence, truncate_utf8,
-    validate_agent_command, StatusBlockLineFilter,
+    normalize_multiline, parse_bool_str, render_comms_prompt_section, single_line_preview,
+    strip_code_fence, truncate_utf8, validate_agent_command, validate_agent_name,
+    StatusBlockLineFilter,
 };
 use crate::isolate::config::{Config, WorkdirAccess};
 use crate::isolate::runner::{
-    build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
+    build_invocation, resolve_commdir, HostContext, Invocation, InvocationOverrides, RunOutput,
+    COMMS_CONTAINER_PATH,
 };
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::fmt;
 use std::io::{self, Write};
+use std::path::PathBuf;
 use std::time::Instant;
 
 /// Default agent command invoked by `ai review`.
@@ -67,6 +70,8 @@ impl fmt::Display for ReviewVerdict {
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
     pub command: String,
+    pub name: String,
+    pub commdir: PathBuf,
     pub focus: Option<String>,
     pub base_ref: Option<String>,
     pub max_iterations: usize,
@@ -105,6 +110,7 @@ pub struct ReviewRunResult {
 /// Context used to render the prompt for a single review iteration.
 #[derive(Debug, Clone)]
 pub struct ReviewPromptContext<'a> {
+    pub agent_name: &'a str,
     pub focus: Option<&'a str>,
     pub iteration: usize,
     pub max_iterations: usize,
@@ -118,6 +124,8 @@ pub struct ReviewPromptContext<'a> {
 /// Validates review options before launching any container.
 pub fn validate_review_options(opts: &ReviewOptions) -> Result<()> {
     validate_agent_command(&opts.command)?;
+    validate_agent_name(&opts.name)?;
+    resolve_commdir(&opts.commdir)?;
     if opts.max_iterations == 0 {
         bail!("--max-iterations must be at least 1");
     }
@@ -130,10 +138,12 @@ pub fn validate_review_options(opts: &ReviewOptions) -> Result<()> {
 }
 
 /// Returns `InvocationOverrides` with `workdir_access` forced to `WorkdirAccess::ReadOnly`
-/// so code reviews cannot modify the target repository.
-pub fn effective_review_overrides(overrides: &InvocationOverrides) -> InvocationOverrides {
-    let mut effective = overrides.clone();
+/// and `comms_dir` set to `opts.commdir` so code reviews cannot modify the target repository
+/// while still being able to write communication files under `/comms`.
+pub fn effective_review_overrides(opts: &ReviewOptions) -> InvocationOverrides {
+    let mut effective = opts.overrides.clone();
     effective.workdir_access = Some(WorkdirAccess::ReadOnly);
+    effective.comms_dir = Some(opts.commdir.clone());
     effective
 }
 
@@ -141,10 +151,12 @@ pub fn effective_review_overrides(overrides: &InvocationOverrides) -> Invocation
 pub fn build_review_prompt(pctx: &ReviewPromptContext<'_>) -> String {
     let mut out = String::new();
     out.push_str(
-        "You are an expert code reviewer running inside an isolated read-only container.\n\
+        "You are an expert code reviewer running inside an isolated container.\n\
          Your goal is to perform a thorough, constructive, and actionable code review of the \
          target changes in the current working directory for style, logic, and security issues.\n\n",
     );
+
+    out.push_str(&render_comms_prompt_section(pctx.agent_name));
 
     out.push_str(&format!(
         "## Review Target\nScope: {}.\n\n",
@@ -164,7 +176,7 @@ pub fn build_review_prompt(pctx: &ReviewPromptContext<'_>) -> String {
 
     out.push_str(
         "## Rules\n\
-         1. Do NOT modify any files in the working tree or attempt any git write operations (the working directory is mounted read-only).\n\
+         1. Do NOT modify any files in the working tree or attempt any git write operations (the working directory is mounted read-only; you may write communication files only under `/comms`).\n\
          2. Inspect the changed code AND read relevant surrounding files, callers, and tests in the working directory to verify correctness.\n\
          3. Review carefully across all three areas:\n\
             - **Logic**: bugs, edge cases, incorrect assumptions, error handling gaps, concurrency/race conditions, resource leaks, API/contract regressions, and missing tests.\n\
@@ -351,6 +363,7 @@ pub fn build_first_review_invocation(
 
     let git_ctx = inspector.inspect(&container_ctx.cwd, opts.base_ref.as_deref())?;
     let prompt = build_review_prompt(&ReviewPromptContext {
+        agent_name: &opts.name,
         focus: opts.focus.as_deref(),
         iteration: 1,
         max_iterations: opts.max_iterations,
@@ -361,7 +374,7 @@ pub fn build_first_review_invocation(
         git_ctx: &git_ctx,
     });
     let cmd_args = build_agent_command_args(&opts.command, &prompt)?;
-    let overrides = effective_review_overrides(&opts.overrides);
+    let overrides = effective_review_overrides(opts);
     build_invocation(config, &opts.command, &cmd_args, &overrides, &container_ctx)
 }
 
@@ -405,10 +418,16 @@ where
     container_ctx.is_tty = false;
 
     let git_ctx = inspector.inspect(&container_ctx.cwd, opts.base_ref.as_deref())?;
-    let overrides = effective_review_overrides(&opts.overrides);
+    let overrides = effective_review_overrides(opts);
 
     let _ = writeln!(log, "[ai review] Starting code review");
     let _ = writeln!(log, "[ai review]   workdir: {}", container_ctx.cwd.display());
+    let _ = writeln!(
+        log,
+        "[ai review]   commdir: {} (mounted as {COMMS_CONTAINER_PATH})",
+        opts.commdir.display()
+    );
+    let _ = writeln!(log, "[ai review]   name: {}", opts.name);
     let _ = writeln!(log, "[ai review]   command: {}", opts.command);
     let _ = writeln!(log, "[ai review]   scope: {}", git_ctx.scope.description());
     let _ = writeln!(log, "[ai review]   max_iterations: {}", opts.max_iterations);
@@ -429,6 +448,7 @@ where
 
     for iteration in 1..=opts.max_iterations {
         let iter_prompt = build_review_prompt(&ReviewPromptContext {
+            agent_name: &opts.name,
             focus: opts.focus.as_deref(),
             iteration,
             max_iterations: opts.max_iterations,

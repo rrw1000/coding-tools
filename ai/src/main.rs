@@ -2,8 +2,8 @@ use ai::agent::git::{
     stage_and_commit, write_commit_message, GitReviewInspector, GitWorktreeInspector,
 };
 use ai::agent::{
-    build_first_invocation, run_agent_loop_with_log, validate_agent_command, AgentOptions,
-    DEFAULT_MAX_ITERATIONS,
+    build_first_invocation, run_agent_loop_with_log, validate_agent_command, validate_agent_name,
+    AgentOptions, DEFAULT_MAX_ITERATIONS,
 };
 use ai::isolate::config::{
     default_config_path, ensure_default_config, load_config, BackendKind, Config, WorkdirAccess,
@@ -11,7 +11,8 @@ use ai::isolate::config::{
 use ai::isolate::credentials::stage_agy_host_credentials;
 use ai::isolate::image::{ensure_docker_image_ready_with_config, run_image_build};
 use ai::isolate::runner::{
-    build_invocation, resolve_docker_target, shell_escape, HostContext, InvocationOverrides,
+    build_invocation, resolve_commdir, resolve_docker_target, shell_escape, HostContext,
+    InvocationOverrides,
 };
 use ai::review::{
     build_first_review_invocation, format_review_report, run_review_loop_with_log, ReviewOptions,
@@ -118,6 +119,14 @@ pub struct AgentArgs {
     #[arg(value_name = "CWD")]
     pub cwd: PathBuf,
 
+    /// Shared host directory mapped to /comms inside the container for inter-agent communication
+    #[arg(value_name = "COMMDIR")]
+    pub commdir: PathBuf,
+
+    /// Name identifying this agent (used in /comms filenames: <date>_<time>_<name>.txt)
+    #[arg(value_name = "NAME")]
+    pub name: String,
+
     /// Agent command to run (currently only 'agy' is supported)
     #[arg(value_name = "COMMAND")]
     pub command: String,
@@ -160,6 +169,14 @@ pub struct ReviewArgs {
     /// Directory to inspect inside the container (mounted read-only)
     #[arg(value_name = "CWD")]
     pub cwd: PathBuf,
+
+    /// Shared host directory mapped to /comms inside the container for inter-agent communication
+    #[arg(value_name = "COMMDIR")]
+    pub commdir: PathBuf,
+
+    /// Name identifying this agent (used in /comms filenames: <date>_<time>_<name>.txt)
+    #[arg(value_name = "NAME")]
+    pub name: String,
 
     /// Optional extra review instructions or focus areas
     #[arg(value_name = "FOCUS", num_args = 0..)]
@@ -235,6 +252,7 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
         backend: args.backend,
         docker_image: None,
         workdir_access: None,
+        comms_dir: None,
         extra_copies: staged_creds
             .as_ref()
             .map(|c| c.seed_copies())
@@ -272,6 +290,8 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
 
 fn run_agent(args: AgentArgs) -> Result<()> {
     validate_agent_command(&args.command)?;
+    validate_agent_name(&args.name)?;
+    let (commdir, _) = resolve_commdir(&args.commdir)?;
     let prompt = args.prompt.join(" ");
     if prompt.trim().is_empty() {
         bail!("PROMPT cannot be empty");
@@ -292,12 +312,15 @@ fn run_agent(args: AgentArgs) -> Result<()> {
 
     let opts = AgentOptions {
         command: args.command,
+        name: args.name,
+        commdir: commdir.clone(),
         prompt,
         max_iterations: args.max_iterations,
         overrides: InvocationOverrides {
             backend: args.backend,
             docker_image: None,
             workdir_access: None,
+            comms_dir: Some(commdir),
             extra_copies: staged_creds
                 .as_ref()
                 .map(|c| c.seed_copies())
@@ -409,6 +432,8 @@ fn run_agent(args: AgentArgs) -> Result<()> {
 }
 
 fn run_review(args: ReviewArgs) -> Result<()> {
+    validate_agent_name(&args.name)?;
+    let (commdir, _) = resolve_commdir(&args.commdir)?;
     if args.max_iterations == 0 {
         bail!("--max-iterations must be at least 1");
     }
@@ -436,6 +461,8 @@ fn run_review(args: ReviewArgs) -> Result<()> {
 
     let opts = ReviewOptions {
         command: DEFAULT_REVIEW_AGENT.to_string(),
+        name: args.name,
+        commdir: commdir.clone(),
         focus,
         base_ref: args.base,
         max_iterations: args.max_iterations,
@@ -443,6 +470,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
             backend: args.backend,
             docker_image: None,
             workdir_access: Some(WorkdirAccess::ReadOnly),
+            comms_dir: Some(commdir),
             extra_copies: staged_creds
                 .as_ref()
                 .map(|c| c.seed_copies())
@@ -688,6 +716,8 @@ mod tests {
             "ai",
             "agent",
             "/tmp/proj",
+            "/tmp/comms",
+            "coder-1",
             "agy",
             "add unit tests for config parsing",
         ])
@@ -696,6 +726,8 @@ mod tests {
             panic!("expected agent subcommand");
         };
         assert_eq!(agent.cwd, PathBuf::from("/tmp/proj"));
+        assert_eq!(agent.commdir, PathBuf::from("/tmp/comms"));
+        assert_eq!(agent.name, "coder-1");
         assert_eq!(agent.command, "agy");
         assert_eq!(agent.prompt, vec!["add unit tests for config parsing"]);
         assert_eq!(agent.max_iterations, DEFAULT_MAX_ITERATIONS);
@@ -717,6 +749,8 @@ mod tests {
             "--log-file",
             "/tmp/agent.log",
             ".",
+            "./comms",
+            "worker_a",
             "agy",
             "fix",
             "the",
@@ -732,20 +766,25 @@ mod tests {
         assert_eq!(agent.backend, Some(BackendKind::Bwrap));
         assert_eq!(agent.max_iterations, 4);
         assert_eq!(agent.cwd, PathBuf::from("."));
+        assert_eq!(agent.commdir, PathBuf::from("./comms"));
+        assert_eq!(agent.name, "worker_a");
         assert_eq!(agent.command, "agy");
         assert_eq!(agent.prompt, vec!["fix", "the", "bug"]);
 
         // `--ubuntu` is no longer an agent option (it moved to `build` / `rebuild`).
-        assert!(
-            Cli::try_parse_from(["ai", "agent", "--ubuntu", "24.04", ".", "agy", "hi"]).is_err()
-        );
+        assert!(Cli::try_parse_from([
+            "ai", "agent", "--ubuntu", "24.04", ".", "./comms", "worker_a", "agy", "hi"
+        ])
+        .is_err());
     }
 
     #[test]
     fn agent_requires_cwd_command_and_prompt() {
         assert!(Cli::try_parse_from(["ai", "agent"]).is_err());
         assert!(Cli::try_parse_from(["ai", "agent", "."]).is_err());
-        assert!(Cli::try_parse_from(["ai", "agent", ".", "agy"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "agent", ".", "./comms"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "agent", ".", "./comms", "coder"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "agent", ".", "./comms", "coder", "agy"]).is_err());
     }
 
     #[test]
@@ -768,11 +807,14 @@ mod tests {
 
     #[test]
     fn parses_review_subcommand_with_and_without_focus() {
-        let cli = Cli::try_parse_from(["ai", "review", "/tmp/proj"]).unwrap();
+        let cli = Cli::try_parse_from(["ai", "review", "/tmp/proj", "/tmp/comms", "reviewer-1"])
+            .unwrap();
         let Commands::Review(rev) = cli.command else {
             panic!("expected review subcommand");
         };
         assert_eq!(rev.cwd, PathBuf::from("/tmp/proj"));
+        assert_eq!(rev.commdir, PathBuf::from("/tmp/comms"));
+        assert_eq!(rev.name, "reviewer-1");
         assert!(rev.focus.is_empty());
         assert!(rev.base.is_none());
         assert!(rev.output.is_none());
@@ -795,6 +837,8 @@ mod tests {
             "--log-file",
             "/tmp/review.log",
             ".",
+            "./comms",
+            "sec_reviewer",
             "check",
             "error",
             "handling",
@@ -810,8 +854,12 @@ mod tests {
         assert_eq!(rev.output, Some(PathBuf::from("/tmp/review.md")));
         assert_eq!(rev.log_file, Some(PathBuf::from("/tmp/review.log")));
         assert_eq!(rev.cwd, PathBuf::from("."));
+        assert_eq!(rev.commdir, PathBuf::from("./comms"));
+        assert_eq!(rev.name, "sec_reviewer");
         assert_eq!(rev.focus, vec!["check", "error", "handling"]);
 
         assert!(Cli::try_parse_from(["ai", "review"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "review", "."]).is_err());
+        assert!(Cli::try_parse_from(["ai", "review", ".", "./comms"]).is_err());
     }
 }

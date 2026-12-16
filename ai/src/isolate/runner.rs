@@ -14,6 +14,9 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+/// Path inside the container where the shared inter-agent communication directory is mounted.
+pub const COMMS_CONTAINER_PATH: &str = "/comms";
+
 /// Host execution context captured once at startup (or mocked in tests).
 #[derive(Debug, Clone)]
 pub struct HostContext {
@@ -159,6 +162,72 @@ pub fn resolve_workdir(dir: &Path) -> Result<PathBuf> {
         bail!("'{}' is not a directory", dir.display());
     }
     Ok(canonical)
+}
+
+/// Validates and resolves a shared inter-agent communication directory (`<commdir>`).
+///
+/// Returns `(resolved_path, needs_create)`. If `dir` exists, verifies it is a directory and
+/// canonicalizes it (`needs_create = false`). If `dir` does not yet exist, resolves it to an
+/// absolute path (canonicalizing its deepest existing ancestor when possible) and sets
+/// `needs_create = true` so execution creates it without mutating disk during `--dry-run`.
+pub fn resolve_commdir(dir: &Path) -> Result<(PathBuf, bool)> {
+    if dir.as_os_str().is_empty() {
+        bail!("commdir path cannot be empty");
+    }
+    if dir.exists() {
+        let canonical = fs::canonicalize(dir).with_context(|| {
+            format!(
+                "commdir '{}' does not exist or is not accessible",
+                dir.display()
+            )
+        })?;
+        if !canonical.is_dir() {
+            bail!("commdir '{}' is not a directory", dir.display());
+        }
+        return Ok((canonical, false));
+    }
+
+    let abs = if dir.is_absolute() {
+        dir.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .context("failed to determine current directory")?
+            .join(dir)
+    };
+
+    // Canonicalize the deepest existing ancestor so symlinks (e.g. /var -> /private/var) are
+    // normalized consistently while preserving non-existent trailing path components.
+    let mut missing_tail = Vec::new();
+    let mut cur = abs.as_path();
+    while !cur.exists() {
+        if let Some(name) = cur.file_name() {
+            missing_tail.push(name.to_os_string());
+        } else {
+            break;
+        }
+        let Some(parent) = cur.parent() else {
+            break;
+        };
+        cur = parent;
+    }
+
+    let mut resolved = if cur.exists() {
+        if !cur.is_dir() {
+            bail!(
+                "commdir '{}' cannot be created because '{}' is not a directory",
+                dir.display(),
+                cur.display()
+            );
+        }
+        fs::canonicalize(cur).unwrap_or_else(|_| cur.to_path_buf())
+    } else {
+        abs
+    };
+    for part in missing_tail.into_iter().rev() {
+        resolved.push(part);
+    }
+
+    Ok((resolved, true))
 }
 
 /// Resolved bind mount ready for container runtime argument generation.
@@ -322,6 +391,7 @@ pub struct InvocationOverrides {
     pub backend: Option<BackendKind>,
     pub docker_image: Option<String>,
     pub workdir_access: Option<WorkdirAccess>,
+    pub comms_dir: Option<PathBuf>,
     pub extra_copies: Vec<SeedCopy>,
 }
 
@@ -440,6 +510,7 @@ pub fn build_invocation(
         ctx,
         &canonical_home,
         &env_map,
+        overrides.comms_dir.as_deref(),
         &overrides.extra_copies,
     )?;
 
@@ -494,6 +565,7 @@ fn resolve_mounts(
     ctx: &HostContext,
     canonical_home: &Path,
     env_map: &BTreeMap<String, String>,
+    comms_dir: Option<&Path>,
     extra_copies: &[SeedCopy],
 ) -> Result<(Vec<ResolvedMount>, Vec<ResolvedCopy>, Vec<PathBuf>)> {
     let mut resolved = Vec::with_capacity(cmd_cfg.mounts.len());
@@ -606,6 +678,19 @@ fn resolve_mounts(
                 }
             }
         }
+    }
+
+    // Mount shared inter-agent communication directory read-write at `/comms` when configured.
+    if let Some(commdir) = comms_dir {
+        let (resolved_comms, needs_create) = resolve_commdir(commdir)?;
+        if needs_create {
+            create_dirs.push(resolved_comms.clone());
+        }
+        resolved.push(ResolvedMount {
+            source: resolved_comms,
+            target: PathBuf::from(COMMS_CONTAINER_PATH),
+            readonly: false,
+        });
     }
 
     // Append host-staged extra copies (e.g. keyring-extracted OAuth tokens) last so they are

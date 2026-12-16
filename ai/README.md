@@ -127,43 +127,44 @@ Currently only `agy` is supported as `<COMMAND>` (using `bash` or other commands
 ### Usage
 
 ```bash
-ai agent <CWD> <COMMAND> <PROMPT>
-ai agent . agy "Add unit tests for config parsing"
-ai agent /path/to/project agy "Fix the login redirect bug"
-ai agent --max-iterations 5 . agy "Refactor runner error handling"
-ai agent --dry-run . agy "Add a README"
-ai agent --no-prompt . agy "Update dependencies"
-ai agent --log-file /tmp/agent.log . agy "Investigate flaky test"
-ai agent --backend bwrap . agy "Improve CLI help text"
+ai agent <CWD> <COMMDIR> <NAME> <COMMAND> <PROMPT>
+ai agent . ./comms coder-1 agy "Add unit tests for config parsing"
+ai agent /path/to/project /tmp/comms worker-a agy "Fix the login redirect bug"
+ai agent --max-iterations 5 . ./comms refactorer agy "Refactor runner error handling"
+ai agent --dry-run . ./comms docs-agent agy "Add a README"
+ai agent --no-prompt . ./comms deps-agent agy "Update dependencies"
+ai agent --log-file /tmp/agent.log . ./comms debugger agy "Investigate flaky test"
+ai agent --backend bwrap . ./comms cli-agent agy "Improve CLI help text"
 ```
 
 ### How it works
 
-1. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s exact container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config copies, `<CWD>` mount, `--backend`, `--config`).
-2. Invokes `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) in a loop up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and the previous iteration's summary/next steps into each subsequent iteration.
-3. Outputs a live per-iteration activity log to `stderr` (and optionally to `--log-file <PATH>`) showing each iteration's focus, streamed agent narrative output, elapsed time, what the agent did, working-tree changes, and next steps.
-4. Instructs the agent not to commit or push, leaving a single cohesive change in the working tree and emitting a structured `<ai_agent_status>` block with `<done>true</done>` and `<commit_message>...</commit_message>`.
-5. On completion, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<CWD>`. Declining leaves the change in the working tree along with the exact `git commit -F` command.
+1. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s exact container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config copies, `<CWD>` mount, `--backend`, `--config`), and mounts `<COMMDIR>` read-write as `/comms` (creating it on execution if missing).
+2. Tells the agent its `<NAME>` and that it can drop files named `<date>_<time>_<NAME>.txt` into `/comms` (referencing other files in `/comms` as needed) to announce its existence and communicate with other agents.
+3. Invokes `agy` non-interactively (`--dangerously-skip-permissions --add-dir /comms --output-format text --print <prompt>`) in a loop up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and the previous iteration's summary/next steps into each subsequent iteration.
+4. Outputs a live per-iteration activity log to `stderr` (and optionally to `--log-file <PATH>`) showing each iteration's focus, streamed agent narrative output, elapsed time, what the agent did, working-tree changes, and next steps.
+5. Instructs the agent not to commit or push, leaving a single cohesive change in the working tree and emitting a structured `<ai_agent_status>` block with `<done>true</done>` and `<commit_message>...</commit_message>`.
+6. On completion, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<CWD>`. Declining leaves the change in the working tree along with the exact `git commit -F` command.
 
 ## `ai review`
 
-Invokes the `agy` agent inside the same isolated container infrastructure used by `ai agent` to perform a code review for **style, logic, and security** issues, with `<CWD>` mounted **read-only** so the reviewer cannot modify your working tree.
+Invokes the `agy` agent inside the same isolated container infrastructure used by `ai agent` to perform a code review for **style, logic, and security** issues, with `<CWD>` mounted **read-only** so the reviewer cannot modify your working tree and `<COMMDIR>` mounted **read-write** at `/comms` for inter-agent communication.
 
 ### Usage
 
 ```bash
-ai review <CWD> [FOCUS...]
-ai review .
-ai review --base main .
-ai review --base HEAD~1 . "focus on concurrency and error handling"
-ai review --dry-run .
-ai review --output review.md --log-file review.log .
-ai review --backend bwrap .
+ai review <CWD> <COMMDIR> <NAME> [FOCUS...]
+ai review . ./comms reviewer-1
+ai review --base main . ./comms pr-reviewer
+ai review --base HEAD~1 . ./comms sec-reviewer "focus on concurrency and error handling"
+ai review --dry-run . ./comms reviewer-1
+ai review --output review.md --log-file review.log . ./comms reviewer-1
+ai review --backend bwrap . ./comms reviewer-1
 ```
 
 ### How it works
 
-1. Reuses `~/.config/ai/isolate.yaml`, pre-flight Docker image checks, tmpfs `$HOME`, staged config copies, and `agy` non-interactive invocation from `ai agent`, while overriding `<CWD>` access to `read_only` (`-v <CWD>:<CWD>:ro` for Docker, `--ro-bind` for `bwrap`).
+1. Reuses `~/.config/ai/isolate.yaml`, pre-flight Docker image checks, tmpfs `$HOME`, staged config copies, and `agy` non-interactive invocation from `ai agent`, overriding `<CWD>` access to `read_only` (`-v <CWD>:<CWD>:ro` for Docker, `--ro-bind` for `bwrap`) while mounting `<COMMDIR>` read-write as `/comms` and telling the reviewer its `<NAME>` and the `<date>_<time>_<NAME>.txt` naming convention.
 2. Automatically detects what to review on the host:
    - With `--base <REF>`: reviews committed and uncommitted changes since `<REF>` (using `git merge-base <REF> HEAD` when available).
    - Without `--base`: reviews uncommitted working tree changes if dirty, the latest commit (`HEAD`) if the working tree is clean, or the directory directly if not in a git repository.

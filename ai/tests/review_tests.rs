@@ -182,9 +182,16 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
         },
     };
 
-    // 1. Docker backend mounts CWD read-only (`:ro`), disables TTY, and reuses isolate's container setup.
+    let commdir = tmp.path().join("comms");
+    fs::create_dir_all(&commdir).unwrap();
+    let canonical_commdir = fs::canonicalize(&commdir).unwrap();
+
+    // 1. Docker backend mounts CWD read-only (`:ro`), mounts commdir read-write at `/comms`,
+    //    disables TTY, and reuses isolate's container setup.
     let opts = ReviewOptions {
         command: "agy".to_string(),
+        name: "reviewer-1".to_string(),
+        commdir: commdir.clone(),
         focus: Some("check edge cases".to_string()),
         base_ref: None,
         max_iterations: 3,
@@ -196,8 +203,11 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
 
     let ro_cwd_mount = format!("{}:{}:ro", ctx.cwd.display(), ctx.cwd.display());
     let rw_cwd_mount = format!("{}:{}", ctx.cwd.display(), ctx.cwd.display());
+    let comms_mount = format!("{}:/comms", canonical_commdir.display());
     assert!(docker_inv.args.windows(2).any(|w| w == ["-v", &ro_cwd_mount]));
     assert!(!docker_inv.args.windows(2).any(|w| w == ["-v", &rw_cwd_mount]));
+    assert!(docker_inv.args.windows(2).any(|w| w == ["-v", &comms_mount]));
+    assert!(docker_inv.args.windows(2).any(|w| w == ["--add-dir", "/comms"]));
 
     let print_idx = docker_inv
         .args
@@ -209,6 +219,9 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     assert!(prompt.contains("**Logic**"));
     assert!(prompt.contains("**Security**"));
     assert!(prompt.contains("**Style**"));
+    assert!(prompt.contains("`reviewer-1`"));
+    assert!(prompt.contains("/comms"));
+    assert!(prompt.contains("<date>_<time>_reviewer-1.txt"));
     assert!(prompt.contains("check edge cases"));
     assert!(prompt.contains("uncommitted working tree changes"));
     assert!(prompt.contains("+new"));
@@ -224,6 +237,7 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
             backend: None,
             docker_image: None,
             workdir_access: Some(WorkdirAccess::ReadOnly),
+            comms_dir: Some(commdir.clone()),
             extra_copies: Vec::new(),
         },
         &non_tty_ctx,
@@ -231,9 +245,11 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     .unwrap();
     assert_eq!(docker_inv, isolate_inv);
 
-    // 2. Bubblewrap backend also forces `--ro-bind` for CWD.
+    // 2. Bubblewrap backend forces `--ro-bind` for CWD and `--bind` for `/comms`.
     let bwrap_opts = ReviewOptions {
         command: "agy".to_string(),
+        name: "reviewer-bwrap".to_string(),
+        commdir: commdir.clone(),
         focus: None,
         base_ref: None,
         max_iterations: 2,
@@ -241,6 +257,7 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
             backend: Some(BackendKind::Bwrap),
             docker_image: None,
             workdir_access: None,
+            comms_dir: None,
             extra_copies: Vec::new(),
         },
     };
@@ -255,10 +272,19 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
         .args
         .windows(3)
         .any(|w| w == ["--bind", &cwd_str, &cwd_str]));
+    assert!(bwrap_inv.args.windows(3).any(|w| {
+        w == [
+            "--bind",
+            &canonical_commdir.display().to_string(),
+            "/comms",
+        ]
+    }));
 
     // 3. Rejects unsupported commands like `bash` via shared `validate_agent_command`.
     let bash_opts = ReviewOptions {
         command: "bash".to_string(),
+        name: "reviewer-1".to_string(),
+        commdir,
         focus: None,
         base_ref: None,
         max_iterations: 2,
@@ -338,6 +364,8 @@ fn review_loop_streams_logs_handles_retries_and_formats_report() {
 
     let opts = ReviewOptions {
         command: "agy".to_string(),
+        name: "sec-reviewer".to_string(),
+        commdir: tmp.path().join("comms"),
         focus: Some("security and error handling".to_string()),
         base_ref: Some("main".to_string()),
         max_iterations: 4,
@@ -484,6 +512,7 @@ fn review_prompt_truncates_oversized_diffs_with_guidance() {
         untracked_files: Vec::new(),
     };
     let prompt = build_review_prompt(&ReviewPromptContext {
+        agent_name: "reviewer-1",
         focus: None,
         iteration: 1,
         max_iterations: 3,
@@ -503,6 +532,7 @@ fn cli_review_e2e_dry_run_old_config_error_and_full_run() {
     let tmp = TempDir::new("cli-review-e2e");
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
+    let comm_dir = tmp.path().join("comms");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let docker_log = tmp.path().join("docker.log");
@@ -561,7 +591,8 @@ exit 1
     let path_env = format!("{}:{}", fake_bin.display(), existing_path);
     let bin = env!("CARGO_BIN_EXE_ai");
 
-    // 1. `--dry-run` prints a read-only docker command using the default agent without running docker.
+    // 1. `--dry-run` prints a read-only CWD + read-write `/comms` docker command without running docker
+    //    or creating a non-existent `commdir`.
     let dry = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
@@ -569,6 +600,8 @@ exit 1
             "review",
             "--dry-run",
             repo.to_str().unwrap(),
+            comm_dir.to_str().unwrap(),
+            "rev-bot",
             "check",
             "logging",
         ])
@@ -579,6 +612,7 @@ exit 1
         "stderr: {}",
         String::from_utf8_lossy(&dry.stderr)
     );
+    assert!(!comm_dir.exists(), "--dry-run must not create missing commdir");
     let dry_stdout = String::from_utf8_lossy(&dry.stdout);
     let canonical_repo = fs::canonicalize(&repo).unwrap();
     assert!(dry_stdout.contains(&format!(
@@ -586,13 +620,20 @@ exit 1
         canonical_repo.display(),
         canonical_repo.display()
     )));
+    assert!(dry_stdout.contains(&format!(
+        "-v {}:/comms",
+        fs::canonicalize(tmp.path()).unwrap().join("comms").display()
+    )));
+    assert!(dry_stdout.contains("--add-dir /comms"));
     assert!(dry_stdout.contains("/usr/local/bin/agy"));
     assert!(dry_stdout.contains(ISOLATE_NET_INIT_PATH));
     assert!(dry_stdout.contains("style, logic, and security"));
+    assert!(dry_stdout.contains("rev-bot"));
+    assert!(dry_stdout.contains("<date>_<time>_rev-bot.txt"));
     assert!(dry_stdout.contains("check logging"));
     assert!(!docker_log.exists());
 
-    // 2. Full run executes review, prints formatted report, and saves `--output` & `--log-file`.
+    // 2. Full run creates `commdir`, executes review, prints formatted report, and saves `--output` & `--log-file`.
     let run_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
@@ -603,6 +644,8 @@ exit 1
             "--log-file",
             log_file.to_str().unwrap(),
             repo.to_str().unwrap(),
+            comm_dir.to_str().unwrap(),
+            "rev-bot",
         ])
         .output()
         .unwrap();
@@ -611,6 +654,7 @@ exit 1
         "stderr: {}",
         String::from_utf8_lossy(&run_out.stderr)
     );
+    assert!(comm_dir.is_dir(), "review run should create missing commdir");
     let stdout = String::from_utf8_lossy(&run_out.stdout);
     assert!(stdout.contains("=== Code Review (1 iteration) ==="));
     assert!(stdout.contains("Target: uncommitted working tree changes"));
@@ -622,9 +666,9 @@ exit 1
         .unwrap()
         .contains("Verdict: APPROVE"));
     assert!(log_file.exists());
-    assert!(fs::read_to_string(&log_file)
-        .unwrap()
-        .contains("[iter 1] Inspecting app.rs changes..."));
+    let log_content = fs::read_to_string(&log_file).unwrap();
+    assert!(log_content.contains("name: rev-bot"));
+    assert!(log_content.contains("[iter 1] Inspecting app.rs changes..."));
 
     // 3. Legacy config pointing at `ubuntu:26.04` triggers old-config hint without deleting it.
     let cfg_path = default_config_path(&home);
@@ -633,7 +677,12 @@ exit 1
     let old_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args(["review", repo.to_str().unwrap()])
+        .args([
+            "review",
+            repo.to_str().unwrap(),
+            comm_dir.to_str().unwrap(),
+            "rev-bot",
+        ])
         .output()
         .unwrap();
     assert!(!old_out.status.success());
@@ -647,13 +696,32 @@ exit 1
     assert!(cfg_path.exists());
     assert_eq!(fs::read_to_string(&cfg_path).unwrap(), old_yaml);
 
-    // 4. Rejects `--max-iterations 0` and missing `<CWD>`.
+    // 4. Rejects `--max-iterations 0`, missing positional args, and invalid `<name>`.
     let zero_iter = Command::new(bin)
         .env("HOME", &home)
-        .args(["review", "--max-iterations", "0", repo.to_str().unwrap()])
+        .args([
+            "review",
+            "--max-iterations",
+            "0",
+            repo.to_str().unwrap(),
+            comm_dir.to_str().unwrap(),
+            "rev-bot",
+        ])
         .output()
         .unwrap();
     assert!(!zero_iter.status.success());
+
+    let bad_name = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "review",
+            repo.to_str().unwrap(),
+            comm_dir.to_str().unwrap(),
+            "bad/name",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad_name.status.success());
 
     let missing_cwd = Command::new(bin)
         .env("HOME", &home)
@@ -707,10 +775,7 @@ fn stages_host_keyring_and_env_adc_credentials_for_agy_and_cleans_up_on_drop() {
 
     let mut map = BTreeMap::new();
     map.insert(
-        (
-            "antigravity".to_string(),
-            "antigravity-oauth-token".to_string(),
-        ),
+        ("gemini".to_string(), "antigravity".to_string()),
         r#"{"access_token":"tok-123"}"#.to_string(),
     );
     let keyring = FakeKeyring(map);
@@ -766,6 +831,7 @@ commands:
                 backend: None,
                 docker_image: None,
                 workdir_access: Some(WorkdirAccess::ReadOnly),
+                comms_dir: None,
                 extra_copies: seeds,
             },
             &ctx,
@@ -819,6 +885,7 @@ fn cli_review_transfers_keyring_credentials_from_host_via_secret_tool_and_cleans
     let home = tmp.path().join("home");
     let runtime_dir = tmp.path().join("runtime");
     let repo = tmp.path().join("repo");
+    let comm_dir = tmp.path().join("comms");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let captured_token_file = tmp.path().join("captured-token.txt");
@@ -837,12 +904,13 @@ fn cli_review_transfers_keyring_credentials_from_host_via_secret_tool_and_cleans
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "init"]);
 
-    // Fake `secret-tool` simulating a host GNOME Keyring holding agy's OAuth token.
+    // Fake `secret-tool` simulating a host GNOME Keyring holding agy's OAuth token
+    // under service="gemini", username="antigravity" (matching zalando/go-keyring in agy).
     let fake_secret_tool = fake_bin.join("secret-tool");
     fs::write(
         &fake_secret_tool,
         r#"#!/bin/sh
-if [ "$1" = "lookup" ] && [ "$2" = "service" ] && [ "$3" = "antigravity" ] && [ "$4" = "username" ] && [ "$5" = "antigravity-oauth-token" ]; then
+if [ "$1" = "lookup" ] && [ "$2" = "service" ] && [ "$3" = "gemini" ] && [ "$4" = "username" ] && [ "$5" = "antigravity" ]; then
     printf '{"access_token":"host-keyring-token"}'
     exit 0
 fi
@@ -907,7 +975,12 @@ exit 1
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("PATH", &path_env)
-        .args(["review", repo.to_str().unwrap()])
+        .args([
+            "review",
+            repo.to_str().unwrap(),
+            comm_dir.to_str().unwrap(),
+            "rev-1",
+        ])
         .output()
         .unwrap();
     assert!(
