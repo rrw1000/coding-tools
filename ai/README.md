@@ -1,6 +1,6 @@
 # ai
 
-CLI toolkit for AI workflows, including running configured CLI commands inside an isolated container (`ai isolate`) and running an autonomous coding agent loop inside that same container (`ai agent`).
+CLI toolkit for AI workflows, including running configured CLI commands inside an isolated container (`ai isolate`), running an autonomous coding agent loop (`ai agent`), and running isolated read-only code reviews (`ai review`).
 
 ## Build
 
@@ -24,7 +24,7 @@ ai rebuild --ubuntu 26.04
 
 - `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains, and the `/usr/local/sbin/isolate-net-init` firewall helper pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
 - `ai rebuild` forcibly rebuilds the `isolate` image from scratch (`docker build --no-cache --pull -t isolate -`), pulling the latest Ubuntu base image and installing fresh toolchains.
-- If `ai isolate` or `ai agent` is run with the Docker backend before the `isolate` image exists (or if an older image lacks local-network isolation support), it exits with an error advising you to run `ai build` or `ai rebuild`.
+- If `ai isolate` or `ai agent` is run with the Docker backend before the `isolate` image exists (or if an older `isolate` image lacks local-network isolation support), it exits with an error advising you to run `ai build` or `ai rebuild`. If a configured non-`isolate` image lacks `/usr/local/sbin/isolate-net-init` (for example, from an older `~/.config/ai/isolate.yaml`), it exits with an error suggesting you delete the old config file and try again (without deleting it automatically).
 
 ## `ai isolate`
 
@@ -115,7 +115,7 @@ ai isolate --backend bwrap --dry-run . agy
 Notes:
 - Arguments after `<COMMAND>` are passed verbatim to `<COMMAND>` (including `--help` and `--version`).
 - By default (`docker.block_local_network: true`), containers run `/usr/local/sbin/isolate-net-init` inside the container's network namespace to block outbound connections to the host machine and all local/private/link-local/CGNAT/multicast networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`, Docker bridge subnets/gateways, and any public IPs assigned directly to the host) while allowing public internet access and using public DNS (`1.1.1.1`, `8.8.8.8`), then drop all privileges and capabilities via `setpriv` before `exec`ing `<COMMAND>`. If firewall setup fails, container startup fails closed.
-- When running `agy`, the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config (including `~/.gemini/config`) is mounted read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly.
+- When running `agy` (via `ai isolate`, `ai agent`, or `ai review`), the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config/credentials (`~/.gemini/config`, `~/.gemini/antigravity-cli`, `~/.config/antigravity`, `~/.config/gcloud/application_default_credentials.json`, plus `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `AGY_ADC_AUTH` / `GOOGLE_APPLICATION_CREDENTIALS`) are staged read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly. If the host stores `agy`'s OAuth token in the Linux Secret Service keyring (GNOME Keyring / KWallet) rather than on disk, `ai` automatically extracts it on the host into a temporary `0600` file under `$XDG_RUNTIME_DIR` (cleaned up on exit) and copies it into the container's `~/.gemini/antigravity-cli/` at startup.
 - On Ubuntu 24.04+, `bwrap` may fail if `kernel.apparmor_restrict_unprivileged_userns=1` is active; `docker` is the default backend for this reason.
 
 ## `ai agent`
@@ -144,3 +144,28 @@ ai agent --backend bwrap . agy "Improve CLI help text"
 3. Outputs a live per-iteration activity log to `stderr` (and optionally to `--log-file <PATH>`) showing each iteration's focus, streamed agent narrative output, elapsed time, what the agent did, working-tree changes, and next steps.
 4. Instructs the agent not to commit or push, leaving a single cohesive change in the working tree and emitting a structured `<ai_agent_status>` block with `<done>true</done>` and `<commit_message>...</commit_message>`.
 5. On completion, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<CWD>`. Declining leaves the change in the working tree along with the exact `git commit -F` command.
+
+## `ai review`
+
+Invokes the `agy` agent inside the same isolated container infrastructure used by `ai agent` to perform a code review for **style, logic, and security** issues, with `<CWD>` mounted **read-only** so the reviewer cannot modify your working tree.
+
+### Usage
+
+```bash
+ai review <CWD> [FOCUS...]
+ai review .
+ai review --base main .
+ai review --base HEAD~1 . "focus on concurrency and error handling"
+ai review --dry-run .
+ai review --output review.md --log-file review.log .
+ai review --backend bwrap .
+```
+
+### How it works
+
+1. Reuses `~/.config/ai/isolate.yaml`, pre-flight Docker image checks, tmpfs `$HOME`, staged config copies, and `agy` non-interactive invocation from `ai agent`, while overriding `<CWD>` access to `read_only` (`-v <CWD>:<CWD>:ro` for Docker, `--ro-bind` for `bwrap`).
+2. Automatically detects what to review on the host:
+   - With `--base <REF>`: reviews committed and uncommitted changes since `<REF>` (using `git merge-base <REF> HEAD` when available).
+   - Without `--base`: reviews uncommitted working tree changes if dirty, the latest commit (`HEAD`) if the working tree is clean, or the directory directly if not in a git repository.
+3. Streams live per-iteration progress to `stderr` (and optionally `--log-file <PATH>`) while iterating up to `--max-iterations` (default: 3) until the reviewer emits a structured `<ai_review_status>` block with `<done>true</done>`, `<verdict>` (`approve`, `comment`, or `request_changes`), `<summary>`, and style/logic/security `<findings>`.
+4. Prints the formatted review report to `stdout` and optionally saves it to `--output <PATH>`.

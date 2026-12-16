@@ -1,14 +1,21 @@
-use ai::agent::git::{stage_and_commit, write_commit_message, GitWorktreeInspector};
+use ai::agent::git::{
+    stage_and_commit, write_commit_message, GitReviewInspector, GitWorktreeInspector,
+};
 use ai::agent::{
     build_first_invocation, run_agent_loop_with_log, validate_agent_command, AgentOptions,
     DEFAULT_MAX_ITERATIONS,
 };
 use ai::isolate::config::{
-    default_config_path, ensure_default_config, load_config, BackendKind, Config,
+    default_config_path, ensure_default_config, load_config, BackendKind, Config, WorkdirAccess,
 };
-use ai::isolate::image::{ensure_docker_image_ready, run_image_build};
+use ai::isolate::credentials::stage_agy_host_credentials;
+use ai::isolate::image::{ensure_docker_image_ready_with_config, run_image_build};
 use ai::isolate::runner::{
     build_invocation, resolve_docker_target, shell_escape, HostContext, InvocationOverrides,
+};
+use ai::review::{
+    build_first_review_invocation, format_review_report, run_review_loop_with_log, ReviewOptions,
+    DEFAULT_REVIEW_AGENT, DEFAULT_REVIEW_MAX_ITERATIONS,
 };
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
@@ -38,6 +45,9 @@ pub enum Commands {
 
     /// Run an AI coding agent autonomously inside an isolated container until a prompt is complete
     Agent(AgentArgs),
+
+    /// Run an AI code review for style, logic, and security issues inside a read-only isolated container
+    Review(ReviewArgs),
 }
 
 #[derive(Debug, Args)]
@@ -117,21 +127,60 @@ pub struct AgentArgs {
     pub prompt: Vec<String>,
 }
 
+#[derive(Debug, Args)]
+pub struct ReviewArgs {
+    /// Path to configuration YAML file (default: ~/.config/ai/isolate.yaml)
+    #[arg(short, long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Override the container backend (docker or bwrap)
+    #[arg(long, value_enum)]
+    pub backend: Option<BackendKind>,
+
+    /// Print the container command for the first review pass without running it
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Git ref/commit to review changes against (e.g. main, HEAD~1)
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
+
+    /// Maximum number of autonomous review iterations before stopping
+    #[arg(long, default_value_t = DEFAULT_REVIEW_MAX_ITERATIONS, value_name = "N")]
+    pub max_iterations: usize,
+
+    /// Also write the final code review report to a file
+    #[arg(short, long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Also write the per-iteration review activity log to a file
+    #[arg(long, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
+    /// Directory to inspect inside the container (mounted read-only)
+    #[arg(value_name = "CWD")]
+    pub cwd: PathBuf,
+
+    /// Optional extra review instructions or focus areas
+    #[arg(value_name = "FOCUS", num_args = 0..)]
+    pub focus: Vec<String>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum ExternalCommand {
     #[command(external_subcommand)]
     Run(Vec<String>),
 }
 
-fn load_or_init_config(config_path: Option<&Path>, home: &Path) -> Result<Config> {
+fn load_or_init_config(config_path: Option<&Path>, home: &Path) -> Result<(Config, PathBuf)> {
     match config_path {
-        Some(path) => load_config(path),
+        Some(path) => Ok((load_config(path)?, path.to_path_buf())),
         None => {
             let path = default_config_path(home);
             if ensure_default_config(&path)? {
                 eprintln!("Created default configuration at '{}'", path.display());
             }
-            load_config(&path)
+            Ok((load_config(&path)?, path))
         }
     }
 }
@@ -150,7 +199,7 @@ fn print_isolate_help() -> Result<()> {
 
 fn run_isolate(args: IsolateArgs) -> Result<()> {
     let ctx = HostContext::from_current_env()?;
-    let config = load_or_init_config(args.config.as_deref(), &ctx.home)?;
+    let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
 
     if args.list {
         for (name, cmd) in &config.commands {
@@ -177,9 +226,19 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     };
 
     let ctx = ctx.with_workdir(&dir)?;
+    let staged_creds = if cmd_name == "agy" && !args.dry_run {
+        Some(stage_agy_host_credentials(&ctx)?)
+    } else {
+        None
+    };
     let overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
+        workdir_access: None,
+        extra_copies: staged_creds
+            .as_ref()
+            .map(|c| c.seed_copies())
+            .unwrap_or_default(),
     };
     let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
 
@@ -189,7 +248,23 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     }
 
     if let Some(target) = resolve_docker_target(&config, cmd_name, &overrides)? {
-        ensure_docker_image_ready(&target.image, target.block_local_network)?;
+        ensure_docker_image_ready_with_config(
+            &target.image,
+            target.block_local_network,
+            Some(&config_path),
+        )?;
+    }
+
+    if staged_creds
+        .as_ref()
+        .is_some_and(|c| c.has_temp_files())
+    {
+        let code = invocation.run_interactive()?;
+        drop(staged_creds);
+        if code != 0 {
+            std::process::exit(code);
+        }
+        return Ok(());
     }
 
     invocation.exec()
@@ -207,8 +282,13 @@ fn run_agent(args: AgentArgs) -> Result<()> {
 
     let ctx = HostContext::from_current_env()?;
     let is_interactive = ctx.is_tty;
-    let config = load_or_init_config(args.config.as_deref(), &ctx.home)?;
+    let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
     let ctx = ctx.with_workdir(&args.cwd)?;
+    let staged_creds = if args.command == "agy" && !args.dry_run {
+        Some(stage_agy_host_credentials(&ctx)?)
+    } else {
+        None
+    };
 
     let opts = AgentOptions {
         command: args.command,
@@ -217,6 +297,11 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         overrides: InvocationOverrides {
             backend: args.backend,
             docker_image: None,
+            workdir_access: None,
+            extra_copies: staged_creds
+                .as_ref()
+                .map(|c| c.seed_copies())
+                .unwrap_or_default(),
         },
     };
 
@@ -228,7 +313,11 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     }
 
     if let Some(target) = resolve_docker_target(&config, &opts.command, &opts.overrides)? {
-        ensure_docker_image_ready(&target.image, target.block_local_network)?;
+        ensure_docker_image_ready_with_config(
+            &target.image,
+            target.block_local_network,
+            Some(&config_path),
+        )?;
     }
 
     let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
@@ -319,6 +408,100 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_review(args: ReviewArgs) -> Result<()> {
+    if args.max_iterations == 0 {
+        bail!("--max-iterations must be at least 1");
+    }
+    if let Some(base) = &args.base {
+        if base.trim().is_empty() {
+            bail!("--base ref cannot be empty");
+        }
+    }
+
+    let focus_joined = args.focus.join(" ");
+    let focus = if focus_joined.trim().is_empty() {
+        None
+    } else {
+        Some(focus_joined)
+    };
+
+    let ctx = HostContext::from_current_env()?;
+    let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
+    let ctx = ctx.with_workdir(&args.cwd)?;
+    let staged_creds = if !args.dry_run {
+        Some(stage_agy_host_credentials(&ctx)?)
+    } else {
+        None
+    };
+
+    let opts = ReviewOptions {
+        command: DEFAULT_REVIEW_AGENT.to_string(),
+        focus,
+        base_ref: args.base,
+        max_iterations: args.max_iterations,
+        overrides: InvocationOverrides {
+            backend: args.backend,
+            docker_image: None,
+            workdir_access: Some(WorkdirAccess::ReadOnly),
+            extra_copies: staged_creds
+                .as_ref()
+                .map(|c| c.seed_copies())
+                .unwrap_or_default(),
+        },
+    };
+
+    let inspector = GitReviewInspector;
+    if args.dry_run {
+        let invocation = build_first_review_invocation(&config, &opts, &ctx, &inspector)?;
+        println!("{}", invocation.format_shell_command());
+        return Ok(());
+    }
+
+    if let Some(target) = resolve_docker_target(&config, &opts.command, &opts.overrides)? {
+        ensure_docker_image_ready_with_config(
+            &target.image,
+            target.block_local_network,
+            Some(&config_path),
+        )?;
+    }
+
+    let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
+    let result = run_review_loop_with_log(
+        &config,
+        &opts,
+        &ctx,
+        &inspector,
+        &mut log_writer,
+        |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+    )?;
+
+    let report = format_review_report(&result);
+    println!("\n{report}");
+
+    if let Some(out_path) = &args.output {
+        if let Some(parent) = out_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).with_context(|| {
+                    format!(
+                        "failed to create review output directory '{}'",
+                        parent.display()
+                    )
+                })?;
+            }
+        }
+        fs::write(out_path, report.as_bytes()).with_context(|| {
+            format!("failed to write review report to '{}'", out_path.display())
+        })?;
+        println!("Saved review report to: {}", out_path.display());
+    }
+
+    if let Some(log_path) = &args.log_file {
+        println!("Saved activity log to: {}", log_path.display());
+    }
+
+    Ok(())
+}
+
 struct DualWriter {
     stderr: io::Stderr,
     file: Option<fs::File>,
@@ -388,6 +571,7 @@ fn main() -> Result<()> {
         Commands::Rebuild(args) => run_image_build(args.ubuntu.as_deref(), true, args.dry_run),
         Commands::Isolate(args) => run_isolate(args),
         Commands::Agent(args) => run_agent(args),
+        Commands::Review(args) => run_review(args),
     }
 }
 
@@ -578,5 +762,56 @@ mod tests {
         assert_eq!(err_sub_h.kind(), ErrorKind::DisplayHelp);
         let err_agent_h = Cli::try_parse_from(["ai", "agent", "--help"]).unwrap_err();
         assert_eq!(err_agent_h.kind(), ErrorKind::DisplayHelp);
+        let err_review_h = Cli::try_parse_from(["ai", "review", "--help"]).unwrap_err();
+        assert_eq!(err_review_h.kind(), ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn parses_review_subcommand_with_and_without_focus() {
+        let cli = Cli::try_parse_from(["ai", "review", "/tmp/proj"]).unwrap();
+        let Commands::Review(rev) = cli.command else {
+            panic!("expected review subcommand");
+        };
+        assert_eq!(rev.cwd, PathBuf::from("/tmp/proj"));
+        assert!(rev.focus.is_empty());
+        assert!(rev.base.is_none());
+        assert!(rev.output.is_none());
+        assert!(rev.log_file.is_none());
+        assert_eq!(rev.max_iterations, DEFAULT_REVIEW_MAX_ITERATIONS);
+        assert!(!rev.dry_run);
+
+        let cli = Cli::try_parse_from([
+            "ai",
+            "review",
+            "--dry-run",
+            "--backend",
+            "bwrap",
+            "--base",
+            "main",
+            "--max-iterations",
+            "2",
+            "--output",
+            "/tmp/review.md",
+            "--log-file",
+            "/tmp/review.log",
+            ".",
+            "check",
+            "error",
+            "handling",
+        ])
+        .unwrap();
+        let Commands::Review(rev) = cli.command else {
+            panic!("expected review subcommand");
+        };
+        assert!(rev.dry_run);
+        assert_eq!(rev.backend, Some(BackendKind::Bwrap));
+        assert_eq!(rev.base.as_deref(), Some("main"));
+        assert_eq!(rev.max_iterations, 2);
+        assert_eq!(rev.output, Some(PathBuf::from("/tmp/review.md")));
+        assert_eq!(rev.log_file, Some(PathBuf::from("/tmp/review.log")));
+        assert_eq!(rev.cwd, PathBuf::from("."));
+        assert_eq!(rev.focus, vec!["check", "error", "handling"]);
+
+        assert!(Cli::try_parse_from(["ai", "review"]).is_err());
     }
 }

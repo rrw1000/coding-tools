@@ -2,6 +2,7 @@ use crate::isolate::config::{
     expand_env_template, expand_tilde, resolve_host_binary, BackendKind, CommandConfig, Config,
     WorkdirAccess,
 };
+use crate::isolate::credentials::{SeedCopy, AGY_CREDENTIAL_ENV_VARS, AGY_HOME_SEED_PATHS};
 use crate::isolate::image::ISOLATE_NET_INIT_PATH;
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -175,6 +176,7 @@ pub struct ResolvedCopy {
     pub staging: PathBuf,
     pub target: PathBuf,
     pub is_dir: bool,
+    pub restrict_mode: bool,
 }
 
 /// Complete container invocation plan before execution.
@@ -290,6 +292,28 @@ impl Invocation {
             )
         })
     }
+
+    /// Runs the container interactively as a child process with inherited stdio and returns its
+    /// exit code. Used when host-side RAII cleanup (such as temporary staged credentials) must
+    /// run after the container exits.
+    pub fn run_interactive(&self) -> Result<i32> {
+        self.ensure_create_dirs()?;
+
+        let status = Command::new(&self.program)
+            .args(&self.args)
+            .stdin(Stdio::inherit())
+            .stdout(Stdio::inherit())
+            .stderr(Stdio::inherit())
+            .status()
+            .with_context(|| {
+                format!(
+                    "failed to execute container runtime '{}'",
+                    self.program
+                )
+            })?;
+
+        Ok(status.code().unwrap_or(1))
+    }
 }
 
 /// Per-invocation CLI overrides applied on top of YAML configuration.
@@ -297,6 +321,8 @@ impl Invocation {
 pub struct InvocationOverrides {
     pub backend: Option<BackendKind>,
     pub docker_image: Option<String>,
+    pub workdir_access: Option<WorkdirAccess>,
+    pub extra_copies: Vec<SeedCopy>,
 }
 
 /// Resolved Docker target settings for pre-flight image validation.
@@ -384,9 +410,10 @@ pub fn build_invocation(
 
     let is_agy = cmd_name == "agy";
     let writable_home = cmd_cfg.writable_home.unwrap_or(is_agy);
+    let workdir_access = overrides.workdir_access.unwrap_or(cmd_cfg.workdir_access);
     let canonical_home = fs::canonicalize(&ctx.home).unwrap_or_else(|_| ctx.home.clone());
     if writable_home
-        && cmd_cfg.workdir_access != WorkdirAccess::None
+        && workdir_access != WorkdirAccess::None
         && (ctx.cwd == ctx.home || ctx.cwd == canonical_home)
     {
         bail!(
@@ -406,9 +433,15 @@ pub fn build_invocation(
         BackendKind::Bwrap => format!("/run/isolate-bin/{}", cmd_name),
     });
 
-    let (mounts, copies, create_dirs) =
-        resolve_mounts(is_agy, cmd_cfg, ctx, &canonical_home)?;
-    let env_map = resolve_env(cmd_cfg, ctx);
+    let env_map = resolve_env(is_agy, cmd_cfg, ctx);
+    let (mounts, copies, create_dirs) = resolve_mounts(
+        is_agy,
+        cmd_cfg,
+        ctx,
+        &canonical_home,
+        &env_map,
+        &overrides.extra_copies,
+    )?;
 
     let mut command_args = cmd_cfg.args.clone();
     command_args.extend(user_args.iter().cloned());
@@ -418,6 +451,7 @@ pub fn build_invocation(
             config,
             cmd_cfg,
             overrides.docker_image.as_deref(),
+            workdir_access,
             writable_home,
             &host_bin,
             &container_bin,
@@ -431,6 +465,7 @@ pub fn build_invocation(
         BackendKind::Bwrap => build_bwrap_invocation(
             config,
             cmd_cfg,
+            workdir_access,
             &host_bin,
             &container_bin,
             &mounts,
@@ -458,6 +493,8 @@ fn resolve_mounts(
     cmd_cfg: &CommandConfig,
     ctx: &HostContext,
     canonical_home: &Path,
+    env_map: &BTreeMap<String, String>,
+    extra_copies: &[SeedCopy],
 ) -> Result<(Vec<ResolvedMount>, Vec<ResolvedCopy>, Vec<PathBuf>)> {
     let mut resolved = Vec::with_capacity(cmd_cfg.mounts.len());
     let mut copies = Vec::new();
@@ -486,6 +523,7 @@ fn resolve_mounts(
                     staging,
                     target: tgt_path,
                     is_dir,
+                    restrict_mode: false,
                 });
             } else if m.optional || m.create_if_missing {
                 continue;
@@ -520,21 +558,72 @@ fn resolve_mounts(
     }
 
     if is_agy {
-        let gemini_config = ctx.home.join(".gemini").join("config");
-        let already_configured = copies.iter().any(|c| c.target == gemini_config)
-            || resolved.iter().any(|m| m.target == gemini_config);
-        if !already_configured && gemini_config.exists() {
-            let final_src =
-                fs::canonicalize(&gemini_config).unwrap_or_else(|_| gemini_config.clone());
-            let is_dir = final_src.is_dir();
-            let staging = PathBuf::from(format!("/run/isolate-seed/{}", copies.len()));
-            copies.push(ResolvedCopy {
-                source: final_src,
-                staging,
-                target: gemini_config,
-                is_dir,
-            });
+        for rel in AGY_HOME_SEED_PATHS {
+            let candidate = ctx.home.join(rel);
+            let already_configured = copies.iter().any(|c| c.target == candidate)
+                || resolved.iter().any(|m| m.target == candidate);
+            if !already_configured && candidate.exists() {
+                let final_src =
+                    fs::canonicalize(&candidate).unwrap_or_else(|_| candidate.clone());
+                let is_dir = final_src.is_dir();
+                let staging = PathBuf::from(format!("/run/isolate-seed/{}", copies.len()));
+                copies.push(ResolvedCopy {
+                    source: final_src,
+                    staging,
+                    target: candidate,
+                    is_dir,
+                    restrict_mode: !is_dir && rel.ends_with(".json"),
+                });
+            }
         }
+
+        // If `GOOGLE_APPLICATION_CREDENTIALS` points to an existing host file, make it readable
+        // inside the container at the same path.
+        if let Some(adc_raw) = env_map.get("GOOGLE_APPLICATION_CREDENTIALS") {
+            let adc_path = expand_tilde(adc_raw, &ctx.home);
+            if adc_path.is_file() {
+                let already_configured = copies.iter().any(|c| c.target == adc_path)
+                    || resolved.iter().any(|m| m.target == adc_path);
+                if !already_configured {
+                    let final_src =
+                        fs::canonicalize(&adc_path).unwrap_or_else(|_| adc_path.clone());
+                    if path_is_within(&adc_path, &ctx.home, canonical_home) {
+                        let staging = PathBuf::from(format!("/run/isolate-seed/{}", copies.len()));
+                        copies.push(ResolvedCopy {
+                            source: final_src,
+                            staging,
+                            target: adc_path,
+                            is_dir: false,
+                            restrict_mode: true,
+                        });
+                    } else {
+                        resolved.push(ResolvedMount {
+                            source: final_src,
+                            target: adc_path,
+                            readonly: true,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    // Append host-staged extra copies (e.g. keyring-extracted OAuth tokens) last so they are
+    // written after directory copies and never overwritten.
+    for extra in extra_copies {
+        if !extra.source.exists() {
+            continue;
+        }
+        let final_src = fs::canonicalize(&extra.source).unwrap_or_else(|_| extra.source.clone());
+        let is_dir = final_src.is_dir();
+        let staging = PathBuf::from(format!("/run/isolate-seed/{}", copies.len()));
+        copies.push(ResolvedCopy {
+            source: final_src,
+            staging,
+            target: extra.target.clone(),
+            is_dir,
+            restrict_mode: extra.restrict_mode,
+        });
     }
 
     Ok((resolved, copies, create_dirs))
@@ -550,18 +639,19 @@ fn build_startup_copy_script(copies: &[ResolvedCopy]) -> String {
             let src_dot = format!("{}/.", staging_str);
             let src_esc = shell_escape(&src_dot);
             steps.push(format!(
-                "mkdir -p {target_esc} && cp -RL {src_esc} {target_esc} && chmod -R u+w {target_esc}"
+                "mkdir -p {target_esc} && (cp -RL {src_esc} {target_esc} 2>/dev/null || true) && chmod -R u+w {target_esc}"
             ));
         } else {
             let src_esc = shell_escape(&staging_str);
+            let mode = if c.restrict_mode { "0600" } else { "u+w" };
             if let Some(parent) = c.target.parent().filter(|p| !p.as_os_str().is_empty()) {
                 let parent_esc = shell_escape(&parent.to_string_lossy());
                 steps.push(format!(
-                    "mkdir -p {parent_esc} && cp -L {src_esc} {target_esc} && chmod u+w {target_esc}"
+                    "mkdir -p {parent_esc} && cp -L {src_esc} {target_esc} && chmod {mode} {target_esc}"
                 ));
             } else {
                 steps.push(format!(
-                    "cp -L {src_esc} {target_esc} && chmod u+w {target_esc}"
+                    "cp -L {src_esc} {target_esc} && chmod {mode} {target_esc}"
                 ));
             }
         }
@@ -589,11 +679,22 @@ fn push_container_command(
     }
 }
 
-fn resolve_env(cmd_cfg: &CommandConfig, ctx: &HostContext) -> BTreeMap<String, String> {
+fn resolve_env(is_agy: bool, cmd_cfg: &CommandConfig, ctx: &HostContext) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for key in &cmd_cfg.passthrough_env {
         if let Some(val) = ctx.env_vars.get(key) {
             out.insert(key.clone(), val.clone());
+        }
+    }
+    if is_agy {
+        for key in AGY_CREDENTIAL_ENV_VARS {
+            if !out.contains_key(*key) {
+                if let Some(val) = ctx.env_vars.get(*key) {
+                    if !val.is_empty() {
+                        out.insert((*key).to_string(), val.clone());
+                    }
+                }
+            }
         }
     }
     for (key, template) in &cmd_cfg.env {
@@ -609,6 +710,7 @@ fn build_docker_invocation(
     config: &Config,
     cmd_cfg: &CommandConfig,
     docker_image_override: Option<&str>,
+    workdir_access: WorkdirAccess,
     writable_home: bool,
     host_bin: &Path,
     container_bin: &str,
@@ -700,7 +802,7 @@ fn build_docker_invocation(
         ));
     }
 
-    match cmd_cfg.workdir_access {
+    match workdir_access {
         WorkdirAccess::ReadWrite => {
             push_docker_volume(&mut args, &ctx.cwd, &ctx.cwd, false)?;
             args.push("-w".to_string());
@@ -777,6 +879,7 @@ fn push_docker_volume(
 fn build_bwrap_invocation(
     config: &Config,
     cmd_cfg: &CommandConfig,
+    workdir_access: WorkdirAccess,
     host_bin: &Path,
     container_bin: &str,
     mounts: &[ResolvedMount],
@@ -834,7 +937,7 @@ fn build_bwrap_invocation(
         args.push("/run/isolate-bin".to_string());
     }
 
-    match cmd_cfg.workdir_access {
+    match workdir_access {
         WorkdirAccess::ReadWrite => {
             args.push("--bind".to_string());
             args.push(ctx.cwd.display().to_string());

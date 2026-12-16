@@ -250,6 +250,8 @@ commands:
         &InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
             docker_image: None,
+            workdir_access: None,
+            extra_copies: Vec::new(),
         },
         &ctx,
     )
@@ -443,6 +445,8 @@ commands:
         &InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
             docker_image: None,
+            workdir_access: None,
+            extra_copies: Vec::new(),
         },
         &ctx,
     )
@@ -552,6 +556,8 @@ commands:
         &InvocationOverrides {
             backend: None,
             docker_image: Some(ubuntu_image("26.04").unwrap()),
+            workdir_access: None,
+            extra_copies: Vec::new(),
         },
         &ctx,
     )
@@ -636,6 +642,8 @@ commands:
         &InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
             docker_image: None,
+            workdir_access: None,
+            extra_copies: Vec::new(),
         },
         &updated_ctx,
     )
@@ -901,6 +909,8 @@ fn dockerfile_and_build_plans_include_ubuntu_node_bun_and_rust() {
             &InvocationOverrides {
                 backend: Some(BackendKind::Bwrap),
                 docker_image: None,
+                workdir_access: None,
+                extra_copies: Vec::new(),
             }
         )
         .unwrap(),
@@ -1422,4 +1432,137 @@ exit 1
         stderr.contains("local-network isolation") && stderr.contains("ai rebuild"),
         "unexpected stderr: {stderr}"
     );
+}
+
+#[test]
+fn cli_suggests_deleting_old_config_when_non_isolate_image_lacks_net_init() {
+    let tmp = TempDir::new("old-config-net-init");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let docker_log = tmp.path().join("docker.log");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    // Simulate an old ~/.config/ai/isolate.yaml written before `image: isolate` became the default.
+    let cfg_path = default_config_path(&home);
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    let old_yaml = r#"backend: docker
+
+docker:
+  image: ubuntu:26.04
+  cap_drop_all: true
+  no_new_privileges: true
+  read_only_rootfs: false
+
+commands:
+  bash:
+    bin: /bin/bash
+    workdir_access: read_write
+"#;
+    fs::write(&cfg_path, old_yaml).unwrap();
+
+    // Simulate local Docker having `ubuntu:26.04` (which has no `ai.isolate.net_init` label).
+    let fake_docker_script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> {log}
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{{"Id":"sha256:ubuntu","Config":{{"Labels":{{"org.opencontainers.image.ref.name":"ubuntu"}}}}}}]'
+    exit 0
+fi
+if [ "$1" = "run" ]; then
+    echo "FAKE_DOCKER_RUN:$*"
+    exit 0
+fi
+exit 1
+"#,
+        log = docker_log.display(),
+    );
+    let path_env = install_fake_docker(tmp.path(), &fake_docker_script);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    // 1. Default old config fails on startup with a hint to delete the old config file and try again,
+    //    never invoking `docker run` and never deleting the config file itself.
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["isolate", target_dir.to_str().unwrap(), "bash"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains(ISOLATE_NET_INIT_PATH),
+        "expected stderr to mention {ISOLATE_NET_INIT_PATH}, got: {stderr}"
+    );
+    assert!(
+        stderr.contains("old config file")
+            && stderr.contains(&cfg_path.display().to_string())
+            && stderr.contains("delete it and try again"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(cfg_path.exists(), "ai must not delete the user's config file");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), old_yaml);
+    let log = fs::read_to_string(&docker_log).unwrap();
+    assert!(log.contains("image inspect ubuntu:26.04"));
+    assert!(!log.contains("run "));
+
+    // 2. Explicit `--config` path is reported in the error and left untouched on disk.
+    let custom_cfg = tmp.path().join("legacy-isolate.yaml");
+    let custom_yaml = old_yaml.replace("ubuntu:26.04", "ubuntu:24.04");
+    fs::write(&custom_cfg, &custom_yaml).unwrap();
+    let custom_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "isolate",
+            "-c",
+            custom_cfg.to_str().unwrap(),
+            target_dir.to_str().unwrap(),
+            "bash",
+        ])
+        .output()
+        .unwrap();
+    assert!(!custom_out.status.success());
+    let custom_stderr = String::from_utf8_lossy(&custom_out.stderr);
+    assert!(
+        custom_stderr.contains(&custom_cfg.display().to_string())
+            && custom_stderr.contains("old config file")
+            && custom_stderr.contains("delete it and try again"),
+        "unexpected stderr: {custom_stderr}"
+    );
+    assert!(custom_cfg.exists(), "ai must not delete custom config file");
+    assert_eq!(fs::read_to_string(&custom_cfg).unwrap(), custom_yaml);
+
+    // 3. Opting out with `block_local_network: false` allows non-isolate images without net-init.
+    let opt_out_cfg = tmp.path().join("opt-out.yaml");
+    fs::write(
+        &opt_out_cfg,
+        r#"backend: docker
+docker:
+  image: ubuntu:26.04
+  block_local_network: false
+commands:
+  bash:
+    bin: /bin/bash
+"#,
+    )
+    .unwrap();
+    let opt_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "isolate",
+            "-c",
+            opt_out_cfg.to_str().unwrap(),
+            target_dir.to_str().unwrap(),
+            "bash",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        opt_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&opt_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&opt_out.stdout).contains("FAKE_DOCKER_RUN:"));
 }

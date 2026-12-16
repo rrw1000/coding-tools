@@ -139,3 +139,253 @@ pub fn stage_and_commit(cwd: &Path, commit_msg_path: &Path) -> Result<String> {
         .trim()
         .to_string())
 }
+
+/// What set of changes `ai review` is reviewing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReviewScope {
+    /// Uncommitted changes in the working tree (staged, unstaged, or untracked).
+    WorkingTree,
+    /// Changes relative to an explicit git base ref (via `--base <REF>`).
+    SinceBase(String),
+    /// The latest commit (`HEAD`) when the working tree is clean.
+    LatestCommit(String),
+    /// General review of the directory (not a git repo or an empty unborn repository).
+    Directory,
+}
+
+impl ReviewScope {
+    /// Human-readable description of the review target scope.
+    pub fn description(&self) -> String {
+        match self {
+            ReviewScope::WorkingTree => "uncommitted working tree changes".to_string(),
+            ReviewScope::SinceBase(base) => format!("changes since '{base}'"),
+            ReviewScope::LatestCommit(rev) => format!("latest commit ({rev})"),
+            ReviewScope::Directory => "working directory".to_string(),
+        }
+    }
+}
+
+/// Host-side git context gathered for `ai review`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReviewGitContext {
+    pub is_git_repo: bool,
+    pub scope: ReviewScope,
+    pub head: Option<String>,
+    pub status_short: String,
+    pub commits: String,
+    pub diff_stat: String,
+    pub diff: String,
+    pub untracked_files: Vec<String>,
+}
+
+impl Default for ReviewGitContext {
+    fn default() -> Self {
+        Self {
+            is_git_repo: false,
+            scope: ReviewScope::Directory,
+            head: None,
+            status_short: String::new(),
+            commits: String::new(),
+            diff_stat: String::new(),
+            diff: String::new(),
+            untracked_files: Vec::new(),
+        }
+    }
+}
+
+/// Inspects git history and diffs for `ai review` (mockable in tests).
+pub trait ReviewContextInspector {
+    fn inspect(&self, cwd: &Path, base_ref: Option<&str>) -> Result<ReviewGitContext>;
+}
+
+/// Host-side git inspector for `ai review` that shells out to `git -C <cwd>`.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GitReviewInspector;
+
+impl ReviewContextInspector for GitReviewInspector {
+    fn inspect(&self, cwd: &Path, base_ref: Option<&str>) -> Result<ReviewGitContext> {
+        let Some(raw_git_dir) = run_git_stdout(cwd, &["rev-parse", "--git-dir"]) else {
+            if let Some(base) = base_ref {
+                bail!(
+                    "--base '{}' requires '{}' to be inside a git repository",
+                    base,
+                    cwd.display()
+                );
+            }
+            return Ok(ReviewGitContext::default());
+        };
+        if raw_git_dir.trim().is_empty() {
+            if let Some(base) = base_ref {
+                bail!(
+                    "--base '{}' requires '{}' to be inside a git repository",
+                    base,
+                    cwd.display()
+                );
+            }
+            return Ok(ReviewGitContext::default());
+        }
+
+        let head = run_git_stdout(cwd, &["rev-parse", "--verify", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let status_short = run_git_stdout(cwd, &["status", "--short", "--", "."])
+            .unwrap_or_default()
+            .trim_end()
+            .to_string();
+
+        let untracked_files: Vec<String> =
+            run_git_stdout(cwd, &["ls-files", "--others", "--exclude-standard", "--", "."])
+                .unwrap_or_default()
+                .lines()
+                .map(str::trim)
+                .filter(|line| !line.is_empty())
+                .map(str::to_string)
+                .collect();
+
+        if let Some(base) = base_ref {
+            let trimmed_base = base.trim();
+            if trimmed_base.is_empty() {
+                bail!("--base ref cannot be empty");
+            }
+            let verify_arg = format!("{trimmed_base}^{{commit}}");
+            if run_git_stdout(cwd, &["rev-parse", "--verify", &verify_arg]).is_none() {
+                bail!(
+                    "git ref '{}' does not exist in '{}'",
+                    trimmed_base,
+                    cwd.display()
+                );
+            }
+
+            let diff_base = if head.is_some() {
+                run_git_stdout(cwd, &["merge-base", trimmed_base, "HEAD"])
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| trimmed_base.to_string())
+            } else {
+                trimmed_base.to_string()
+            };
+
+            let commits = if head.is_some() {
+                let range = format!("{trimmed_base}..HEAD");
+                run_git_stdout(cwd, &["log", "--oneline", &range, "--", "."])
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_string()
+            } else {
+                String::new()
+            };
+
+            let diff_stat = run_git_stdout(cwd, &["diff", "--stat", &diff_base, "--", "."])
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+
+            let diff = run_git_stdout(cwd, &["diff", &diff_base, "--", "."])
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+
+            return Ok(ReviewGitContext {
+                is_git_repo: true,
+                scope: ReviewScope::SinceBase(trimmed_base.to_string()),
+                head,
+                status_short,
+                commits,
+                diff_stat,
+                diff,
+                untracked_files,
+            });
+        }
+
+        if !status_short.is_empty() {
+            let (diff_stat, diff) = if head.is_some() {
+                let stat = run_git_stdout(cwd, &["diff", "--stat", "HEAD", "--", "."])
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_string();
+                let patch = run_git_stdout(cwd, &["diff", "HEAD", "--", "."])
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_string();
+                (stat, patch)
+            } else {
+                let staged_stat = run_git_stdout(cwd, &["diff", "--cached", "--stat", "--", "."])
+                    .unwrap_or_default();
+                let unstaged_stat =
+                    run_git_stdout(cwd, &["diff", "--stat", "--", "."]).unwrap_or_default();
+                let staged_patch =
+                    run_git_stdout(cwd, &["diff", "--cached", "--", "."]).unwrap_or_default();
+                let unstaged_patch =
+                    run_git_stdout(cwd, &["diff", "--", "."]).unwrap_or_default();
+                (
+                    join_non_empty(&[staged_stat.trim_end(), unstaged_stat.trim_end()]),
+                    join_non_empty(&[staged_patch.trim_end(), unstaged_patch.trim_end()]),
+                )
+            };
+
+            return Ok(ReviewGitContext {
+                is_git_repo: true,
+                scope: ReviewScope::WorkingTree,
+                head,
+                status_short,
+                commits: String::new(),
+                diff_stat,
+                diff,
+                untracked_files,
+            });
+        }
+
+        if let Some(ref head_sha) = head {
+            let short_head = run_git_stdout(cwd, &["rev-parse", "--short", "HEAD"])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| head_sha.chars().take(7).collect());
+
+            let commits = run_git_stdout(cwd, &["log", "-n", "1", "--oneline", "HEAD"])
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+            let diff_stat =
+                run_git_stdout(cwd, &["show", "--stat", "--format=medium", "HEAD", "--", "."])
+                    .unwrap_or_default()
+                    .trim_end()
+                    .to_string();
+            let diff = run_git_stdout(cwd, &["show", "--format=", "--patch", "HEAD", "--", "."])
+                .unwrap_or_default()
+                .trim_end()
+                .to_string();
+
+            return Ok(ReviewGitContext {
+                is_git_repo: true,
+                scope: ReviewScope::LatestCommit(short_head),
+                head,
+                status_short,
+                commits,
+                diff_stat,
+                diff,
+                untracked_files,
+            });
+        }
+
+        Ok(ReviewGitContext {
+            is_git_repo: true,
+            scope: ReviewScope::Directory,
+            head: None,
+            status_short,
+            commits: String::new(),
+            diff_stat: String::new(),
+            diff: String::new(),
+            untracked_files,
+        })
+    }
+}
+
+fn join_non_empty(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .copied()
+        .filter(|p| !p.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}

@@ -249,7 +249,7 @@ pub fn parse_iteration_status(output: &str) -> Option<IterationStatus> {
     })
 }
 
-fn extract_tag(body: &str, tag: &str) -> Option<String> {
+pub(crate) fn extract_tag(body: &str, tag: &str) -> Option<String> {
     let open = format!("<{tag}>");
     let close = format!("</{tag}>");
     let start = body.find(&open)? + open.len();
@@ -258,7 +258,7 @@ fn extract_tag(body: &str, tag: &str) -> Option<String> {
     Some(rest[..end].to_string())
 }
 
-fn parse_bool_str(raw: &str) -> Option<bool> {
+pub(crate) fn parse_bool_str(raw: &str) -> Option<bool> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "true" | "yes" => Some(true),
         "false" | "no" => Some(false),
@@ -266,11 +266,11 @@ fn parse_bool_str(raw: &str) -> Option<bool> {
     }
 }
 
-fn normalize_multiline(raw: &str) -> String {
+pub(crate) fn normalize_multiline(raw: &str) -> String {
     raw.replace("\r\n", "\n").trim().to_string()
 }
 
-fn non_empty_multiline(raw: &str) -> Option<String> {
+pub(crate) fn non_empty_multiline(raw: &str) -> Option<String> {
     let normalized = normalize_multiline(raw);
     if normalized.is_empty() {
         None
@@ -279,7 +279,7 @@ fn non_empty_multiline(raw: &str) -> Option<String> {
     }
 }
 
-fn strip_code_fence(raw: &str) -> &str {
+pub(crate) fn strip_code_fence(raw: &str) -> &str {
     let Some(after_open) = raw.strip_prefix("```") else {
         return raw;
     };
@@ -294,7 +294,7 @@ fn strip_code_fence(raw: &str) -> &str {
         .unwrap_or(raw)
 }
 
-fn truncate_utf8(s: &str, max_bytes: usize) -> String {
+pub(crate) fn truncate_utf8(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
     }
@@ -452,7 +452,7 @@ where
 
         let started_at = Instant::now();
         let mut streamed_any_line = false;
-        let mut status_filter = StatusBlockLineFilter::new();
+        let mut status_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
         let run_out = {
             let mut on_line = |line: &str| {
                 streamed_any_line = true;
@@ -498,7 +498,7 @@ where
         // If the runner did not invoke the live line callback (e.g. buffered runner in tests),
         // log any visible agent narrative lines outside <ai_agent_status> now.
         if !streamed_any_line {
-            let mut replay_filter = StatusBlockLineFilter::new();
+            let mut replay_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
             for line in run_out.stdout.lines() {
                 if let Some(visible) = replay_filter.filter_line(line) {
                     let _ = writeln!(log, "[ai agent]   [iter {iteration}] {visible}");
@@ -603,31 +603,37 @@ where
     )
 }
 
-struct StatusBlockLineFilter {
+pub(crate) struct StatusBlockLineFilter {
+    open_tag: &'static str,
+    close_tag: &'static str,
     in_block: bool,
 }
 
 impl StatusBlockLineFilter {
-    fn new() -> Self {
-        Self { in_block: false }
+    pub(crate) fn new(open_tag: &'static str, close_tag: &'static str) -> Self {
+        Self {
+            open_tag,
+            close_tag,
+            in_block: false,
+        }
     }
 
-    fn filter_line(&mut self, line: &str) -> Option<String> {
+    pub(crate) fn filter_line(&mut self, line: &str) -> Option<String> {
         let mut rest = line;
         let mut visible = String::new();
 
         loop {
             if self.in_block {
-                if let Some(close_idx) = rest.find(STATUS_CLOSE_TAG) {
+                if let Some(close_idx) = rest.find(self.close_tag) {
                     self.in_block = false;
-                    rest = &rest[close_idx + STATUS_CLOSE_TAG.len()..];
+                    rest = &rest[close_idx + self.close_tag.len()..];
                 } else {
                     break;
                 }
-            } else if let Some(open_idx) = rest.find(STATUS_OPEN_TAG) {
+            } else if let Some(open_idx) = rest.find(self.open_tag) {
                 visible.push_str(&rest[..open_idx]);
                 self.in_block = true;
-                rest = &rest[open_idx + STATUS_OPEN_TAG.len()..];
+                rest = &rest[open_idx + self.open_tag.len()..];
             } else {
                 visible.push_str(rest);
                 break;
@@ -643,7 +649,7 @@ impl StatusBlockLineFilter {
     }
 }
 
-fn single_line_preview(raw: &str, max_bytes: usize) -> String {
+pub(crate) fn single_line_preview(raw: &str, max_bytes: usize) -> String {
     let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
     if collapsed.len() <= max_bytes {
         return collapsed;
@@ -658,20 +664,29 @@ fn single_line_preview(raw: &str, max_bytes: usize) -> String {
     format!("{}...", &collapsed[..end])
 }
 
-fn log_multiline_field(log: &mut dyn Write, label: &str, content: &str) {
+pub(crate) fn log_multiline_field_with_prefix(
+    log: &mut dyn Write,
+    prefix: &str,
+    label: &str,
+    content: &str,
+) {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return;
     }
     let lines: Vec<&str> = trimmed.lines().collect();
     if lines.len() == 1 {
-        let _ = writeln!(log, "[ai agent]   {label}: {}", lines[0]);
+        let _ = writeln!(log, "{prefix}   {label}: {}", lines[0]);
     } else {
-        let _ = writeln!(log, "[ai agent]   {label}:");
+        let _ = writeln!(log, "{prefix}   {label}:");
         for line in lines {
-            let _ = writeln!(log, "[ai agent]     {line}");
+            let _ = writeln!(log, "{prefix}     {line}");
         }
     }
+}
+
+fn log_multiline_field(log: &mut dyn Write, label: &str, content: &str) {
+    log_multiline_field_with_prefix(log, "[ai agent]", label, content);
 }
 
 fn log_worktree_progress(

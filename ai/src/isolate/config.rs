@@ -261,6 +261,10 @@ commands:
         target: ~/.config/antigravity
         copy: true
         optional: true
+      - source: ~/.config/gcloud/application_default_credentials.json
+        target: ~/.config/gcloud/application_default_credentials.json
+        copy: true
+        optional: true
       - source: /etc/ssl/certs/ca-certificates.crt
         target: /etc/ssl/certs/ca-certificates.crt
         readonly: true
@@ -270,6 +274,13 @@ commands:
       - COLORTERM
       - LANG
       - LC_ALL
+      - GEMINI_API_KEY
+      - GOOGLE_API_KEY
+      - AGY_ADC_AUTH
+      - AGY_UNIFIED_LOGIN
+      - GOOGLE_CLOUD_PROJECT
+      - GOOGLE_CLOUD_QUOTA_PROJECT
+      - GOOGLE_APPLICATION_CREDENTIALS
   bash:
     bin: /bin/bash
     workdir_access: read_write

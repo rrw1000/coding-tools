@@ -2,6 +2,7 @@ use crate::isolate::config::{ubuntu_image, DEFAULT_ISOLATE_IMAGE, DEFAULT_UBUNTU
 use crate::isolate::runner::shell_escape;
 use anyhow::{bail, Context, Result};
 use std::io::Write;
+use std::path::Path;
 use std::process::{Command, Stdio};
 
 /// Path inside the `isolate` Docker image where the network firewall init helper is installed.
@@ -175,7 +176,7 @@ exec setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups --inh-ca
 pub enum ImagePresence {
     /// Image exists and satisfies any requested capability checks.
     Present,
-    /// Image exists, but is an older `isolate` image lacking `isolate-net-init` support.
+    /// Image exists, but lacks `isolate-net-init` support.
     OutdatedNetInit,
     /// Image does not exist locally.
     Missing,
@@ -359,8 +360,8 @@ pub fn plan_image_build(
 
 /// Checks whether `image` exists in the local Docker daemon via `docker image inspect`.
 ///
-/// When `require_net_init` is `true` and `image` is the default `"isolate"` image, inspects
-/// JSON output from `docker image inspect` to verify the image carries `ISOLATE_NET_INIT_LABEL`.
+/// When `require_net_init` is `true`, inspects JSON output from `docker image inspect`
+/// to verify the image carries `ISOLATE_NET_INIT_LABEL`.
 pub fn inspect_docker_image(image: &str, require_net_init: bool) -> Result<ImagePresence> {
     let output = Command::new("docker")
         .args(["image", "inspect", image])
@@ -376,7 +377,7 @@ pub fn inspect_docker_image(image: &str, require_net_init: bool) -> Result<Image
         })?;
 
     if output.status.success() {
-        if require_net_init && image == DEFAULT_ISOLATE_IMAGE {
+        if require_net_init {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let trimmed = stdout.trim();
             if trimmed.starts_with('[') && !trimmed.contains(ISOLATE_NET_INIT_LABEL) {
@@ -414,17 +415,42 @@ pub fn check_docker_image_exists(image: &str) -> Result<ImagePresence> {
     inspect_docker_image(image, false)
 }
 
+fn is_default_isolate_image(image: &str) -> bool {
+    image == DEFAULT_ISOLATE_IMAGE || image == format!("{DEFAULT_ISOLATE_IMAGE}:latest")
+}
+
 /// Verifies that `image` exists locally in Docker (and supports local-network isolation when
-/// `require_net_init` is `true`), returning an actionable error advising `ai build` or `ai rebuild`.
-pub fn ensure_docker_image_ready(image: &str, require_net_init: bool) -> Result<()> {
+/// `require_net_init` is `true`), returning an actionable error advising `ai build`, `ai rebuild`,
+/// or deleting an outdated config file at `config_path` (without deleting it).
+pub fn ensure_docker_image_ready_with_config(
+    image: &str,
+    require_net_init: bool,
+    config_path: Option<&Path>,
+) -> Result<()> {
     match inspect_docker_image(image, require_net_init)? {
         ImagePresence::Present => Ok(()),
-        ImagePresence::OutdatedNetInit => bail!(
-            "Docker image '{}' was built without local-network isolation support. Run 'ai rebuild' to update it.",
-            image
-        ),
+        ImagePresence::OutdatedNetInit => {
+            if is_default_isolate_image(image) {
+                bail!(
+                    "Docker image '{}' was built without local-network isolation support ('{}' not found). Run 'ai rebuild' to update it.",
+                    image,
+                    ISOLATE_NET_INIT_PATH
+                );
+            } else {
+                let cfg_display = match config_path {
+                    Some(path) => path.display().to_string(),
+                    None => "~/.config/ai/isolate.yaml".to_string(),
+                };
+                bail!(
+                    "'{}' was not found in Docker image '{}' (missing local-network isolation support). You may have an old config file at '{}'; please delete it and try again.",
+                    ISOLATE_NET_INIT_PATH,
+                    image,
+                    cfg_display
+                );
+            }
+        }
         ImagePresence::Missing => {
-            if image == DEFAULT_ISOLATE_IMAGE {
+            if is_default_isolate_image(image) {
                 bail!(
                     "Docker image '{}' does not exist. Run 'ai build' to build it first.",
                     image
@@ -439,6 +465,12 @@ pub fn ensure_docker_image_ready(image: &str, require_net_init: bool) -> Result<
             }
         }
     }
+}
+
+/// Verifies that `image` exists locally in Docker (and supports local-network isolation when
+/// `require_net_init` is `true`), returning an actionable error advising `ai build` or `ai rebuild`.
+pub fn ensure_docker_image_ready(image: &str, require_net_init: bool) -> Result<()> {
+    ensure_docker_image_ready_with_config(image, require_net_init, None)
 }
 
 /// Verifies that `image` exists locally in Docker, returning an actionable error advising

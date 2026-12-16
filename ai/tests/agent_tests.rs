@@ -242,6 +242,8 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
         overrides: InvocationOverrides {
             backend: Some(BackendKind::Bwrap),
             docker_image: None,
+            workdir_access: None,
+            extra_copies: Vec::new(),
         },
     };
     let bwrap_agent = build_first_invocation(&cfg, &bwrap_opts, &ctx, &inspector).unwrap();
@@ -292,6 +294,8 @@ fn iterates_autonomously_until_done_and_passes_context_between_iterations() {
         overrides: InvocationOverrides {
             backend: None,
             docker_image: Some(ubuntu_image("24.04").unwrap()),
+            workdir_access: None,
+            extra_copies: Vec::new(),
         },
     };
 
@@ -821,6 +825,80 @@ exit 1
     assert!(ok_stdout.contains("chore: complete change"));
     let final_log = fs::read_to_string(&docker_log).unwrap();
     assert!(final_log.contains(" isolate "));
+}
+
+#[test]
+fn cli_agent_suggests_deleting_old_config_when_image_lacks_net_init() {
+    let tmp = TempDir::new("cli-agent-old-config");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let local_bin = home.join(".local/bin");
+    let fake_bin = tmp.path().join("fake-bin");
+    let docker_log = tmp.path().join("docker.log");
+
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+
+    let cfg_path = home.join(".config/ai/isolate.yaml");
+    fs::create_dir_all(cfg_path.parent().unwrap()).unwrap();
+    let old_yaml = r#"backend: docker
+docker:
+  image: ubuntu:26.04
+commands:
+  agy:
+    bin: ~/.local/bin/agy
+"#;
+    fs::write(&cfg_path, old_yaml).unwrap();
+
+    let fake_docker = fake_bin.join("docker");
+    let script = format!(
+        r#"#!/bin/sh
+printf '%s\n' "$*" >> {log}
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{{"Id":"sha256:ubuntu","Config":{{"Labels":null}}}}]'
+    exit 0
+fi
+exit 1
+"#,
+        log = docker_log.display(),
+    );
+    fs::write(&fake_docker, script).unwrap();
+    let mut perms = fs::metadata(&fake_docker).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_docker, perms).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fake_bin.display(), existing_path);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "agent",
+            "--no-prompt",
+            target_dir.to_str().unwrap(),
+            "agy",
+            "do work",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("/usr/local/sbin/isolate-net-init")
+            && stderr.contains("old config file")
+            && stderr.contains(&cfg_path.display().to_string())
+            && stderr.contains("delete it and try again"),
+        "unexpected stderr: {stderr}"
+    );
+    assert!(cfg_path.exists(), "ai must not delete the user's config file");
+    assert_eq!(fs::read_to_string(&cfg_path).unwrap(), old_yaml);
+    let log_text = fs::read_to_string(&docker_log).unwrap();
+    assert!(log_text.contains("image inspect ubuntu:26.04"));
+    assert!(!log_text.contains("run "));
 }
 
 #[test]

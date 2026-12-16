@@ -7,6 +7,7 @@ description = "CLI toolkit for AI workflows, including isolated command executio
 [dependencies]
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
+keyring = { version = "3", features = ["async-secret-service", "crypto-rust"] }
 libc = "0.2"
 serde = { version = "1", features = ["derive"] }
 serde_yaml = "0.9"
