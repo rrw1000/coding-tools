@@ -26,19 +26,30 @@ pub enum WorkdirAccess {
     None,
 }
 
+/// Default public DNS servers configured for Docker containers when local network access is blocked.
+pub const DEFAULT_DOCKER_DNS: &[&str] = &["1.1.1.1", "8.8.8.8"];
+
 /// Global defaults for the Docker backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DockerConfig {
     pub image: String,
     pub network: Option<String>,
+    /// DNS servers passed to `docker run --dns` when local network access is blocked.
+    pub dns: Vec<String>,
+    /// Block outbound access from the container to the host machine and local/private networks,
+    /// allowing only public internet connections.
+    pub block_local_network: bool,
     pub cap_drop_all: bool,
     pub no_new_privileges: bool,
     pub read_only_rootfs: bool,
     pub extra_args: Vec<String>,
 }
 
-/// Default Ubuntu image tag used when no Docker image is configured.
+/// Default Docker image name built by `ai build` and used by `ai isolate` / `ai agent`.
+pub const DEFAULT_ISOLATE_IMAGE: &str = "isolate";
+
+/// Default Ubuntu base image version used by `ai build` / `ai rebuild`.
 pub const DEFAULT_UBUNTU_VERSION: &str = "26.04";
 
 /// Formats an Ubuntu Docker image reference from a version/tag (e.g. `"26.04"` -> `"ubuntu:26.04"`).
@@ -60,8 +71,10 @@ pub fn ubuntu_image(version: &str) -> Result<String> {
 impl Default for DockerConfig {
     fn default() -> Self {
         Self {
-            image: format!("ubuntu:{DEFAULT_UBUNTU_VERSION}"),
+            image: DEFAULT_ISOLATE_IMAGE.to_string(),
             network: None,
+            dns: DEFAULT_DOCKER_DNS.iter().map(|s| (*s).to_string()).collect(),
+            block_local_network: true,
             cap_drop_all: true,
             no_new_privileges: true,
             read_only_rootfs: false,
@@ -76,6 +89,8 @@ impl Default for DockerConfig {
 pub struct DockerOverrides {
     pub image: Option<String>,
     pub network: Option<String>,
+    pub dns: Option<Vec<String>>,
+    pub block_local_network: Option<bool>,
     pub cap_drop_all: Option<bool>,
     pub no_new_privileges: Option<bool>,
     pub read_only_rootfs: Option<bool>,
@@ -93,6 +108,10 @@ impl DockerConfig {
         Self {
             image: ov.image.clone().unwrap_or_else(|| self.image.clone()),
             network: ov.network.clone().or_else(|| self.network.clone()),
+            dns: ov.dns.clone().unwrap_or_else(|| self.dns.clone()),
+            block_local_network: ov
+                .block_local_network
+                .unwrap_or(self.block_local_network),
             cap_drop_all: ov.cap_drop_all.unwrap_or(self.cap_drop_all),
             no_new_privileges: ov.no_new_privileges.unwrap_or(self.no_new_privileges),
             read_only_rootfs: ov.read_only_rootfs.unwrap_or(self.read_only_rootfs),
@@ -212,7 +231,11 @@ impl Default for Config {
 pub const DEFAULT_CONFIG_YAML: &str = r#"backend: docker
 
 docker:
-  image: ubuntu:26.04
+  image: isolate
+  block_local_network: true
+  dns:
+    - 1.1.1.1
+    - 8.8.8.8
   cap_drop_all: true
   no_new_privileges: true
   read_only_rootfs: false

@@ -4,9 +4,12 @@ use ai::agent::{
     DEFAULT_MAX_ITERATIONS,
 };
 use ai::isolate::config::{
-    default_config_path, ensure_default_config, load_config, ubuntu_image, BackendKind, Config,
+    default_config_path, ensure_default_config, load_config, BackendKind, Config,
 };
-use ai::isolate::runner::{build_invocation, shell_escape, HostContext, InvocationOverrides};
+use ai::isolate::image::{ensure_docker_image_ready, run_image_build};
+use ai::isolate::runner::{
+    build_invocation, resolve_docker_target, shell_escape, HostContext, InvocationOverrides,
+};
 use anyhow::{bail, Context, Result};
 use clap::{Args, CommandFactory, Parser, Subcommand};
 use std::fs;
@@ -23,12 +26,29 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Build the 'isolate' Docker image (Ubuntu with up-to-date bun, node, and rust tools)
+    Build(BuildArgs),
+
+    /// Forcibly rebuild the 'isolate' Docker image from scratch without cache
+    Rebuild(BuildArgs),
+
     /// Run a configured command inside an isolated container restricted to a target directory
     #[command(disable_help_subcommand = true)]
     Isolate(IsolateArgs),
 
     /// Run an AI coding agent autonomously inside an isolated container until a prompt is complete
     Agent(AgentArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct BuildArgs {
+    /// Ubuntu base image version (default: 26.04)
+    #[arg(long, value_name = "VERSION")]
+    pub ubuntu: Option<String>,
+
+    /// Print the docker build command and generated Dockerfile without running it
+    #[arg(long)]
+    pub dry_run: bool,
 }
 
 #[derive(Debug, Args)]
@@ -40,10 +60,6 @@ pub struct IsolateArgs {
     /// Override the container backend (docker or bwrap)
     #[arg(long, value_enum)]
     pub backend: Option<BackendKind>,
-
-    /// Ubuntu image version for the Docker backend (default: 26.04)
-    #[arg(long, value_name = "VERSION")]
-    pub ubuntu: Option<String>,
 
     /// Print the container command that would be executed without running it
     #[arg(long)]
@@ -71,10 +87,6 @@ pub struct AgentArgs {
     /// Override the container backend (docker or bwrap)
     #[arg(long, value_enum)]
     pub backend: Option<BackendKind>,
-
-    /// Ubuntu image version for the Docker backend (default: 26.04)
-    #[arg(long, value_name = "VERSION")]
-    pub ubuntu: Option<String>,
 
     /// Print the container command for the first iteration without running it
     #[arg(long)]
@@ -167,13 +179,17 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     let ctx = ctx.with_workdir(&dir)?;
     let overrides = InvocationOverrides {
         backend: args.backend,
-        docker_image: args.ubuntu.as_deref().map(ubuntu_image).transpose()?,
+        docker_image: None,
     };
     let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
 
     if args.dry_run {
         println!("{}", invocation.format_shell_command());
         return Ok(());
+    }
+
+    if let Some(target) = resolve_docker_target(&config, cmd_name, &overrides)? {
+        ensure_docker_image_ready(&target.image, target.block_local_network)?;
     }
 
     invocation.exec()
@@ -200,7 +216,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         max_iterations: args.max_iterations,
         overrides: InvocationOverrides {
             backend: args.backend,
-            docker_image: args.ubuntu.as_deref().map(ubuntu_image).transpose()?,
+            docker_image: None,
         },
     };
 
@@ -209,6 +225,10 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
         println!("{}", invocation.format_shell_command());
         return Ok(());
+    }
+
+    if let Some(target) = resolve_docker_target(&config, &opts.command, &opts.overrides)? {
+        ensure_docker_image_ready(&target.image, target.block_local_network)?;
     }
 
     let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
@@ -364,6 +384,8 @@ fn prompt_for_commit_approval() -> Result<bool> {
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        Commands::Build(args) => run_image_build(args.ubuntu.as_deref(), false, args.dry_run),
+        Commands::Rebuild(args) => run_image_build(args.ubuntu.as_deref(), true, args.dry_run),
         Commands::Isolate(args) => run_isolate(args),
         Commands::Agent(args) => run_agent(args),
     }
@@ -397,6 +419,30 @@ mod tests {
     }
 
     #[test]
+    fn parses_build_and_rebuild_subcommands() {
+        let cli = Cli::try_parse_from(["ai", "build"]).unwrap();
+        let Commands::Build(b) = cli.command else {
+            panic!("expected build subcommand");
+        };
+        assert!(b.ubuntu.is_none());
+        assert!(!b.dry_run);
+
+        let cli = Cli::try_parse_from(["ai", "build", "--ubuntu", "24.04", "--dry-run"]).unwrap();
+        let Commands::Build(b) = cli.command else {
+            panic!("expected build subcommand");
+        };
+        assert_eq!(b.ubuntu.as_deref(), Some("24.04"));
+        assert!(b.dry_run);
+
+        let cli = Cli::try_parse_from(["ai", "rebuild", "--ubuntu", "22.04"]).unwrap();
+        let Commands::Rebuild(r) = cli.command else {
+            panic!("expected rebuild subcommand");
+        };
+        assert_eq!(r.ubuntu.as_deref(), Some("22.04"));
+        assert!(!r.dry_run);
+    }
+
+    #[test]
     fn parses_isolate_flags_before_dir_and_command() {
         let cli = Cli::try_parse_from([
             "ai",
@@ -404,8 +450,6 @@ mod tests {
             "--dry-run",
             "--backend",
             "bwrap",
-            "--ubuntu",
-            "24.04",
             ".",
             "agy",
             "--version",
@@ -422,7 +466,6 @@ mod tests {
         assert!(iso.dry_run);
         assert!(iso.config.is_none());
         assert_eq!(iso.backend, Some(BackendKind::Bwrap));
-        assert_eq!(iso.ubuntu.as_deref(), Some("24.04"));
         assert_eq!(iso.dir, Some(PathBuf::from(".")));
         let Some(ExternalCommand::Run(args)) = iso.command else {
             panic!("expected external command");
@@ -439,6 +482,9 @@ mod tests {
                 "foo"
             ]
         );
+
+        // `--ubuntu` is no longer an isolate option (it moved to `build` / `rebuild`).
+        assert!(Cli::try_parse_from(["ai", "isolate", "--ubuntu", "24.04", ".", "bash"]).is_err());
     }
 
     #[test]
@@ -481,8 +527,6 @@ mod tests {
             "--dry-run",
             "--backend",
             "bwrap",
-            "--ubuntu",
-            "24.04",
             "--max-iterations",
             "4",
             "--no-prompt",
@@ -502,11 +546,15 @@ mod tests {
         assert!(agent.no_prompt);
         assert_eq!(agent.log_file, Some(PathBuf::from("/tmp/agent.log")));
         assert_eq!(agent.backend, Some(BackendKind::Bwrap));
-        assert_eq!(agent.ubuntu.as_deref(), Some("24.04"));
         assert_eq!(agent.max_iterations, 4);
         assert_eq!(agent.cwd, PathBuf::from("."));
         assert_eq!(agent.command, "agy");
         assert_eq!(agent.prompt, vec!["fix", "the", "bug"]);
+
+        // `--ubuntu` is no longer an agent option (it moved to `build` / `rebuild`).
+        assert!(
+            Cli::try_parse_from(["ai", "agent", "--ubuntu", "24.04", ".", "agy", "hi"]).is_err()
+        );
     }
 
     #[test]
@@ -522,6 +570,10 @@ mod tests {
         assert_eq!(err_h.kind(), ErrorKind::DisplayHelp);
         let err_v = Cli::try_parse_from(["ai", "--version"]).unwrap_err();
         assert_eq!(err_v.kind(), ErrorKind::DisplayVersion);
+        let err_build_h = Cli::try_parse_from(["ai", "build", "--help"]).unwrap_err();
+        assert_eq!(err_build_h.kind(), ErrorKind::DisplayHelp);
+        let err_rebuild_h = Cli::try_parse_from(["ai", "rebuild", "--help"]).unwrap_err();
+        assert_eq!(err_rebuild_h.kind(), ErrorKind::DisplayHelp);
         let err_sub_h = Cli::try_parse_from(["ai", "isolate", "--help"]).unwrap_err();
         assert_eq!(err_sub_h.kind(), ErrorKind::DisplayHelp);
         let err_agent_h = Cli::try_parse_from(["ai", "agent", "--help"]).unwrap_err();

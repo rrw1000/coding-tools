@@ -1,10 +1,20 @@
 use ai::isolate::config::{
     default_config_path, ensure_default_config, expand_env_template, expand_tilde, load_config,
     resolve_host_binary, ubuntu_image, BackendKind, Config, DockerConfig, DEFAULT_CONFIG_YAML,
+    DEFAULT_ISOLATE_IMAGE,
 };
-use ai::isolate::runner::{build_invocation, resolve_workdir, HostContext, InvocationOverrides};
+use ai::isolate::image::{
+    generate_dockerfile, plan_image_build, ISOLATE_NET_INIT_LABEL, ISOLATE_NET_INIT_PATH,
+    ISOLATE_NET_INIT_SCRIPT,
+};
+use ai::isolate::runner::{
+    build_invocation, is_statically_blocked_ipv4, is_statically_blocked_ipv6, resolve_docker_image,
+    resolve_docker_target, resolve_workdir, HostContext, InvocationOverrides,
+};
 use std::collections::BTreeMap;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,6 +64,7 @@ fn make_ctx(tmp: &Path, is_tty: bool) -> (HostContext, PathBuf, PathBuf) {
         is_tty,
         path_env: Some(bin_dir.into_os_string()),
         env_vars,
+        host_non_private_ips: Vec::new(),
     };
     (ctx, home, agy_bin)
 }
@@ -154,11 +165,17 @@ commands:
     assert_eq!(inv.program, "docker");
     assert_eq!(inv.create_dirs, vec![create_dir.clone()]);
     assert!(inv.args.contains(&"-t".to_string()));
-    assert!(inv.args.windows(2).any(|w| w == ["--user", "1000:1000"]));
+    assert!(!inv.args.contains(&"--user".to_string()));
     assert!(inv.args.contains(&"--cap-drop=ALL".to_string()));
+    assert!(inv.args.contains(&"--cap-add=NET_ADMIN".to_string()));
+    assert!(inv.args.contains(&"--cap-add=SETUID".to_string()));
+    assert!(inv.args.contains(&"--cap-add=SETGID".to_string()));
+    assert!(inv.args.contains(&"--cap-add=SETPCAP".to_string()));
     assert!(inv
         .args
         .contains(&"--security-opt=no-new-privileges:true".to_string()));
+    assert!(inv.args.windows(2).any(|w| w == ["--dns", "1.1.1.1"]));
+    assert!(inv.args.windows(2).any(|w| w == ["--dns", "8.8.8.8"]));
 
     let cwd_mount = format!("{}:{}", ctx.cwd.display(), ctx.cwd.display());
     assert!(inv.args.windows(2).any(|w| w == ["-v", &cwd_mount]));
@@ -185,10 +202,20 @@ commands:
     assert!(inv.args.windows(2).any(|w| w == ["-e", "CUSTOM_FLAG=1"]));
     assert!(!inv.args.iter().any(|a| a.starts_with("UNSET_VAR=") || a.starts_with("OMITTED=")));
 
-    let tail: Vec<&str> = inv.args[inv.args.len() - 5..].iter().map(String::as_str).collect();
+    let tail: Vec<&str> = inv.args[inv.args.len() - 9..].iter().map(String::as_str).collect();
     assert_eq!(
         tail,
-        ["ubuntu:24.04", "/usr/local/bin/tool", "--sandbox", "-p", "hello world"]
+        [
+            "ubuntu:24.04",
+            ISOLATE_NET_INIT_PATH,
+            "1000",
+            "1000",
+            "--",
+            "/usr/local/bin/tool",
+            "--sandbox",
+            "-p",
+            "hello world"
+        ]
     );
     assert!(inv.format_shell_command().contains("'hello world'"));
 }
@@ -212,7 +239,7 @@ commands:
     let docker_inv =
         build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &ctx).unwrap();
     assert!(!docker_inv.args.contains(&"-t".to_string()));
-    assert!(docker_inv.args.contains(&"ubuntu:26.04".to_string()));
+    assert!(docker_inv.args.contains(&DEFAULT_ISOLATE_IMAGE.to_string()));
     let ro_cwd = format!("{}:{}:ro", ctx.cwd.display(), ctx.cwd.display());
     assert!(docker_inv.args.windows(2).any(|w| w == ["-v", &ro_cwd]));
 
@@ -301,11 +328,15 @@ commands:
 
     assert_eq!(inv.program, "docker");
     assert!(inv.args.contains(&"-t".to_string()));
-    assert!(inv.args.windows(2).any(|w| w == ["--user", "1000:1000"]));
+    assert!(inv.args.contains(&"--cap-add=NET_ADMIN".to_string()));
     let cwd_mount = format!("{}:{}", ctx.cwd.display(), ctx.cwd.display());
     assert!(inv.args.windows(2).any(|w| w == ["-v", &cwd_mount]));
     assert!(inv.args.ends_with(&[
         "ubuntu:24.04".to_string(),
+        ISOLATE_NET_INIT_PATH.to_string(),
+        "1000".to_string(),
+        "1000".to_string(),
+        "--".to_string(),
         "/usr/local/bin/bash".to_string()
     ]));
 }
@@ -475,11 +506,15 @@ fn agy_copies_single_file_gemini_config_and_refuses_direct_home_workdir() {
 
 #[test]
 fn default_config_yaml_parses_with_expected_defaults() {
-    assert_eq!(DockerConfig::default().image, "ubuntu:26.04");
+    assert_eq!(DockerConfig::default().image, "isolate");
+    assert!(DockerConfig::default().block_local_network);
+    assert_eq!(DockerConfig::default().dns, vec!["1.1.1.1", "8.8.8.8"]);
 
     let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
     assert_eq!(cfg.backend, BackendKind::Docker);
-    assert_eq!(cfg.docker.image, "ubuntu:26.04");
+    assert_eq!(cfg.docker.image, "isolate");
+    assert!(cfg.docker.block_local_network);
+    assert_eq!(cfg.docker.dns, vec!["1.1.1.1", "8.8.8.8"]);
     assert!(cfg.bwrap.share_net);
     assert!(cfg.commands.contains_key("agy"));
     assert!(cfg.commands.contains_key("bash"));
@@ -521,9 +556,14 @@ commands:
         &ctx,
     )
     .unwrap();
-    assert!(inv
-        .args
-        .ends_with(&["ubuntu:26.04".to_string(), "/usr/local/bin/agy".to_string()]));
+    assert!(inv.args.ends_with(&[
+        "ubuntu:26.04".to_string(),
+        ISOLATE_NET_INIT_PATH.to_string(),
+        "1000".to_string(),
+        "1000".to_string(),
+        "--".to_string(),
+        "/usr/local/bin/agy".to_string()
+    ]));
 }
 
 #[test]
@@ -673,10 +713,12 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     );
     assert!(dry_stdout.contains(&expected_mount));
     assert!(dry_stdout.contains(&format!("-w {}", canonical_target.display())));
-    assert!(dry_stdout.contains("ubuntu:26.04 /usr/local/bin/bash -c 'echo hi'"));
+    assert!(dry_stdout.contains("--dns 1.1.1.1 --dns 8.8.8.8"));
+    assert!(dry_stdout.contains(&format!("isolate {ISOLATE_NET_INIT_PATH} ")));
+    assert!(dry_stdout.contains(" -- /usr/local/bin/bash -c 'echo hi'"));
 
-    // `--ubuntu` overrides the Docker image tag.
-    let ubuntu_dry_run = Command::new(bin)
+    // `--ubuntu` is no longer accepted on `isolate` (it belongs to `build` / `rebuild`).
+    let ubuntu_on_isolate = Command::new(bin)
         .env("HOME", &home)
         .args([
             "isolate",
@@ -688,13 +730,7 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
         ])
         .output()
         .unwrap();
-    assert!(
-        ubuntu_dry_run.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&ubuntu_dry_run.stderr)
-    );
-    assert!(String::from_utf8_lossy(&ubuntu_dry_run.stdout)
-        .contains("ubuntu:24.04 /usr/local/bin/bash"));
+    assert!(!ubuntu_on_isolate.status.success());
 
     // `ai isolate <dir> agy` gets a writable tmpfs $HOME and copies ~/.gemini/config at startup.
     let local_bin = home.join(".local/bin");
@@ -808,4 +844,582 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
         .output()
         .unwrap();
     assert!(!no_cmd.status.success());
+}
+
+fn install_fake_docker(dir: &Path, script: &str) -> String {
+    let fake_bin = dir.join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let docker_path = fake_bin.join("docker");
+    fs::write(&docker_path, script).unwrap();
+    let mut perms = fs::metadata(&docker_path).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&docker_path, perms).unwrap();
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    format!("{}:{}", fake_bin.display(), existing_path)
+}
+
+#[test]
+fn dockerfile_and_build_plans_include_ubuntu_node_bun_and_rust() {
+    let df = generate_dockerfile("ubuntu:24.04");
+    assert!(df.starts_with("FROM ubuntu:24.04\n"));
+    assert!(df.contains("nodejs.org/dist/latest"));
+    assert!(df.contains("bun.sh/install"));
+    assert!(df.contains("sh.rustup.rs"));
+    assert!(df.contains("RUSTUP_HOME=/usr/local/rustup"));
+    assert!(df.contains("CARGO_HOME=/usr/local/cargo"));
+    assert!(df.contains("BUN_INSTALL=/usr/local/bun"));
+
+    let build_plan = plan_image_build(None, false).unwrap();
+    assert_eq!(build_plan.image_tag, "isolate");
+    assert_eq!(build_plan.base_image, "ubuntu:26.04");
+    assert!(!build_plan.force_rebuild);
+    assert_eq!(build_plan.program, "docker");
+    assert_eq!(build_plan.args, vec!["build", "-t", "isolate", "-"]);
+    assert!(build_plan.dockerfile.starts_with("FROM ubuntu:26.04\n"));
+
+    let rebuild_plan = plan_image_build(Some("24.04"), true).unwrap();
+    assert_eq!(rebuild_plan.image_tag, "isolate");
+    assert_eq!(rebuild_plan.base_image, "ubuntu:24.04");
+    assert!(rebuild_plan.force_rebuild);
+    assert_eq!(
+        rebuild_plan.args,
+        vec!["build", "--no-cache", "--pull", "-t", "isolate", "-"]
+    );
+    assert!(rebuild_plan.dockerfile.starts_with("FROM ubuntu:24.04\n"));
+
+    assert!(plan_image_build(Some("  "), false).is_err());
+
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    assert_eq!(
+        resolve_docker_image(&cfg, "bash", &InvocationOverrides::default()).unwrap(),
+        Some("isolate".to_string())
+    );
+    assert_eq!(
+        resolve_docker_image(
+            &cfg,
+            "bash",
+            &InvocationOverrides {
+                backend: Some(BackendKind::Bwrap),
+                docker_image: None,
+            }
+        )
+        .unwrap(),
+        None
+    );
+}
+
+#[test]
+fn cli_build_rebuild_and_missing_image_error_e2e() {
+    let tmp = TempDir::new("build-e2e");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let state_file = tmp.path().join("image-exists");
+    let docker_log = tmp.path().join("docker.log");
+    let dockerfile_dump = tmp.path().join("Dockerfile.captured");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let fake_docker_script = format!(
+        r#"#!/bin/sh
+set -e
+printf '%s\n' "$*" >> {log}
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    if [ -f {state} ] && [ "$3" = "isolate" ]; then
+        exit 0
+    fi
+    echo "Error response from daemon: No such image: $3" >&2
+    exit 1
+fi
+if [ "$1" = "build" ]; then
+    cat > {df}
+    touch {state}
+    exit 0
+fi
+if [ "$1" = "run" ]; then
+    echo "FAKE_DOCKER_RUN:$*"
+    exit 0
+fi
+exit 1
+"#,
+        log = docker_log.display(),
+        state = state_file.display(),
+        df = dockerfile_dump.display(),
+    );
+    let path_env = install_fake_docker(tmp.path(), &fake_docker_script);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    // 1. `ai build --dry-run --ubuntu 24.04` prints docker build command and Dockerfile without calling docker.
+    let dry_build = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["build", "--ubuntu", "24.04", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(
+        dry_build.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_build.stderr)
+    );
+    let dry_build_out = String::from_utf8_lossy(&dry_build.stdout);
+    assert!(dry_build_out.contains("docker build -t isolate -"));
+    assert!(dry_build_out.contains("FROM ubuntu:24.04"));
+    assert!(!docker_log.exists());
+
+    // 2. `ai rebuild --dry-run` prints `--no-cache --pull`.
+    let dry_rebuild = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["rebuild", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry_rebuild.status.success());
+    let dry_rebuild_out = String::from_utf8_lossy(&dry_rebuild.stdout);
+    assert!(dry_rebuild_out.contains("docker build --no-cache --pull -t isolate -"));
+    assert!(dry_rebuild_out.contains("FROM ubuntu:26.04"));
+
+    // 3. Running `ai isolate` before `ai build` returns an error advising `ai build` and never runs `docker run`.
+    let missing_iso = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["isolate", target_dir.to_str().unwrap(), "bash"])
+        .output()
+        .unwrap();
+    assert!(!missing_iso.status.success());
+    let missing_err = String::from_utf8_lossy(&missing_iso.stderr);
+    assert!(
+        missing_err.contains("isolate") && missing_err.contains("ai build"),
+        "unexpected stderr: {missing_err}"
+    );
+    let log_so_far = fs::read_to_string(&docker_log).unwrap();
+    assert!(log_so_far.contains("image inspect isolate"));
+    assert!(!log_so_far.contains("run "));
+
+    // 4. `ai build --ubuntu 24.04` builds the `isolate` image from `ubuntu:24.04`.
+    let build_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["build", "--ubuntu", "24.04"])
+        .output()
+        .unwrap();
+    assert!(
+        build_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    assert!(state_file.exists());
+    let captured_df = fs::read_to_string(&dockerfile_dump).unwrap();
+    assert!(captured_df.starts_with("FROM ubuntu:24.04\n"));
+    assert!(captured_df.contains("bun.sh/install"));
+    assert!(captured_df.contains("sh.rustup.rs"));
+    assert!(captured_df.contains("nodejs.org/dist/latest"));
+
+    // 5. Running `ai build` again when `isolate` already exists skips building and mentions `ai rebuild`.
+    let log_before_second_build = fs::read_to_string(&docker_log).unwrap();
+    let second_build = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["build"])
+        .output()
+        .unwrap();
+    assert!(second_build.status.success());
+    let second_build_stdout = String::from_utf8_lossy(&second_build.stdout);
+    assert!(
+        second_build_stdout.contains("already exists") && second_build_stdout.contains("ai rebuild"),
+        "unexpected stdout: {second_build_stdout}"
+    );
+    let log_after_second_build = fs::read_to_string(&docker_log).unwrap();
+    let added = &log_after_second_build[log_before_second_build.len()..];
+    assert!(added.contains("image inspect isolate"));
+    assert!(!added.contains("build -t isolate"));
+
+    // 6. Running `ai isolate` now succeeds and runs `docker run ... isolate ...`.
+    let iso_ok = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["isolate", target_dir.to_str().unwrap(), "bash", "-c", "echo ok"])
+        .output()
+        .unwrap();
+    assert!(
+        iso_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&iso_ok.stderr)
+    );
+    let iso_stdout = String::from_utf8_lossy(&iso_ok.stdout);
+    assert!(iso_stdout.contains("FAKE_DOCKER_RUN:"));
+    assert!(iso_stdout.contains(&format!(" isolate {ISOLATE_NET_INIT_PATH} ")));
+    assert!(iso_stdout.contains(" -- /usr/local/bin/bash -c echo ok"));
+
+    // 7. `ai rebuild --ubuntu 26.04` forcibly rebuilds with `--no-cache --pull` even though image exists.
+    let rebuild_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["rebuild", "--ubuntu", "26.04"])
+        .output()
+        .unwrap();
+    assert!(
+        rebuild_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rebuild_out.stderr)
+    );
+    let final_log = fs::read_to_string(&docker_log).unwrap();
+    assert!(final_log.contains("build --no-cache --pull -t isolate -"));
+    let rebuilt_df = fs::read_to_string(&dockerfile_dump).unwrap();
+    assert!(rebuilt_df.starts_with("FROM ubuntu:26.04\n"));
+}
+
+#[test]
+fn cli_surfaces_docker_daemon_errors_without_false_missing_image_hint() {
+    let tmp = TempDir::new("daemon-err");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let fake_docker_script = r#"#!/bin/sh
+echo "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?" >&2
+exit 1
+"#;
+    let path_env = install_fake_docker(tmp.path(), fake_docker_script);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["isolate", target_dir.to_str().unwrap(), "bash"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("Cannot connect to the Docker daemon"));
+    assert!(!stderr.contains("Run 'ai build'"));
+}
+
+#[test]
+fn static_ip_classification_and_docker_network_isolation_options() {
+    // Private, loopback, link-local, CGNAT, and multicast IPv4 are blocked statically.
+    for blocked in [
+        "0.0.0.1",
+        "10.0.0.1",
+        "100.64.0.1",
+        "100.127.255.254",
+        "127.0.0.1",
+        "169.254.169.254",
+        "172.16.0.1",
+        "172.17.0.1",
+        "172.31.255.254",
+        "192.168.1.1",
+        "224.0.0.251",
+        "255.255.255.255",
+    ] {
+        assert!(
+            is_statically_blocked_ipv4(blocked.parse::<Ipv4Addr>().unwrap()),
+            "expected {blocked} to be statically blocked"
+        );
+    }
+    // Public internet IPv4 addresses are NOT statically blocked.
+    for public in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "142.250.190.78"] {
+        assert!(
+            !is_statically_blocked_ipv4(public.parse::<Ipv4Addr>().unwrap()),
+            "expected {public} to be allowed"
+        );
+    }
+
+    // Local/private IPv6 ranges are blocked statically; public GUA is allowed.
+    for blocked in [
+        "::",
+        "::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "fe80::1",
+        "ff02::1",
+        "::ffff:192.168.1.1",
+        "::ffff:172.17.0.1",
+    ] {
+        assert!(
+            is_statically_blocked_ipv6(blocked.parse::<Ipv6Addr>().unwrap()),
+            "expected {blocked} to be statically blocked"
+        );
+    }
+    for public in ["2606:4700:4700::1111", "2001:4860:4860::8888", "::ffff:1.1.1.1"] {
+        assert!(
+            !is_statically_blocked_ipv6(public.parse::<Ipv6Addr>().unwrap()),
+            "expected {public} to be allowed"
+        );
+    }
+
+    let tmp = TempDir::new("net-opts");
+    let (mut ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    ctx.host_non_private_ips = vec![
+        IpAddr::V4("198.51.101.42".parse().unwrap()),
+        IpAddr::V6("2606:4700:10::5".parse().unwrap()),
+    ];
+
+    // 1. Default config passes host non-private IPs to isolate-net-init via --block-ip.
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    let inv = build_invocation(&cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--block-ip", "198.51.101.42"]));
+    assert!(inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--block-ip", "2606:4700:10::5"]));
+
+    // 2. Opting out via `block_local_network: false` restores direct `--user` execution.
+    let disabled_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+docker:
+  block_local_network: false
+commands:
+  bash:
+    bin: /bin/bash
+"#,
+    )
+    .unwrap();
+    let disabled_inv =
+        build_invocation(&disabled_cfg, "bash", &[], &InvocationOverrides::default(), &ctx)
+            .unwrap();
+    assert!(disabled_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--user", "1000:1000"]));
+    assert!(!disabled_inv.args.contains(&"--cap-add=NET_ADMIN".to_string()));
+    assert!(!disabled_inv.args.contains(&ISOLATE_NET_INIT_PATH.to_string()));
+    assert!(!disabled_inv.args.contains(&"--dns".to_string()));
+    assert!(!resolve_docker_target(&disabled_cfg, "bash", &InvocationOverrides::default())
+        .unwrap()
+        .unwrap()
+        .block_local_network);
+
+    // 3. `network: none` skips isolate-net-init and DNS since there is no network interface.
+    let none_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+docker:
+  network: none
+commands:
+  bash:
+    bin: /bin/bash
+"#,
+    )
+    .unwrap();
+    let none_inv =
+        build_invocation(&none_cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(none_inv.args.windows(2).any(|w| w == ["--user", "1000:1000"]));
+    assert!(none_inv.args.windows(2).any(|w| w == ["--network", "none"]));
+    assert!(!none_inv.args.contains(&ISOLATE_NET_INIT_PATH.to_string()));
+
+    // 4. `network: host` with `block_local_network: true` is explicitly rejected.
+    let host_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+docker:
+  network: host
+commands:
+  bash:
+    bin: /bin/bash
+"#,
+    )
+    .unwrap();
+    let host_err =
+        build_invocation(&host_cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap_err();
+    assert!(host_err.to_string().contains("network 'host'"));
+}
+
+#[test]
+fn isolate_net_init_script_is_valid_posix_sh_and_enforces_rules_or_fails_closed() {
+    let tmp = TempDir::new("net-init-script");
+    let df = generate_dockerfile("ubuntu:26.04");
+    assert!(df.contains(&format!("LABEL {ISOLATE_NET_INIT_LABEL}=\"1\"")));
+    assert!(df.contains("nftables"));
+    assert!(df.contains("iptables"));
+    assert!(df.contains("iproute2"));
+
+    // 1. Verify the exact printf snippet inside the generated Dockerfile reproduces
+    //    ISOLATE_NET_INIT_SCRIPT cleanly and passes `sh -n` syntax validation.
+    let script_path = tmp.path().join("isolate-net-init");
+    let run_marker = "RUN printf '%s\\n' \\\n";
+    let start = df.find(run_marker).expect("expected printf RUN block in Dockerfile");
+    let snippet = df[start + 4..]
+        .replace(ISOLATE_NET_INIT_PATH, &script_path.display().to_string());
+    let render_out = Command::new("/bin/sh")
+        .args(["-c", &snippet])
+        .output()
+        .unwrap();
+    assert!(
+        render_out.status.success(),
+        "failed to render net-init from Dockerfile: {}",
+        String::from_utf8_lossy(&render_out.stderr)
+    );
+    let rendered = fs::read_to_string(&script_path).unwrap();
+    assert_eq!(rendered, ISOLATE_NET_INIT_SCRIPT);
+
+    let syntax = Command::new("/bin/sh")
+        .args(["-n", script_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "sh -n failed: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    // Helper to build an isolated fake PATH containing only controlled tools.
+    let make_fake_env = |name: &str, nft_body: &str, ipt_body: &str| {
+        let dir = tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let nft_rules = dir.join("nft.rules");
+        let ipt_log = dir.join("ipt.log");
+        let setpriv_log = dir.join("setpriv.log");
+
+        let write_exec = |fname: &str, content: &str| {
+            let p = dir.join(fname);
+            fs::write(&p, content).unwrap();
+            let mut perms = fs::metadata(&p).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&p, perms).unwrap();
+        };
+
+        write_exec(
+            "ip",
+            r#"#!/bin/sh
+if [ "$1" = "-4" ] && [ "$2" = "route" ] && [ "$3" = "show" ] && [ "$4" = "default" ]; then
+    echo "default via 172.22.0.1 dev eth0"
+elif [ "$1" = "-4" ] && [ "$2" = "route" ] && [ "$3" = "show" ] && [ "$4" = "scope" ]; then
+    echo "172.22.0.0/16 dev eth0 proto kernel scope link src 172.22.0.2"
+fi
+"#,
+        );
+        write_exec("nft", &nft_body.replace("{NFT_RULES}", &nft_rules.display().to_string()));
+        write_exec("iptables", &ipt_body.replace("{IPT_LOG}", &ipt_log.display().to_string()));
+        write_exec("ip6tables", &ipt_body.replace("{IPT_LOG}", &ipt_log.display().to_string()));
+        write_exec(
+            "setpriv",
+            &format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\nexit 0\n",
+                setpriv_log.display()
+            ),
+        );
+        // Symlink awk/cat/printf tools if needed from system PATH; keep fake dir first.
+        let path = format!("{}:/usr/bin:/bin", dir.display());
+        (path, nft_rules, ipt_log, setpriv_log)
+    };
+
+    // 2. Happy path: nft `reject` succeeds and setpriv drops all privileges before exec.
+    let (path_ok, nft_rules, _, setpriv_log) = make_fake_env(
+        "nft-ok",
+        "#!/bin/sh\nif [ \"$1\" = \"-f\" ]; then cat > {NFT_RULES}; exit 0; fi\nexit 0\n",
+        "#!/bin/sh\nexit 1\n",
+    );
+    let out_ok = Command::new(&script_path)
+        .env("PATH", &path_ok)
+        .args([
+            "1000",
+            "1000",
+            "--block-ip",
+            "198.51.101.42",
+            "--block-ip",
+            "2606:4700:10::5",
+            "--",
+            "/usr/local/bin/bash",
+            "-c",
+            "echo hi",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_ok.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ok.stderr)
+    );
+    let rules = fs::read_to_string(&nft_rules).unwrap();
+    assert!(rules.contains("table inet isolate_net"));
+    assert!(rules.contains("oifname \"lo\" accept"));
+    assert!(rules.contains("ip daddr 10.0.0.0/8 reject"));
+    assert!(rules.contains("ip daddr 172.16.0.0/12 reject"));
+    assert!(rules.contains("ip daddr 192.168.0.0/16 reject"));
+    assert!(rules.contains("ip daddr 100.64.0.0/10 reject"));
+    assert!(rules.contains("ip daddr 169.254.0.0/16 reject"));
+    assert!(rules.contains("ip daddr 172.22.0.1 reject"));
+    assert!(rules.contains("ip daddr 172.22.0.0/16 reject"));
+    assert!(rules.contains("ip daddr 198.51.101.42 reject"));
+    assert!(rules.contains("ip6 daddr fc00::/7 reject"));
+    assert!(rules.contains("ip6 daddr fe80::/10 reject"));
+    assert!(rules.contains("ip6 daddr 2606:4700:10::5 reject"));
+
+    let sp = fs::read_to_string(&setpriv_log).unwrap();
+    assert!(sp.contains("--reuid=1000 --regid=1000 --clear-groups"));
+    assert!(sp.contains("--inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs"));
+    assert!(sp.contains("-- /usr/local/bin/bash -c echo hi"));
+
+    // 3. Fallback: if nft fails, iptables/ip6tables rules are applied before setpriv.
+    let (path_ipt, _, ipt_log, setpriv_ipt) = make_fake_env(
+        "ipt-fallback",
+        "#!/bin/sh\nexit 1\n",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> {IPT_LOG}\nexit 0\n",
+    );
+    let out_ipt = Command::new(&script_path)
+        .env("PATH", &path_ipt)
+        .args(["1000", "1000", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert!(
+        out_ipt.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out_ipt.stderr)
+    );
+    let ipt_logged = fs::read_to_string(&ipt_log).unwrap();
+    assert!(ipt_logged.contains("-A OUTPUT -o lo -j ACCEPT"));
+    assert!(ipt_logged.contains("-A OUTPUT -d 192.168.0.0/16 -j REJECT"));
+    assert!(ipt_logged.contains("-A OUTPUT -d 172.22.0.1 -j REJECT"));
+    assert!(setpriv_ipt.exists());
+
+    // 4. Fail-closed: if BOTH nft and iptables fail, script exits non-zero and NEVER runs setpriv.
+    let (path_fail, _, _, setpriv_fail) = make_fake_env(
+        "fail-closed",
+        "#!/bin/sh\nexit 1\n",
+        "#!/bin/sh\nexit 1\n",
+    );
+    let out_fail = Command::new(&script_path)
+        .env("PATH", &path_fail)
+        .args(["1000", "1000", "--", "/bin/true"])
+        .output()
+        .unwrap();
+    assert!(!out_fail.status.success());
+    assert!(!setpriv_fail.exists());
+}
+
+#[test]
+fn cli_detects_outdated_isolate_image_without_net_init_label() {
+    let tmp = TempDir::new("outdated-image");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    // Simulate an older `isolate` image whose `docker image inspect` JSON lacks `ai.isolate.net_init`.
+    let fake_docker_script = r#"#!/bin/sh
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{"Id":"sha256:old","Config":{"Labels":null}}]'
+    exit 0
+fi
+exit 1
+"#;
+    let path_env = install_fake_docker(tmp.path(), fake_docker_script);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["isolate", target_dir.to_str().unwrap(), "bash"])
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("local-network isolation") && stderr.contains("ai rebuild"),
+        "unexpected stderr: {stderr}"
+    );
 }

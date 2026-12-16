@@ -15,6 +15,7 @@ use ai::isolate::runner::{
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -67,6 +68,7 @@ fn make_ctx(tmp: &Path, is_tty: bool) -> (HostContext, PathBuf, PathBuf) {
         is_tty,
         path_env: Some(bin_dir.into_os_string()),
         env_vars,
+        host_non_private_ips: Vec::new(),
     };
     (ctx, home, agy_bin)
 }
@@ -646,14 +648,14 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     assert!(stdout.contains(&expected_mount));
     assert!(stdout.contains(&format!("-w {}", canonical_target.display())));
     assert!(stdout.contains(&format!("--tmpfs '{}:rw,", home.display())));
-    assert!(stdout.contains("ubuntu:26.04"));
+    assert!(stdout.contains(" isolate "));
     assert!(stdout.contains("/usr/local/bin/agy"));
     assert!(stdout.contains("--dangerously-skip-permissions"));
     assert!(stdout.contains("--output-format text"));
     assert!(stdout.contains("--print"));
     assert!(stdout.contains("add a README file"));
 
-    // 3. `--ubuntu` and `--backend bwrap` overrides work the same as `isolate`.
+    // 3. `--ubuntu` is rejected on `agent` (moved to `build` / `rebuild`), while `--backend bwrap` works.
     let ubuntu_out = Command::new(bin)
         .env("HOME", &home)
         .args([
@@ -667,12 +669,7 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
         ])
         .output()
         .unwrap();
-    assert!(
-        ubuntu_out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&ubuntu_out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&ubuntu_out.stdout).contains("ubuntu:24.04"));
+    assert!(!ubuntu_out.status.success());
 
     let bwrap_out = Command::new(bin)
         .env("HOME", &home)
@@ -722,6 +719,108 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
         .output()
         .unwrap();
     assert!(!empty_prompt.status.success());
+}
+
+#[test]
+fn cli_agent_errors_when_isolate_image_is_missing_and_runs_when_present() {
+    let tmp = TempDir::new("cli-agent-image-check");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let local_bin = home.join(".local/bin");
+    let fake_bin = tmp.path().join("fake-bin");
+    let state_file = tmp.path().join("image-exists");
+    let docker_log = tmp.path().join("docker.log");
+
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+
+    let fake_docker = fake_bin.join("docker");
+    let script = format!(
+        r#"#!/bin/sh
+set -e
+printf '%s\n' "$*" >> {log}
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    if [ -f {state} ] && [ "$3" = "isolate" ]; then
+        exit 0
+    fi
+    echo "Error response from daemon: No such image: $3" >&2
+    exit 1
+fi
+if [ "$1" = "run" ]; then
+    cat <<'EOF'
+Finished the task.
+<ai_agent_status>
+<done>true</done>
+<summary>Completed requested change</summary>
+<next_steps></next_steps>
+<commit_message>chore: complete change</commit_message>
+</ai_agent_status>
+EOF
+    exit 0
+fi
+exit 1
+"#,
+        log = docker_log.display(),
+        state = state_file.display(),
+    );
+    fs::write(&fake_docker, script).unwrap();
+    let mut perms = fs::metadata(&fake_docker).unwrap().permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(&fake_docker, perms).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fake_bin.display(), existing_path);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    // 1. Missing `isolate` image fails cleanly and advises `ai build` without calling `docker run`.
+    let missing_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "agent",
+            "--no-prompt",
+            target_dir.to_str().unwrap(),
+            "agy",
+            "do work",
+        ])
+        .output()
+        .unwrap();
+    assert!(!missing_out.status.success());
+    let stderr = String::from_utf8_lossy(&missing_out.stderr);
+    assert!(
+        stderr.contains("isolate") && stderr.contains("ai build"),
+        "unexpected stderr: {stderr}"
+    );
+    let log_text = fs::read_to_string(&docker_log).unwrap();
+    assert!(log_text.contains("image inspect isolate"));
+    assert!(!log_text.contains("run "));
+
+    // 2. Once `isolate` image exists, `ai agent` proceeds to run the container using `isolate`.
+    fs::write(&state_file, "present").unwrap();
+    let ok_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "agent",
+            "--no-prompt",
+            target_dir.to_str().unwrap(),
+            "agy",
+            "do work",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ok_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
+    assert!(ok_stdout.contains("Agent Completed (1 iteration)"));
+    assert!(ok_stdout.contains("chore: complete change"));
+    let final_log = fs::read_to_string(&docker_log).unwrap();
+    assert!(final_log.contains(" isolate "));
 }
 
 #[test]

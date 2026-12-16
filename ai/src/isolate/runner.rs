@@ -2,11 +2,13 @@ use crate::isolate::config::{
     expand_env_template, expand_tilde, resolve_host_binary, BackendKind, CommandConfig, Config,
     WorkdirAccess,
 };
+use crate::isolate::image::ISOLATE_NET_INIT_PATH;
 use anyhow::{bail, Context, Result};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, IsTerminal};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -21,6 +23,9 @@ pub struct HostContext {
     pub is_tty: bool,
     pub path_env: Option<OsString>,
     pub env_vars: BTreeMap<String, String>,
+    /// Non-loopback host interface IPs that fall outside the statically blocked private/local
+    /// CIDR ranges (e.g. a public IP assigned directly to a host NIC).
+    pub host_non_private_ips: Vec<IpAddr>,
 }
 
 impl HostContext {
@@ -38,6 +43,7 @@ impl HostContext {
         let cwd = fs::canonicalize(&cwd).unwrap_or(cwd);
         let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let path_env = std::env::var_os("PATH");
+        let host_non_private_ips = detect_host_non_private_ips();
 
         Ok(Self {
             uid,
@@ -47,6 +53,7 @@ impl HostContext {
             is_tty,
             path_env,
             env_vars,
+            host_non_private_ips,
         })
     }
 
@@ -55,6 +62,88 @@ impl HostContext {
         self.cwd = resolve_workdir(dir)?;
         Ok(self)
     }
+}
+
+/// Returns `true` if `ip` is already covered by the static local/private/reserved IPv4
+/// firewall rules in `isolate-net-init`.
+pub fn is_statically_blocked_ipv4(ip: Ipv4Addr) -> bool {
+    let o = ip.octets();
+    o[0] == 0
+        || o[0] == 10
+        || (o[0] == 100 && (o[1] & 0xc0) == 64)
+        || o[0] == 127
+        || (o[0] == 169 && o[1] == 254)
+        || (o[0] == 172 && (16..=31).contains(&o[1]))
+        || (o[0] == 192 && o[1] == 0 && (o[2] == 0 || o[2] == 2))
+        || (o[0] == 192 && o[1] == 168)
+        || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+        || (o[0] == 198 && o[1] == 51 && o[2] == 100)
+        || (o[0] == 203 && o[1] == 0 && o[2] == 113)
+        || o[0] >= 224
+}
+
+/// Returns `true` if `ip` is already covered by the static local/private/reserved IPv6
+/// firewall rules in `isolate-net-init`.
+pub fn is_statically_blocked_ipv6(ip: Ipv6Addr) -> bool {
+    if ip.is_unspecified() || ip.is_loopback() {
+        return true;
+    }
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return is_statically_blocked_ipv4(v4);
+    }
+    let s = ip.segments();
+    (s[0] & 0xfe00) == 0xfc00
+        || (s[0] & 0xffc0) == 0xfe80
+        || (s[0] & 0xffc0) == 0xfec0
+        || (s[0] & 0xff00) == 0xff00
+        || (s[0] == 0x0100 && s[1] == 0 && s[2] == 0 && s[3] == 0)
+        || (s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0x0001)
+}
+
+/// Detects non-loopback host interface IP addresses that are not already covered by the static
+/// local/private CIDR blocklist (for example, a public IP bound directly to a host NIC).
+pub fn detect_host_non_private_ips() -> Vec<IpAddr> {
+    let mut ifap: *mut libc::ifaddrs = std::ptr::null_mut();
+    // SAFETY: `getifaddrs` initializes `ifap` on success; we always free it with `freeifaddrs`.
+    if unsafe { libc::getifaddrs(&mut ifap) } != 0 || ifap.is_null() {
+        return Vec::new();
+    }
+
+    let mut ips = BTreeSet::new();
+    let mut cur = ifap;
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node in the linked list returned by `getifaddrs`.
+        let ifa = unsafe { &*cur };
+        if !ifa.ifa_addr.is_null() && (ifa.ifa_flags & (libc::IFF_LOOPBACK as u32)) == 0 {
+            // SAFETY: `ifa_addr` is non-null and holds a valid `sockaddr` header.
+            let family = unsafe { (*ifa.ifa_addr).sa_family as i32 };
+            match family {
+                libc::AF_INET => {
+                    // SAFETY: `sa_family == AF_INET` guarantees a `sockaddr_in` payload.
+                    let sin = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in) };
+                    let ip = Ipv4Addr::from(u32::from_be(sin.sin_addr.s_addr));
+                    if !is_statically_blocked_ipv4(ip) {
+                        ips.insert(IpAddr::V4(ip));
+                    }
+                }
+                libc::AF_INET6 => {
+                    // SAFETY: `sa_family == AF_INET6` guarantees a `sockaddr_in6` payload.
+                    let sin6 = unsafe { &*(ifa.ifa_addr as *const libc::sockaddr_in6) };
+                    let ip = Ipv6Addr::from(sin6.sin6_addr.s6_addr);
+                    if !is_statically_blocked_ipv6(ip) {
+                        ips.insert(IpAddr::V6(ip));
+                    }
+                }
+                _ => {}
+            }
+        }
+        cur = ifa.ifa_next;
+    }
+
+    // SAFETY: `ifap` was returned by `getifaddrs` above.
+    unsafe { libc::freeifaddrs(ifap) };
+
+    ips.into_iter().collect()
 }
 
 /// Validates and canonicalizes the target working directory exposed inside the container.
@@ -208,6 +297,65 @@ impl Invocation {
 pub struct InvocationOverrides {
     pub backend: Option<BackendKind>,
     pub docker_image: Option<String>,
+}
+
+/// Resolved Docker target settings for pre-flight image validation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DockerTarget {
+    pub image: String,
+    pub block_local_network: bool,
+}
+
+/// Returns the effective Docker image and network-isolation setting for `cmd_name`,
+/// or `None` if the command uses a non-Docker backend.
+pub fn resolve_docker_target(
+    config: &Config,
+    cmd_name: &str,
+    overrides: &InvocationOverrides,
+) -> Result<Option<DockerTarget>> {
+    let cmd_cfg = config.commands.get(cmd_name).with_context(|| {
+        let configured: Vec<&str> = config.commands.keys().map(String::as_str).collect();
+        if configured.is_empty() {
+            format!(
+                "command '{}' is not configured (no commands defined in isolate.yaml)",
+                cmd_name
+            )
+        } else {
+            format!(
+                "command '{}' is not configured in isolate.yaml (available: {})",
+                cmd_name,
+                configured.join(", ")
+            )
+        }
+    })?;
+
+    let backend = overrides
+        .backend
+        .or(cmd_cfg.backend)
+        .unwrap_or(config.backend);
+    if backend != BackendKind::Docker {
+        return Ok(None);
+    }
+
+    let mut docker_cfg = config.docker.with_overrides(cmd_cfg.docker.as_ref());
+    if let Some(image) = &overrides.docker_image {
+        docker_cfg.image = image.clone();
+    }
+    let block_local_network =
+        docker_cfg.block_local_network && docker_cfg.network.as_deref() != Some("none");
+    Ok(Some(DockerTarget {
+        image: docker_cfg.image,
+        block_local_network,
+    }))
+}
+
+/// Returns the effective Docker image for `cmd_name`, or `None` if the command uses a non-Docker backend.
+pub fn resolve_docker_image(
+    config: &Config,
+    cmd_name: &str,
+    overrides: &InvocationOverrides,
+) -> Result<Option<String>> {
+    Ok(resolve_docker_target(config, cmd_name, overrides)?.map(|t| t.image))
 }
 
 /// Builds the container `Invocation` for `cmd_name` with `user_args`.
@@ -475,17 +623,39 @@ fn build_docker_invocation(
     if let Some(image) = docker_image_override {
         docker_cfg.image = image.to_string();
     }
+
+    if docker_cfg.block_local_network && docker_cfg.network.as_deref() == Some("host") {
+        bail!(
+            "docker.network 'host' cannot be combined with block_local_network: true (set block_local_network: false explicitly to allow host networking)"
+        );
+    }
+
+    let enforce_net_isolation =
+        docker_cfg.block_local_network && docker_cfg.network.as_deref() != Some("none");
+
     let mut args = vec!["run".to_string(), "--rm".to_string(), "-i".to_string()];
 
     if ctx.is_tty {
         args.push("-t".to_string());
     }
 
-    args.push("--user".to_string());
-    args.push(format!("{}:{}", ctx.uid, ctx.gid));
+    if !enforce_net_isolation {
+        args.push("--user".to_string());
+        args.push(format!("{}:{}", ctx.uid, ctx.gid));
+    }
 
     if docker_cfg.cap_drop_all {
         args.push("--cap-drop=ALL".to_string());
+        if enforce_net_isolation {
+            // Granted briefly to `isolate-net-init` to install container-netns firewall rules
+            // and drop all privileges/capabilities via `setpriv` before exec'ing the command.
+            args.push("--cap-add=NET_ADMIN".to_string());
+            args.push("--cap-add=SETUID".to_string());
+            args.push("--cap-add=SETGID".to_string());
+            args.push("--cap-add=SETPCAP".to_string());
+        }
+    } else if enforce_net_isolation {
+        args.push("--cap-add=NET_ADMIN".to_string());
     }
     if docker_cfg.no_new_privileges {
         args.push("--security-opt=no-new-privileges:true".to_string());
@@ -496,6 +666,14 @@ fn build_docker_invocation(
     if let Some(network) = &docker_cfg.network {
         args.push("--network".to_string());
         args.push(network.clone());
+    }
+    if enforce_net_isolation {
+        for dns in &docker_cfg.dns {
+            if !dns.trim().is_empty() {
+                args.push("--dns".to_string());
+                args.push(dns.trim().to_string());
+            }
+        }
     }
 
     // Set HOME to match host HOME so container-side tool config paths line up with mounts.
@@ -551,6 +729,16 @@ fn build_docker_invocation(
 
     args.extend(docker_cfg.extra_args);
     args.push(docker_cfg.image);
+    if enforce_net_isolation {
+        args.push(ISOLATE_NET_INIT_PATH.to_string());
+        args.push(ctx.uid.to_string());
+        args.push(ctx.gid.to_string());
+        for ip in &ctx.host_non_private_ips {
+            args.push("--block-ip".to_string());
+            args.push(ip.to_string());
+        }
+        args.push("--".to_string());
+    }
     push_container_command(&mut args, container_bin, copies, command_args);
 
     Ok(Invocation {
