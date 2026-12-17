@@ -8,11 +8,11 @@ use crate::isolate::runner::{
 };
 use anyhow::{bail, Context, Result};
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -40,6 +40,7 @@ pub struct CommsServerGuard {
     container_name: Option<String>,
     socket_dir: PathBuf,
     commdir: PathBuf,
+    stdout_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl CommsServerGuard {
@@ -67,6 +68,9 @@ impl Drop for CommsServerGuard {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill();
             let _ = child.wait();
+        }
+        if let Some(handle) = self.stdout_thread.take() {
+            let _ = handle.join();
         }
         let _ = fs::remove_dir_all(&self.socket_dir);
     }
@@ -247,13 +251,33 @@ pub fn build_comms_server_plan(
 }
 
 /// Starts the containerized communication server and waits until its `/health` endpoint responds
-/// on the Unix domain socket.
+/// on the Unix domain socket, forwarding every message logged by the server to `stderr`.
 pub fn start_comms_server(
     config: &Config,
     backend_override: Option<BackendKind>,
     docker_image_override: Option<&str>,
     commdir: &Path,
     ctx: &HostContext,
+) -> Result<CommsServerGuard> {
+    start_comms_server_with_log(
+        config,
+        backend_override,
+        docker_image_override,
+        commdir,
+        ctx,
+        Box::new(io::stderr()),
+    )
+}
+
+/// Starts the containerized communication server, waits until its `/health` endpoint responds
+/// on the Unix domain socket, and streams every message logged by the server to `log_sink`.
+pub fn start_comms_server_with_log(
+    config: &Config,
+    backend_override: Option<BackendKind>,
+    docker_image_override: Option<&str>,
+    commdir: &Path,
+    ctx: &HostContext,
+    log_sink: Box<dyn Write + Send>,
 ) -> Result<CommsServerGuard> {
     let socket_dir = allocate_socket_dir_path(ctx);
     fs::create_dir_all(&socket_dir).with_context(|| {
@@ -301,7 +325,7 @@ pub fn start_comms_server(
     let mut child = Command::new(&plan.invocation.program)
         .args(&plan.invocation.args)
         .stdin(Stdio::null())
-        .stdout(Stdio::null())
+        .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .with_context(|| {
@@ -316,11 +340,16 @@ pub fn start_comms_server(
     let deadline = Instant::now() + HEALTH_WAIT_TIMEOUT;
     loop {
         if probe_health(&socket_path) {
+            let stdout_thread = child
+                .stdout
+                .take()
+                .map(|stdout| spawn_stdout_forwarder(stdout, log_sink));
             return Ok(CommsServerGuard {
                 child: Some(child),
                 container_name: plan.container_name,
                 socket_dir,
                 commdir: plan.commdir,
+                stdout_thread,
             });
         }
 
@@ -348,6 +377,7 @@ pub fn start_comms_server(
                 container_name: plan.container_name,
                 socket_dir,
                 commdir: plan.commdir,
+                stdout_thread: None,
             };
             let mut stderr_msg = String::new();
             if let Some(ref mut ch) = guard.child {
@@ -370,6 +400,29 @@ pub fn start_comms_server(
 
         thread::sleep(HEALTH_POLL_INTERVAL);
     }
+}
+
+fn spawn_stdout_forwarder(
+    stdout: ChildStdout,
+    mut sink: Box<dyn Write + Send>,
+) -> thread::JoinHandle<()> {
+    thread::spawn(move || {
+        let mut reader = BufReader::new(stdout);
+        let mut buf = Vec::new();
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf) {
+                Ok(0) => break,
+                Ok(_) => {
+                    if sink.write_all(&buf).is_err() {
+                        break;
+                    }
+                    let _ = sink.flush();
+                }
+                Err(_) => break,
+            }
+        }
+    })
 }
 
 fn stage_bwrap_comms_scripts(socket_dir: &Path) -> Result<()> {

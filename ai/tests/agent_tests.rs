@@ -1440,22 +1440,52 @@ exit 1
     let path_env = format!("{}:{}", fake_bin.display(), existing_path);
     let bin = env!("CARGO_BIN_EXE_ai");
 
+    let log_file = tmp.path().join("composition.log");
     let out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args(["agent", "--no-prompt", project_file.to_str().unwrap()])
+        .args([
+            "agent",
+            "--no-prompt",
+            "--log-file",
+            log_file.to_str().unwrap(),
+            project_file.to_str().unwrap(),
+        ])
         .output()
         .unwrap();
-    assert!(
-        out.status.success(),
-        "stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("=== Agent Composition Summary (3 instances) ==="));
     assert!(stdout.contains("'coder-1' completed"));
     assert!(stdout.contains("'coder-2' completed"));
     assert!(stdout.contains("'reviewer' [read-only] completed"));
+    assert!(
+        !stdout.contains("[comms #"),
+        "comms server console logs should go to stderr, not stdout:\n{stdout}"
+    );
+
+    // Every message sent by an agent is logged by the comms server to the console (`stderr`)
+    // and also captured in `--log-file`.
+    let log_file_text = fs::read_to_string(&log_file).unwrap();
+    for expected_agent in ["coder-1", "coder-2", "reviewer"] {
+        let announce_fragment =
+            format!("{expected_agent} -> all (announce): online as {expected_agent}");
+        let msg_fragment =
+            format!("{expected_agent} -> all (message): hello from {expected_agent}");
+        assert!(
+            stderr.contains(&announce_fragment),
+            "expected comms announce log '{announce_fragment}' on stderr, got:\n{stderr}"
+        );
+        assert!(
+            stderr.contains(&msg_fragment),
+            "expected comms message log '{msg_fragment}' on stderr, got:\n{stderr}"
+        );
+        assert!(
+            log_file_text.contains(&announce_fragment) && log_file_text.contains(&msg_fragment),
+            "expected comms logs for {expected_agent} in --log-file, got:\n{log_file_text}"
+        );
+    }
 
     // All 3 agents announced + sent a message => 6 logged `.txt` files in `comm_dir`!
     let entries: Vec<String> = fs::read_dir(&comm_dir)

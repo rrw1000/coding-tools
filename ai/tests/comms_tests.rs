@@ -163,7 +163,7 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
                     comm_dir.to_str().unwrap(),
                 ])
                 .stdin(Stdio::null())
-                .stdout(Stdio::null())
+                .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
                 .spawn()
                 .expect("failed to spawn node comms server"),
@@ -188,7 +188,7 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
     };
 
     {
-        let _server = spawn_server();
+        let mut server = spawn_server();
         wait_for_health(&socket_path);
 
         assert_eq!(run_cli("coder-1", &["health"]).trim(), "ok");
@@ -213,7 +213,7 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
             &["send", "--to", "coder-1", "--reply-to", "3", "LGTM on auth.rs"],
         );
         assert!(msg4.contains("#4"));
-        let msg5 = run_cli("coder-2", &["send", "ready to merge"]);
+        let msg5 = run_cli("coder-2", &["send", "ready to merge\nall tests pass"]);
         assert!(msg5.contains("#5"));
 
         // 2. Listing & filtering work over the server API.
@@ -269,12 +269,43 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
         assert!(combined_logs.contains("reply_to: 3"));
         assert!(combined_logs.contains("LGTM on auth.rs"));
         assert!(combined_logs.contains("ready to merge"));
+
+        // 4b. Every accepted message is also logged to the server's console (`stdout`),
+        //     while rejected messages are not.
+        let mut server_stdout = server.0.stdout.take().unwrap();
+        drop(server);
+        let mut console_out = String::new();
+        server_stdout.read_to_string(&mut console_out).unwrap();
+        assert!(
+            console_out.contains("coder-1 -> all (announce): starting auth refactor"),
+            "expected announce #1 on console, got:\n{console_out}"
+        );
+        assert!(
+            console_out.contains("reviewer -> all (announce): standing by for review"),
+            "expected announce #2 on console, got:\n{console_out}"
+        );
+        assert!(
+            console_out.contains("coder-1 -> reviewer (message): please review auth.rs"),
+            "expected message #3 on console, got:\n{console_out}"
+        );
+        assert!(
+            console_out.contains("reviewer -> coder-1 (message reply_to=3): LGTM on auth.rs"),
+            "expected reply #4 on console, got:\n{console_out}"
+        );
+        assert!(
+            console_out.contains("coder-2 -> all (message):\n  ready to merge\n  all tests pass\n"),
+            "expected multiline message #5 on console, got:\n{console_out}"
+        );
+        assert!(
+            !console_out.contains("../evil") && !console_out.contains("hack"),
+            "rejected messages must not be logged to console:\n{console_out}"
+        );
     }
 
     // 5. Restarting the comms server against the same `comm_dir` reloads existing history
-    //    and continues sequence numbering from #6.
+    //    without re-logging old messages to console, and continues sequence numbering from #6.
     {
-        let _restarted = spawn_server();
+        let mut restarted = spawn_server();
         wait_for_health(&socket_path);
 
         let reloaded = run_cli("coder-1", &["list", "--json"]);
@@ -285,6 +316,22 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
         assert!(
             next_msg.contains("#6"),
             "expected sequence #6 after reload, got: {next_msg}"
+        );
+
+        let mut restarted_stdout = restarted.0.stdout.take().unwrap();
+        drop(restarted);
+        let mut console_after_restart = String::new();
+        restarted_stdout
+            .read_to_string(&mut console_after_restart)
+            .unwrap();
+        assert!(
+            console_after_restart.contains("[comms #6 ")
+                && console_after_restart.contains("coder-1 -> all (message): after restart"),
+            "expected post-restart message #6 on console, got:\n{console_after_restart}"
+        );
+        assert!(
+            !console_after_restart.contains("starting auth refactor"),
+            "reloaded history should not be re-logged to console:\n{console_after_restart}"
         );
     }
 }

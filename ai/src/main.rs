@@ -6,7 +6,7 @@ use ai::agent::{
     build_first_invocation, run_agent_composition_with_log, run_agent_loop_with_log,
     validate_agent_name, AgentOptions, DEFAULT_MAX_ITERATIONS,
 };
-use ai::comms::{allocate_socket_dir_path, build_comms_server_plan, start_comms_server};
+use ai::comms::{allocate_socket_dir_path, build_comms_server_plan, start_comms_server_with_log};
 use ai::isolate::config::{
     default_config_path, ensure_default_config, load_config, BackendKind, Config, WorkdirAccess,
 };
@@ -29,6 +29,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// CLI toolkit for AI workflows, including isolated command execution.
 #[derive(Debug, Parser)]
@@ -456,9 +457,16 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
-    let comms_guard = start_comms_server(&config, args.backend, None, &commdir, &ctx)?;
+    let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
+    let comms_guard = start_comms_server_with_log(
+        &config,
+        args.backend,
+        None,
+        &commdir,
+        &ctx,
+        Box::new(log_writer.clone()),
+    )?;
     let comms_socket_dir = comms_guard.socket_dir().to_path_buf();
-    let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
 
     if instances.len() == 1 {
         let inst = &instances[0];
@@ -784,7 +792,15 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
-    let comms_guard = start_comms_server(&config, args.backend, None, &commdir, &ctx)?;
+    let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
+    let comms_guard = start_comms_server_with_log(
+        &config,
+        args.backend,
+        None,
+        &commdir,
+        &ctx,
+        Box::new(log_writer.clone()),
+    )?;
     let opts = ReviewOptions {
         command: DEFAULT_REVIEW_AGENT.to_string(),
         name,
@@ -795,7 +811,6 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         overrides: base_overrides,
     };
 
-    let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
     let result = run_review_loop_with_log(
         &config,
         &opts,
@@ -878,6 +893,37 @@ impl Write for DualWriter {
             file.flush()?;
         }
         Ok(())
+    }
+}
+
+#[derive(Clone)]
+struct SharedDualWriter {
+    inner: Arc<Mutex<DualWriter>>,
+}
+
+impl SharedDualWriter {
+    fn new(log_file: Option<&Path>) -> Result<Self> {
+        Ok(Self {
+            inner: Arc::new(Mutex::new(DualWriter::new(log_file)?)),
+        })
+    }
+}
+
+impl Write for SharedDualWriter {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut guard = self
+            .inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        guard.flush()
     }
 }
 

@@ -184,8 +184,8 @@ exec setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups --inh-ca
 ///
 /// Receives announcements and messages from agent containers over a shared Unix domain socket,
 /// logs every message as `<date>_<time>_<agent_name>.txt` (with a collision suffix if needed)
-/// inside `--log-dir` (`/comms`), and serves message/agent queries so agents can communicate
-/// without direct filesystem access to the log directory.
+/// inside `--log-dir` (`/comms`) as well as to the console (`stdout`), and serves message/agent
+/// queries so agents can communicate without direct filesystem access to the log directory.
 pub const ISOLATE_COMMS_SERVER_SCRIPT: &str = r#"#!/usr/bin/env node
 'use strict';
 
@@ -296,6 +296,46 @@ try {
   // Ignore startup scan errors.
 }
 
+let stdoutErrorHandled = false;
+
+function formatConsoleLog(record) {
+  const reply = record.reply_to ? ` reply_to=${record.reply_to}` : '';
+  const header = `[comms #${record.id} ${record.timestamp}] ${record.from} -> ${record.to} (${record.kind}${reply}):`;
+  const normalized = record.body.replace(/\r\n/g, '\n');
+  if (!normalized.includes('\n')) {
+    return `${header} ${normalized}\n`;
+  }
+  const indented = normalized
+    .split('\n')
+    .map((line) => `  ${line}`)
+    .join('\n');
+  return `${header}\n${indented}\n`;
+}
+
+function logToConsole(record) {
+  const line = formatConsoleLog(record);
+  const buf = Buffer.from(line, 'utf8');
+  let offset = 0;
+  try {
+    while (offset < buf.length) {
+      const written = fs.writeSync(1, buf, offset, buf.length - offset);
+      if (written <= 0) break;
+      offset += written;
+    }
+  } catch (err) {
+    if (err && (err.code === 'EAGAIN' || err.code === 'EWOULDBLOCK')) {
+      try {
+        if (!stdoutErrorHandled) {
+          process.stdout.on('error', () => {});
+          stdoutErrorHandled = true;
+        }
+        process.stdout.write(buf.subarray(offset));
+      } catch (_) {}
+    }
+    // Ignore EPIPE or broken console streams so logging errors never block agent messaging.
+  }
+}
+
 function writeLogEntry(kind, from, to, replyTo, body) {
   const now = new Date();
   const timestamp = now.toISOString();
@@ -351,6 +391,7 @@ function writeLogEntry(kind, from, to, replyTo, body) {
     last_seen: timestamp,
     status: kind === 'announce' ? body : (prev ? prev.status : ''),
   });
+  logToConsole(record);
   return record;
 }
 
