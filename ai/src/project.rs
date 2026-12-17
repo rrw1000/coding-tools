@@ -1,4 +1,4 @@
-use crate::agent::{validate_agent_command, validate_agent_name};
+use crate::swarm::{validate_agent_command, validate_agent_name};
 use crate::isolate::config::expand_tilde;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -65,7 +65,7 @@ pub struct ProjectConfig {
     pub cwd: String,
     /// Shared host directory where the communication server logs all messages.
     pub commdir: String,
-    /// Shared project goal / task prompt (for `ai agent`) or review focus (for `ai review`).
+    /// Shared project goal / task prompt (for `ai swarm`) or review focus (for `ai review`).
     #[serde(default)]
     pub prompt: Option<String>,
     /// Optional multi-agent composition stanza specifying which mix of agents to run and how
@@ -74,7 +74,7 @@ pub struct ProjectConfig {
     pub agents: Vec<AgentCompositionEntry>,
 }
 
-/// Loaded and resolved project configuration ready for `ai agent` or `ai review`.
+/// Loaded and resolved project configuration ready for `ai swarm` or `ai review`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProject {
     pub path: PathBuf,
@@ -376,7 +376,7 @@ pub fn render_default_project_yaml(name: &str, cwd: &str, commdir: &str, prompt:
     format!(
         concat!(
             "# AI project configuration\n",
-            "# Run with: ai agent <this-file>   or   ai review <this-file>\n",
+            "# Run with: ai swarm <this-file>   or   ai review <this-file>\n",
             "\n",
             "name: {name_yaml}\n",
             "cwd: {cwd_yaml}\n",

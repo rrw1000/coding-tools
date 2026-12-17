@@ -46,7 +46,7 @@ pub struct DockerConfig {
     pub extra_args: Vec<String>,
 }
 
-/// Default Docker image name built by `ai build` and used by `ai isolate` / `ai agent`.
+/// Default Docker image name built by `ai build` and used by `ai isolate`, `ai agent`, `ai swarm`, and `ai review`.
 pub const DEFAULT_ISOLATE_IMAGE: &str = "isolate";
 
 /// Default Ubuntu base image version used by `ai build` / `ai rebuild`.

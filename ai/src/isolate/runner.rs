@@ -391,6 +391,14 @@ impl Invocation {
     }
 }
 
+/// Additional host-to-container bind mount (e.g. a shared `.git` common directory for worktrees).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtraMount {
+    pub source: PathBuf,
+    pub target: PathBuf,
+    pub readonly: bool,
+}
+
 /// Per-invocation CLI overrides applied on top of YAML configuration.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct InvocationOverrides {
@@ -400,6 +408,7 @@ pub struct InvocationOverrides {
     /// Host socket directory mounted at `/run/isolate-comms` so agents talk to the comms server
     /// over `/run/isolate-comms/comms.sock` instead of accessing `<commdir>` directly.
     pub comms_socket_dir: Option<PathBuf>,
+    pub extra_mounts: Vec<ExtraMount>,
     pub extra_copies: Vec<SeedCopy>,
     pub extra_env: BTreeMap<String, String>,
 }
@@ -523,6 +532,7 @@ pub fn build_invocation(
         &canonical_home,
         &env_map,
         overrides.comms_socket_dir.as_deref(),
+        &overrides.extra_mounts,
         &overrides.extra_copies,
     )?;
 
@@ -571,6 +581,7 @@ fn path_is_within(path: &Path, base: &Path, canonical_base: &Path) -> bool {
     false
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_mounts(
     is_agy: bool,
     cmd_cfg: &CommandConfig,
@@ -578,6 +589,7 @@ fn resolve_mounts(
     canonical_home: &Path,
     env_map: &BTreeMap<String, String>,
     comms_socket_dir: Option<&Path>,
+    extra_mounts: &[ExtraMount],
     extra_copies: &[SeedCopy],
 ) -> Result<(Vec<ResolvedMount>, Vec<ResolvedCopy>, Vec<PathBuf>)> {
     let mut resolved = Vec::with_capacity(cmd_cfg.mounts.len());
@@ -716,6 +728,20 @@ fn resolve_mounts(
             source: resolved_sock,
             target: PathBuf::from(COMMS_SOCKET_CONTAINER_DIR),
             readonly: false,
+        });
+    }
+
+    // Append explicit extra bind mounts (e.g. shared `.git` common directory for swarm worktrees).
+    for extra in extra_mounts {
+        let final_src = if extra.source.exists() {
+            fs::canonicalize(&extra.source).unwrap_or_else(|_| extra.source.clone())
+        } else {
+            extra.source.clone()
+        };
+        resolved.push(ResolvedMount {
+            source: final_src,
+            target: extra.target.clone(),
+            readonly: extra.readonly,
         });
     }
 

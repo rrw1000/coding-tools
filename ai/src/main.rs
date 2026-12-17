@@ -1,10 +1,10 @@
-use ai::agent::git::{
-    stage_and_commit, write_commit_message, GitReviewInspector, GitWorktreeInspector,
-    WorktreeInspector,
+use ai::swarm::git::{
+    ensure_git_repository, stage_and_commit, write_commit_message, GitRepoInfo,
+    GitReviewInspector, GitWorktreeInspector, SwarmBranchOutcome, SwarmGitGuard, SwarmGitPlan,
 };
-use ai::agent::{
+use ai::swarm::{
     build_first_invocation, run_agent_composition_with_log, run_agent_loop_with_log,
-    validate_agent_name, AgentOptions, DEFAULT_MAX_ITERATIONS,
+    validate_agent_command, validate_agent_name, AgentOptions, DEFAULT_MAX_ITERATIONS,
 };
 use ai::comms::{allocate_socket_dir_path, build_comms_server_plan, start_comms_server_with_log};
 use ai::isolate::config::{
@@ -18,7 +18,9 @@ use ai::isolate::runner::{
     build_invocation, resolve_commdir, resolve_docker_target, shell_escape, HostContext,
     InvocationOverrides,
 };
-use ai::project::{create_project_file, load_project, NewProjectOptions};
+use ai::project::{
+    create_project_file, load_project, NewProjectOptions, DEFAULT_AGENT_COMMAND,
+};
 use ai::review::{
     build_first_review_invocation, format_review_report, run_review_loop_with_log, ReviewOptions,
     DEFAULT_REVIEW_AGENT, DEFAULT_REVIEW_MAX_ITERATIONS,
@@ -51,11 +53,14 @@ pub enum Commands {
     #[command(disable_help_subcommand = true)]
     Isolate(IsolateArgs),
 
+    /// Run a single AI coding agent autonomously inside an isolated container for a directory
+    Agent(AgentArgs),
+
     /// Manage project YAML files (cwd, commdir, agent name, and prompt)
     Project(ProjectArgs),
 
-    /// Run an AI coding agent autonomously inside an isolated container until a prompt is complete
-    Agent(AgentArgs),
+    /// Run a swarm of one or more autonomous AI coding agents inside isolated containers
+    Swarm(SwarmArgs),
 
     /// Run an AI code review for style, logic, and security issues inside a read-only isolated container
     Review(ReviewArgs),
@@ -140,6 +145,49 @@ pub struct IsolateArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentArgs {
+    /// Path to configuration YAML file (default: ~/.config/ai/isolate.yaml)
+    #[arg(short, long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Override the container backend (docker or bwrap)
+    #[arg(long, value_enum)]
+    pub backend: Option<BackendKind>,
+
+    /// Print the container command for the first iteration without running it
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Maximum number of autonomous iterations before stopping
+    #[arg(long, default_value_t = DEFAULT_MAX_ITERATIONS, value_name = "N")]
+    pub max_iterations: usize,
+
+    /// Skip the interactive commit approval prompt and leave changes in the working tree
+    #[arg(long)]
+    pub no_prompt: bool,
+
+    /// Also write the per-iteration agent activity log to a file
+    #[arg(long, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
+    /// Agent command to run (default: 'agy'; currently only 'agy' is supported)
+    #[arg(long, default_value = DEFAULT_AGENT_COMMAND, value_name = "COMMAND")]
+    pub command: String,
+
+    /// Mount DIR read-only inside the container
+    #[arg(long)]
+    pub readonly: bool,
+
+    /// Directory to expose inside the container
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
+
+    /// Task prompt for the agent
+    #[arg(value_name = "PROMPT", required = true, num_args = 1..)]
+    pub prompt: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct SwarmArgs {
     /// Path to configuration YAML file (default: ~/.config/ai/isolate.yaml)
     #[arg(short, long, value_name = "PATH")]
     pub config: Option<PathBuf>,
@@ -294,6 +342,7 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
         docker_image: None,
         workdir_access: None,
         comms_socket_dir: None,
+        extra_mounts: Vec::new(),
         extra_copies: staged_creds
             .as_ref()
             .map(|c| c.seed_copies())
@@ -351,6 +400,101 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     if args.max_iterations == 0 {
         bail!("--max-iterations must be at least 1");
     }
+    validate_agent_command(&args.command)?;
+    let prompt = args.prompt.join(" ");
+    if prompt.trim().is_empty() {
+        bail!("PROMPT cannot be empty");
+    }
+
+    let ctx = HostContext::from_current_env()?;
+    let is_interactive = ctx.is_tty;
+    let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
+    let ctx = ctx.with_workdir(&args.dir)?;
+
+    let staged_creds = if args.command == "agy" && !args.dry_run {
+        Some(stage_agy_host_credentials(&ctx)?)
+    } else {
+        None
+    };
+
+    let overrides = InvocationOverrides {
+        backend: args.backend,
+        docker_image: None,
+        workdir_access: args.readonly.then_some(WorkdirAccess::ReadOnly),
+        comms_socket_dir: None,
+        extra_mounts: Vec::new(),
+        extra_copies: staged_creds
+            .as_ref()
+            .map(|c| c.seed_copies())
+            .unwrap_or_default(),
+        extra_env: BTreeMap::new(),
+    };
+
+    let opts = AgentOptions {
+        command: args.command.clone(),
+        name: "agent".to_string(),
+        comms_socket_dir: None,
+        teammates: Vec::new(),
+        git_coord: None,
+        prompt,
+        max_iterations: args.max_iterations,
+        overrides: overrides.clone(),
+    };
+
+    let inspector = GitWorktreeInspector;
+    if args.dry_run {
+        let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
+        println!("{}", invocation.format_shell_command());
+        return Ok(());
+    }
+
+    if let Some(target) = resolve_docker_target(&config, &args.command, &overrides)? {
+        ensure_docker_image_ready_with_config(
+            &target.image,
+            target.block_local_network,
+            Some(&config_path),
+        )?;
+    }
+
+    let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
+    let result = run_agent_loop_with_log(
+        &config,
+        &opts,
+        &ctx,
+        &inspector,
+        &mut log_writer,
+        |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+    )?;
+
+    let iter_label = if result.iterations_run == 1 {
+        "iteration"
+    } else {
+        "iterations"
+    };
+    println!(
+        "\n=== Agent Completed ({} {}) ===",
+        result.iterations_run, iter_label
+    );
+
+    if !result.summary.is_empty() {
+        println!("\nSummary:\n{}", result.summary);
+    }
+
+    finalize_agent_changes(
+        &ctx.cwd,
+        &result.final_worktree,
+        result.head_moved,
+        &result.commit_message,
+        args.log_file.as_deref(),
+        is_interactive,
+        args.no_prompt,
+    )
+}
+
+fn run_swarm(args: SwarmArgs) -> Result<()> {
+    if args.max_iterations == 0 {
+        bail!("--max-iterations must be at least 1");
+    }
 
     let cli_prompt = if !args.prompt.is_empty() {
         let joined = args.prompt.join(" ");
@@ -363,7 +507,6 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     };
 
     let ctx = HostContext::from_current_env()?;
-    let is_interactive = ctx.is_tty;
     let project = load_project(&args.project, &ctx.home)?;
     let instances = project.expand_agent_instances(
         args.command.as_deref(),
@@ -375,6 +518,9 @@ fn run_agent(args: AgentArgs) -> Result<()> {
 
     let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
     let ctx = ctx.with_workdir(&project.cwd)?;
+    // Swarms coordinate via per-agent git worktrees/branches sharing `.git`; require a git repo.
+    let repo = ensure_git_repository(&ctx.cwd)?;
+
     let needs_agy_creds = !args.dry_run && instances.iter().any(|inst| inst.command == "agy");
     let staged_creds = if needs_agy_creds {
         Some(stage_agy_host_credentials(&ctx)?)
@@ -387,6 +533,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         docker_image: None,
         workdir_access: None,
         comms_socket_dir: None,
+        extra_mounts: Vec::new(),
         extra_copies: staged_creds
             .as_ref()
             .map(|c| c.seed_copies())
@@ -398,6 +545,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     let all_names: Vec<String> = instances.iter().map(|i| i.name.clone()).collect();
 
     if args.dry_run {
+        let git_plan = SwarmGitPlan::build(repo, &instances);
         let placeholder_sock_dir = allocate_socket_dir_path(&ctx);
         let comms_plan = build_comms_server_plan(
             &config,
@@ -407,6 +555,15 @@ fn run_agent(args: AgentArgs) -> Result<()> {
             &placeholder_sock_dir,
             &ctx,
         )?;
+        let base_desc = match &git_plan.repo.base_branch {
+            Some(b) => format!("{} ({})", git_plan.repo.base_head_short, b),
+            None => git_plan.repo.base_head_short.clone(),
+        };
+        println!(
+            "# Swarm git repo: {} (base: {})",
+            git_plan.repo.repo_root.display(),
+            base_desc
+        );
         println!("# Comms server (logs to {})", commdir.display());
         println!("{}", comms_plan.invocation.format_shell_command());
 
@@ -420,18 +577,33 @@ fn run_agent(args: AgentArgs) -> Result<()> {
             if inst.readonly {
                 overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
             }
+            overrides
+                .extra_mounts
+                .extend(git_plan.extra_mounts_for(&inst.name));
+            let mut agent_ctx = ctx.clone();
+            let branch_tag = if let Some(ws) = git_plan.workspace_for(&inst.name) {
+                agent_ctx.cwd = ws.workdir.clone();
+                match &ws.branch {
+                    Some(b) => format!(" [branch: {b}]"),
+                    None => " [read-only]".to_string(),
+                }
+            } else if inst.readonly {
+                " [read-only]".to_string()
+            } else {
+                String::new()
+            };
             let opts = AgentOptions {
                 command: inst.command.clone(),
                 name: inst.name.clone(),
-                comms_socket_dir: placeholder_sock_dir.clone(),
+                comms_socket_dir: Some(placeholder_sock_dir.clone()),
                 teammates,
+                git_coord: Some(git_plan.git_context_for(&inst.name)),
                 prompt: inst.prompt.clone(),
                 max_iterations: inst.max_iterations,
                 overrides,
             };
-            let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
-            let access_tag = if inst.readonly { " [read-only]" } else { "" };
-            println!("\n# Agent '{}'{}", inst.name, access_tag);
+            let invocation = build_first_invocation(&config, &opts, &agent_ctx, &inspector)?;
+            println!("\n# Agent '{}'{}", inst.name, branch_tag);
             println!("{}", invocation.format_shell_command());
         }
         return Ok(());
@@ -457,6 +629,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
+    let git_guard = SwarmGitGuard::create(repo.clone(), &instances)?;
     let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
     let comms_guard = start_comms_server_with_log(
         &config,
@@ -474,60 +647,120 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         if inst.readonly {
             overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
         }
+        overrides
+            .extra_mounts
+            .extend(git_guard.plan().extra_mounts_for(&inst.name));
+        let mut agent_ctx = ctx.clone();
+        if let Some(ws) = git_guard.plan().workspace_for(&inst.name) {
+            agent_ctx.cwd = ws.workdir.clone();
+        }
+        if repo.initially_dirty {
+            let _ = writeln!(
+                log_writer,
+                "[ai swarm]   note: host working tree has uncommitted changes; worktree branched from HEAD ({})",
+                repo.base_head_short
+            );
+        }
         let opts = AgentOptions {
             command: inst.command.clone(),
             name: inst.name.clone(),
-            comms_socket_dir,
+            comms_socket_dir: Some(comms_socket_dir),
             teammates: Vec::new(),
+            git_coord: Some(git_guard.plan().git_context_for(&inst.name)),
             prompt: inst.prompt.clone(),
             max_iterations: inst.max_iterations,
             overrides,
         };
-        let result = run_agent_loop_with_log(
+        let run_result = run_agent_loop_with_log(
             &config,
             &opts,
-            &ctx,
+            &agent_ctx,
             &inspector,
             &mut log_writer,
             |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
-        )?;
+        );
         drop(comms_guard);
 
-        let iter_label = if result.iterations_run == 1 {
-            "iteration"
-        } else {
-            "iterations"
-        };
-        println!(
-            "\n=== Agent Completed ({} {}) ===",
-            result.iterations_run, iter_label
-        );
+        match run_result {
+            Ok(result) => {
+                let fallbacks = [(inst.name.as_str(), Some(result.commit_message.as_str()))];
+                let branch_outcomes = git_guard.finalize(&fallbacks);
 
-        if !result.summary.is_empty() {
-            println!("\nSummary:\n{}", result.summary);
+                let iter_label = if result.iterations_run == 1 {
+                    "iteration"
+                } else {
+                    "iterations"
+                };
+                println!(
+                    "\n=== Agent Completed ({} {}) ===",
+                    result.iterations_run, iter_label
+                );
+
+                if !result.summary.is_empty() {
+                    println!("\nSummary:\n{}", result.summary);
+                }
+
+                print_swarm_git_summary(
+                    &repo,
+                    &commdir,
+                    &branch_outcomes,
+                    args.log_file.as_deref(),
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                let fallbacks = [(inst.name.as_str(), None)];
+                let branch_outcomes = git_guard.finalize(&fallbacks);
+                if branch_outcomes.iter().any(|b| b.kept) {
+                    print_swarm_git_summary(
+                        &repo,
+                        &commdir,
+                        &branch_outcomes,
+                        args.log_file.as_deref(),
+                    );
+                }
+                return Err(err);
+            }
         }
-
-        return finalize_agent_changes(
-            &ctx.cwd,
-            &commdir,
-            &result.final_worktree,
-            result.head_moved,
-            &result.commit_message,
-            args.log_file.as_deref(),
-            is_interactive,
-            args.no_prompt,
-        );
     }
 
     let _ = writeln!(
         log_writer,
-        "[ai agent] Starting agent composition ({} instances: {})",
+        "[ai swarm] Starting swarm ({} agents: {})",
         instances.len(),
         all_names.join(", ")
     );
     let _ = writeln!(
         log_writer,
-        "[ai agent]   comms log directory: {}",
+        "[ai swarm]   git repository: {} (base: {})",
+        repo.repo_root.display(),
+        repo.base_head_short
+    );
+    if repo.initially_dirty {
+        let _ = writeln!(
+            log_writer,
+            "[ai swarm]   note: host working tree has uncommitted changes; agent worktrees branched from HEAD ({})",
+            repo.base_head_short
+        );
+    }
+    for ws in &git_guard.plan().workspaces {
+        if let Some(branch) = &ws.branch {
+            let _ = writeln!(
+                log_writer,
+                "[ai swarm]   agent '{}' branch: {}",
+                ws.agent_name, branch
+            );
+        } else {
+            let _ = writeln!(
+                log_writer,
+                "[ai swarm]   agent '{}' [read-only]",
+                ws.agent_name
+            );
+        }
+    }
+    let _ = writeln!(
+        log_writer,
+        "[ai swarm]   comms log directory: {}",
         commdir.display()
     );
     let _ = log_writer.flush();
@@ -536,6 +769,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         &config,
         &instances,
         &comms_socket_dir,
+        Some(git_guard.plan()),
         &base_overrides,
         &ctx,
         &inspector,
@@ -544,13 +778,19 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     );
     drop(comms_guard);
 
+    let fallback_pairs: Vec<(&str, Option<&str>)> = outcomes
+        .iter()
+        .map(|o| {
+            let msg = o.result.as_ref().ok().map(|r| r.commit_message.as_str());
+            (o.instance.name.as_str(), msg)
+        })
+        .collect();
+    let branch_outcomes = git_guard.finalize(&fallback_pairs);
+
     let mut failures = Vec::new();
-    let mut head_moved = false;
-    let mut primary_commit_message: Option<String> = None;
-    let mut fallback_commit_message: Option<String> = None;
 
     println!(
-        "\n=== Agent Composition Summary ({} instances) ===",
+        "\n=== Swarm Summary ({} agents) ===",
         outcomes.len()
     );
     for outcome in &outcomes {
@@ -573,16 +813,6 @@ fn run_agent(args: AgentArgs) -> Result<()> {
                 if !res.summary.is_empty() {
                     println!("  Summary:\n{}", indent_block(&res.summary, "    "));
                 }
-                if res.head_moved {
-                    head_moved = true;
-                }
-                if !res.commit_message.trim().is_empty() {
-                    if !outcome.instance.readonly && primary_commit_message.is_none() {
-                        primary_commit_message = Some(res.commit_message.clone());
-                    } else if fallback_commit_message.is_none() {
-                        fallback_commit_message = Some(res.commit_message.clone());
-                    }
-                }
             }
             Err(err) => {
                 println!("\n- '{}' FAILED: {err}", outcome.instance.name);
@@ -591,31 +821,78 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         }
     }
 
+    print_swarm_git_summary(
+        &repo,
+        &commdir,
+        &branch_outcomes,
+        args.log_file.as_deref(),
+    );
+
     if !failures.is_empty() {
         bail!(
-            "{} of {} agents failed ({}). Any partial changes remain in the working tree; comms logs are in '{}'.",
+            "{} of {} agents failed ({}). Any committed agent branches remain in '{}'; comms logs are in '{}'.",
             failures.len(),
             outcomes.len(),
             failures.join("; "),
+            repo.repo_root.display(),
             commdir.display()
         );
     }
 
-    let final_worktree = inspector.snapshot(&ctx.cwd);
-    let commit_message = primary_commit_message
-        .or(fallback_commit_message)
-        .unwrap_or_else(|| "Apply changes from agent composition".to_string());
+    Ok(())
+}
 
-    finalize_agent_changes(
-        &ctx.cwd,
-        &commdir,
-        &final_worktree,
-        head_moved,
-        &commit_message,
-        args.log_file.as_deref(),
-        is_interactive,
-        args.no_prompt,
-    )
+fn print_swarm_git_summary(
+    repo: &GitRepoInfo,
+    commdir: &Path,
+    branch_outcomes: &[SwarmBranchOutcome],
+    log_file: Option<&Path>,
+) {
+    let repo_esc = shell_escape(&repo.repo_root.to_string_lossy());
+    let kept: Vec<&SwarmBranchOutcome> = branch_outcomes.iter().filter(|b| b.kept).collect();
+
+    println!("\n=== Swarm Git Branches (base: {}) ===", repo.base_head_short);
+    if kept.is_empty() {
+        println!("(no new commits were produced by any agent)");
+    } else {
+        for b in &kept {
+            let commit_label = if b.commit_count == 1 {
+                "commit"
+            } else {
+                "commits"
+            };
+            let auto_note = if b.auto_committed_worktree {
+                " (included auto-committed worktree edits)"
+            } else {
+                ""
+            };
+            println!(
+                "\n- '{}': branch '{}' ({} {}){}",
+                b.agent_name, b.branch, b.commit_count, commit_label, auto_note
+            );
+            if !b.commits_oneline.is_empty() {
+                println!("{}", indent_block(&b.commits_oneline, "    "));
+            }
+            if !b.diff_stat.is_empty() {
+                println!("\n{}", indent_block(&b.diff_stat, "    "));
+            }
+            let branch_esc = shell_escape(&b.branch);
+            println!(
+                "  Review: git -C {repo_esc} diff {}..{branch_esc}",
+                repo.base_head_short
+            );
+            println!("  Merge:  git -C {repo_esc} merge {branch_esc}");
+        }
+    }
+
+    for b in branch_outcomes.iter().filter(|b| !b.kept) {
+        println!("\n- '{}': no commits (temporary branch removed)", b.agent_name);
+    }
+
+    println!("\nComms log directory: {}", commdir.display());
+    if let Some(log_path) = log_file {
+        println!("Saved activity log to: {}", log_path.display());
+    }
 }
 
 fn indent_block(text: &str, prefix: &str) -> String {
@@ -628,8 +905,7 @@ fn indent_block(text: &str, prefix: &str) -> String {
 #[allow(clippy::too_many_arguments)]
 fn finalize_agent_changes(
     cwd: &Path,
-    commdir: &Path,
-    final_worktree: &ai::agent::git::WorktreeSnapshot,
+    final_worktree: &ai::swarm::git::WorktreeSnapshot,
     head_moved: bool,
     commit_message: &str,
     log_file: Option<&Path>,
@@ -668,7 +944,6 @@ fn finalize_agent_changes(
         None => None,
     };
 
-    println!("Comms log directory: {}", commdir.display());
     if let Some(log_path) = log_file {
         println!("Saved activity log to: {}", log_path.display());
     }
@@ -742,6 +1017,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         docker_image: None,
         workdir_access: Some(WorkdirAccess::ReadOnly),
         comms_socket_dir: None,
+        extra_mounts: Vec::new(),
         extra_copies: staged_creds
             .as_ref()
             .map(|c| c.seed_copies())
@@ -947,8 +1223,9 @@ fn main() -> Result<()> {
         Commands::Build(args) => run_image_build(args.ubuntu.as_deref(), false, args.dry_run),
         Commands::Rebuild(args) => run_image_build(args.ubuntu.as_deref(), true, args.dry_run),
         Commands::Isolate(args) => run_isolate(args),
-        Commands::Project(args) => run_project(args),
         Commands::Agent(args) => run_agent(args),
+        Commands::Project(args) => run_project(args),
+        Commands::Swarm(args) => run_swarm(args),
         Commands::Review(args) => run_review(args),
     }
 }
@@ -1109,26 +1386,19 @@ mod tests {
     }
 
     #[test]
-    fn parses_agent_project_optional_command_and_optional_prompt() {
-        let cli = Cli::try_parse_from(["ai", "agent", "project.yaml"]).unwrap();
+    fn parses_agent_dir_prompt_and_options() {
+        let cli = Cli::try_parse_from(["ai", "agent", ".", "fix", "the", "bug"]).unwrap();
         let Commands::Agent(agent) = cli.command else {
             panic!("expected agent subcommand");
         };
-        assert_eq!(agent.project, PathBuf::from("project.yaml"));
-        assert!(agent.command.is_none());
-        assert!(agent.prompt.is_empty());
-        assert!(agent.name.is_none());
+        assert_eq!(agent.dir, PathBuf::from("."));
+        assert_eq!(agent.command, DEFAULT_AGENT_COMMAND);
+        assert_eq!(agent.prompt, vec!["fix", "the", "bug"]);
         assert_eq!(agent.max_iterations, DEFAULT_MAX_ITERATIONS);
         assert!(!agent.dry_run);
         assert!(!agent.no_prompt);
-
-        let cli = Cli::try_parse_from(["ai", "agent", "project.yaml", "agy"]).unwrap();
-        let Commands::Agent(agent) = cli.command else {
-            panic!("expected agent subcommand");
-        };
-        assert_eq!(agent.project, PathBuf::from("project.yaml"));
-        assert_eq!(agent.command.as_deref(), Some("agy"));
-        assert!(agent.prompt.is_empty());
+        assert!(!agent.readonly);
+        assert!(agent.log_file.is_none());
 
         let cli = Cli::try_parse_from([
             "ai",
@@ -1137,10 +1407,68 @@ mod tests {
             "--backend",
             "bwrap",
             "--max-iterations",
+            "3",
+            "--no-prompt",
+            "--readonly",
+            "--command",
+            "agy",
+            "--log-file",
+            "/tmp/agent.log",
+            "/tmp/repo",
+            "inspect",
+            "tests",
+        ])
+        .unwrap();
+        let Commands::Agent(agent) = cli.command else {
+            panic!("expected agent subcommand");
+        };
+        assert!(agent.dry_run);
+        assert!(agent.no_prompt);
+        assert!(agent.readonly);
+        assert_eq!(agent.backend, Some(BackendKind::Bwrap));
+        assert_eq!(agent.max_iterations, 3);
+        assert_eq!(agent.command, "agy");
+        assert_eq!(agent.log_file, Some(PathBuf::from("/tmp/agent.log")));
+        assert_eq!(agent.dir, PathBuf::from("/tmp/repo"));
+        assert_eq!(agent.prompt, vec!["inspect", "tests"]);
+
+        assert!(Cli::try_parse_from(["ai", "agent"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "agent", "."]).is_err());
+    }
+
+    #[test]
+    fn parses_swarm_project_optional_command_and_optional_prompt() {
+        let cli = Cli::try_parse_from(["ai", "swarm", "project.yaml"]).unwrap();
+        let Commands::Swarm(swarm) = cli.command else {
+            panic!("expected swarm subcommand");
+        };
+        assert_eq!(swarm.project, PathBuf::from("project.yaml"));
+        assert!(swarm.command.is_none());
+        assert!(swarm.prompt.is_empty());
+        assert!(swarm.name.is_none());
+        assert_eq!(swarm.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert!(!swarm.dry_run);
+        assert!(!swarm.no_prompt);
+
+        let cli = Cli::try_parse_from(["ai", "swarm", "project.yaml", "agy"]).unwrap();
+        let Commands::Swarm(swarm) = cli.command else {
+            panic!("expected swarm subcommand");
+        };
+        assert_eq!(swarm.project, PathBuf::from("project.yaml"));
+        assert_eq!(swarm.command.as_deref(), Some("agy"));
+        assert!(swarm.prompt.is_empty());
+
+        let cli = Cli::try_parse_from([
+            "ai",
+            "swarm",
+            "--dry-run",
+            "--backend",
+            "bwrap",
+            "--max-iterations",
             "4",
             "--no-prompt",
             "--log-file",
-            "/tmp/agent.log",
+            "/tmp/swarm.log",
             "--name",
             "worker_a",
             "my-proj.yaml",
@@ -1150,29 +1478,29 @@ mod tests {
             "bug",
         ])
         .unwrap();
-        let Commands::Agent(agent) = cli.command else {
-            panic!("expected agent subcommand");
+        let Commands::Swarm(swarm) = cli.command else {
+            panic!("expected swarm subcommand");
         };
-        assert!(agent.dry_run);
-        assert!(agent.no_prompt);
-        assert_eq!(agent.log_file, Some(PathBuf::from("/tmp/agent.log")));
-        assert_eq!(agent.backend, Some(BackendKind::Bwrap));
-        assert_eq!(agent.max_iterations, 4);
-        assert_eq!(agent.name.as_deref(), Some("worker_a"));
-        assert_eq!(agent.project, PathBuf::from("my-proj.yaml"));
-        assert_eq!(agent.command.as_deref(), Some("agy"));
-        assert_eq!(agent.prompt, vec!["fix", "the", "bug"]);
+        assert!(swarm.dry_run);
+        assert!(swarm.no_prompt);
+        assert_eq!(swarm.log_file, Some(PathBuf::from("/tmp/swarm.log")));
+        assert_eq!(swarm.backend, Some(BackendKind::Bwrap));
+        assert_eq!(swarm.max_iterations, 4);
+        assert_eq!(swarm.name.as_deref(), Some("worker_a"));
+        assert_eq!(swarm.project, PathBuf::from("my-proj.yaml"));
+        assert_eq!(swarm.command.as_deref(), Some("agy"));
+        assert_eq!(swarm.prompt, vec!["fix", "the", "bug"]);
 
-        // `--ubuntu` is no longer an agent option (it moved to `build` / `rebuild`).
+        // `--ubuntu` is no longer a swarm option (it moved to `build` / `rebuild`).
         assert!(
-            Cli::try_parse_from(["ai", "agent", "--ubuntu", "24.04", "project.yaml", "agy"])
+            Cli::try_parse_from(["ai", "swarm", "--ubuntu", "24.04", "project.yaml", "agy"])
                 .is_err()
         );
     }
 
     #[test]
-    fn agent_requires_project() {
-        assert!(Cli::try_parse_from(["ai", "agent"]).is_err());
+    fn swarm_requires_project() {
+        assert!(Cli::try_parse_from(["ai", "swarm"]).is_err());
     }
 
     #[test]
@@ -1193,6 +1521,8 @@ mod tests {
         assert_eq!(err_proj_new_h.kind(), ErrorKind::DisplayHelp);
         let err_agent_h = Cli::try_parse_from(["ai", "agent", "--help"]).unwrap_err();
         assert_eq!(err_agent_h.kind(), ErrorKind::DisplayHelp);
+        let err_swarm_h = Cli::try_parse_from(["ai", "swarm", "--help"]).unwrap_err();
+        assert_eq!(err_swarm_h.kind(), ErrorKind::DisplayHelp);
         let err_review_h = Cli::try_parse_from(["ai", "review", "--help"]).unwrap_err();
         assert_eq!(err_review_h.kind(), ErrorKind::DisplayHelp);
     }

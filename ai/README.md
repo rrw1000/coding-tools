@@ -1,6 +1,6 @@
 # ai
 
-CLI toolkit for AI workflows, including running configured CLI commands inside an isolated container (`ai isolate`), running an autonomous coding agent loop (`ai agent`), and running isolated read-only code reviews (`ai review`).
+CLI toolkit for AI workflows, including running configured CLI commands inside an isolated container (`ai isolate`), running a single autonomous coding agent in a directory (`ai agent`), running an autonomous coding agent swarm (`ai swarm`), and running isolated read-only code reviews (`ai review`).
 
 ## Build
 
@@ -12,7 +12,7 @@ The compiled binary is at `target/release/ai`.
 
 ## `ai build` and `ai rebuild`
 
-Before running `ai isolate` or `ai agent` with the default Docker backend, build the local `isolate` Docker image:
+Before running `ai isolate`, `ai agent`, `ai swarm`, or `ai review` with the default Docker backend, build the local `isolate` Docker image:
 
 ```bash
 ai build
@@ -24,7 +24,7 @@ ai rebuild --ubuntu 26.04
 
 - `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains, the `/usr/local/sbin/isolate-net-init` firewall helper, and the inter-agent communication server (`/usr/local/sbin/isolate-comms-server`) + CLI (`/usr/local/bin/comms`) pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
 - `ai rebuild` forcibly rebuilds the `isolate` image from scratch (`docker build --no-cache --pull -t isolate -`), pulling the latest Ubuntu base image and installing fresh toolchains.
-- If `ai isolate`, `ai agent`, or `ai review` is run with the Docker backend before the `isolate` image exists (or if an older `isolate` image lacks local-network isolation or the communication server), it exits with an error advising you to run `ai build` or `ai rebuild`. If a configured non-`isolate` image lacks `/usr/local/sbin/isolate-net-init` (for example, from an older `~/.config/ai/isolate.yaml`), it exits with an error suggesting you delete the old config file and try again (without deleting it automatically).
+- If `ai isolate`, `ai agent`, `ai swarm`, or `ai review` is run with the Docker backend before the `isolate` image exists (or if an older `isolate` image lacks local-network isolation or the communication server), it exits with an error advising you to run `ai build` or `ai rebuild`. If a configured non-`isolate` image lacks `/usr/local/sbin/isolate-net-init` (for example, from an older `~/.config/ai/isolate.yaml`), it exits with an error suggesting you delete the old config file and try again (without deleting it automatically).
 
 ## `ai isolate`
 
@@ -115,12 +115,38 @@ ai isolate --backend bwrap --dry-run . agy
 Notes:
 - Arguments after `<COMMAND>` are passed verbatim to `<COMMAND>` (including `--help` and `--version`).
 - By default (`docker.block_local_network: true`), containers run `/usr/local/sbin/isolate-net-init` inside the container's network namespace to block outbound connections to the host machine and all local/private/link-local/CGNAT/multicast networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`, Docker bridge subnets/gateways, and any public IPs assigned directly to the host) while allowing public internet access and using public DNS (`1.1.1.1`, `8.8.8.8`), then drop all privileges and capabilities via `setpriv` before `exec`ing `<COMMAND>`. If firewall setup fails, container startup fails closed.
-- When running `agy` (via `ai isolate`, `ai agent`, or `ai review`), the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config/credentials (`~/.gemini/config`, `~/.gemini/antigravity-cli`, `~/.config/antigravity`, `~/.config/gcloud/application_default_credentials.json`, plus `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `AGY_ADC_AUTH` / `GOOGLE_APPLICATION_CREDENTIALS`) are staged read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly. If the host stores `agy`'s OAuth token in the Linux Secret Service keyring (GNOME Keyring / KWallet) rather than on disk, `ai` automatically extracts it on the host into a temporary `0600` file under `$XDG_RUNTIME_DIR` (cleaned up on exit) and copies it into the container's `~/.gemini/antigravity-cli/` at startup.
+- When running `agy` (via `ai isolate`, `ai agent`, `ai swarm`, or `ai review`), the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config/credentials (`~/.gemini/config`, `~/.gemini/antigravity-cli`, `~/.config/antigravity`, `~/.config/gcloud/application_default_credentials.json`, plus `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `AGY_ADC_AUTH` / `GOOGLE_APPLICATION_CREDENTIALS`) are staged read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly. If the host stores `agy`'s OAuth token in the Linux Secret Service keyring (GNOME Keyring / KWallet) rather than on disk, `ai` automatically extracts it on the host into a temporary `0600` file under `$XDG_RUNTIME_DIR` (cleaned up on exit) and copies it into the container's `~/.gemini/antigravity-cli/` at startup.
 - On Ubuntu 24.04+, `bwrap` may fail if `kernel.apparmor_restrict_unprivileged_userns=1` is active; `docker` is the default backend for this reason.
+
+## `ai agent`
+
+Runs a single AI coding agent autonomously inside an isolated container directly against a target directory, without needing a project YAML file or communication server.
+
+Currently only `agy` is supported as an agent command (the default; passing `--command bash` or another command exits with an error).
+
+### Usage
+
+```bash
+ai agent [OPTIONS] <DIR> <PROMPT...>
+ai agent . "Add unit tests for the parser"
+ai agent /path/to/repo fix the login bug
+ai agent --command agy --max-iterations 5 . "Refactor error handling"
+ai agent --readonly . "Audit error handling and summarize findings"
+ai agent --dry-run . "Add unit tests"
+ai agent --no-prompt --log-file /tmp/agent.log . "Add unit tests"
+ai agent --backend bwrap . "Add unit tests"
+```
+
+### How it works
+
+1. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config/credential copies, `<DIR>` mount, `--readonly`, `--backend`, `--config`).
+2. Runs `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and prior summaries into each iteration.
+3. Streams a live per-iteration activity log prefixed with `[ai agent]` to `stderr` (and optionally `--log-file <PATH>`).
+4. Displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<DIR>`.
 
 ## `ai project new`
 
-Creates a default project YAML file defining `name`, `cwd`, `commdir`, `prompt`, and an `agents` composition stanza for use with `ai agent` and `ai review`:
+Creates a default project YAML file defining `name`, `cwd`, `commdir`, `prompt`, and an `agents` composition stanza for use with `ai swarm` and `ai review`:
 
 ```bash
 ai project new <FILENAME>
@@ -134,7 +160,7 @@ Example generated `project.yaml`:
 
 ```yaml
 # AI project configuration
-# Run with: ai agent <this-file>   or   ai review <this-file>
+# Run with: ai swarm <this-file>   or   ai review <this-file>
 
 name: my-project
 cwd: .
@@ -170,40 +196,41 @@ agents:
 - Omitting `agents:` (or setting `agents: []`) runs a single agent using the top-level `name` and `prompt`.
 - `ai project new` refuses to overwrite an existing file unless `--force` is passed.
 
-## `ai agent`
+## `ai swarm`
 
-Runs one or more AI coding agents autonomously inside isolated containers built from `~/.config/ai/isolate.yaml` for the project's `cwd`, routing all inter-agent messages through a dedicated containerized communication server that logs every message to `commdir`.
+Runs a swarm of one or more AI coding agents autonomously inside isolated containers built from `~/.config/ai/isolate.yaml` for the project's `cwd`, coordinating code changes via per-agent git worktrees/branches (sharing the repository's `.git` object store) and routing inter-agent messages through a dedicated containerized communication server that logs every message to `commdir`.
 
-Currently only `agy` is supported as an agent command (using `bash` or other commands exits with an error).
+`cwd` **must** be inside a git repository with at least one commit; `ai swarm` exits with an error if it is not. Currently only `agy` is supported as an agent command (using `bash` or other commands exits with an error).
 
 ### Usage
 
 ```bash
-ai agent <PROJECT> [COMMAND] [PROMPT...]
-ai agent project.yaml
-ai agent project.yaml agy
-ai agent project.yaml agy "Override shared project prompt on the command line"
-ai agent --name coder-2 solo-project.yaml
-ai agent --max-iterations 5 project.yaml
-ai agent --dry-run project.yaml
-ai agent --no-prompt project.yaml
-ai agent --log-file /tmp/agent.log project.yaml
-ai agent --backend bwrap project.yaml
+ai swarm <PROJECT> [COMMAND] [PROMPT...]
+ai swarm project.yaml
+ai swarm project.yaml agy
+ai swarm project.yaml agy "Override shared project prompt on the command line"
+ai swarm --name coder-2 solo-project.yaml
+ai swarm --max-iterations 5 project.yaml
+ai swarm --dry-run project.yaml
+ai swarm --no-prompt project.yaml
+ai swarm --log-file /tmp/swarm.log project.yaml
+ai swarm --backend bwrap project.yaml
 ```
 
 ### How it works
 
 1. Loads `cwd`, `commdir`, `prompt` (overridable with trailing `[PROMPT...]`), and the `agents:` composition stanza from `<PROJECT>` (falling back to single-agent mode if `agents:` is empty).
-2. Starts a dedicated, network-isolated (`--network none` / `--unshare-net`) communication server container (`/usr/local/sbin/isolate-comms-server`) that mounts `commdir` read-write at `/comms` and listens on a private Unix domain socket (`/run/isolate-comms/comms.sock`).
-3. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config/credential copies, `cwd` mount, `--backend`, `--config`). Agent containers mount **only** `/run/isolate-comms` (never `commdir` directly), so all inter-agent communication flows through the comms server, is echoed live to the console (`stderr` and `--log-file` if set), and is automatically logged to `commdir` as `<date>_<time>_<agent_name>.txt`.
-4. Tells each agent its name, its teammates, and how to use the built-in `comms` CLI (`comms announce`, `comms send [--to <agent>] [--reply-to <id>]`, `comms list`, `comms who`).
-5. Runs all expanded agent instances concurrently (applying read-only `cwd` mounts for `readonly: true` roles), invoking `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) up to `max_iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and prior summaries into each iteration.
-6. Streams a live per-iteration activity log to `stderr` (and optionally `--log-file <PATH>`), prefixed with `[ai agent:<name>]` for multi-agent compositions.
-7. Stops the communication server cleanly once all agents finish, displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `cwd`.
+2. Validates that `cwd` is inside a git repository with at least one commit (exiting with an error otherwise) and creates an isolated temporary git worktree + branch (`swarm/<run-id>/<agent-name>`) branched from `HEAD` for each writable agent while mounting the repository read-only for `readonly: true` agents.
+3. Starts a dedicated, network-isolated (`--network none` / `--unshare-net`) communication server container (`/usr/local/sbin/isolate-comms-server`) that mounts `commdir` read-write at `/comms` and listens on a private Unix domain socket (`/run/isolate-comms/comms.sock`).
+4. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config/credential copies, `--backend`, `--config`). Writable agents mount their isolated worktree plus the shared `.git` directory so commits made on one agent's branch are immediately visible to teammates via `git log`, `git diff`, `git cherry-pick`, and `git merge`. Agent containers mount **only** `/run/isolate-comms` (never `commdir` directly), so all inter-agent communication flows through the comms server, is echoed live to the console (`stderr` and `--log-file` if set), and is automatically logged to `commdir` as `<date>_<time>_<agent_name>.txt`.
+5. Tells each agent its name, its branch, its teammates' branches, and how to coordinate via `git` and the built-in `comms` CLI (`comms announce`, `comms send [--to <agent>] [--reply-to <id>]`, `comms list`, `comms who`).
+6. Runs all expanded agent instances concurrently, invoking `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) up to `max_iterations` (default: 10), feeding host-side worktree `git status` / `git diff --stat` and prior summaries into each iteration.
+7. Streams a live per-iteration activity log to `stderr` (and optionally `--log-file <PATH>`), prefixed with `[ai swarm:<name>]` for multi-agent swarms.
+8. Stops the communication server cleanly once all agents finish, auto-commits any leftover uncommitted edits in writable worktrees onto their branches, removes the temporary worktrees (pruning empty branches with no commits), and prints a summary of kept agent branches with ready-to-run `git diff` and `git merge` commands.
 
 ## `ai review`
 
-Invokes the `agy` agent inside the same isolated container infrastructure used by `ai agent` to perform a code review for **style, logic, and security** issues, with the project's `cwd` mounted **read-only** so the reviewer cannot modify your working tree and connected to the containerized communication server so all reviewer messages are logged to `commdir`.
+Invokes the `agy` agent inside the same isolated container infrastructure used by `ai swarm` to perform a code review for **style, logic, and security** issues, with the project's `cwd` mounted **read-only** so the reviewer cannot modify your working tree and connected to the containerized communication server so all reviewer messages are logged to `commdir`.
 
 ### Usage
 

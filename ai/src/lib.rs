@@ -1,4 +1,4 @@
-pub mod agent;
+pub mod swarm;
 pub mod comms;
 pub mod isolate;
 pub mod project;

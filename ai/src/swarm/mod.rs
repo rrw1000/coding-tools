@@ -1,6 +1,8 @@
 pub mod git;
 
-use crate::agent::git::{WorktreeInspector, WorktreeSnapshot};
+use crate::swarm::git::{
+    SwarmGitContext, SwarmGitPlan, WorktreeInspector, WorktreeSnapshot,
+};
 use crate::isolate::config::{Config, WorkdirAccess};
 use crate::isolate::runner::{
     build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
@@ -21,14 +23,14 @@ const MAX_CONTEXT_SECTION_BYTES: usize = 4096;
 const STATUS_OPEN_TAG: &str = "<ai_agent_status>";
 const STATUS_CLOSE_TAG: &str = "</ai_agent_status>";
 
-/// Validates that `cmd_name` is supported by `ai agent`.
+/// Validates that `cmd_name` is supported by `ai agent` and `ai swarm`.
 ///
 /// Currently only `agy` is supported; `bash` and other commands are rejected explicitly.
 pub fn validate_agent_command(cmd_name: &str) -> Result<()> {
     match cmd_name {
         "agy" => Ok(()),
         "bash" => bail!(
-            "command 'bash' is not supported by 'ai agent' (only 'agy' is currently supported)"
+            "command 'bash' is not supported by 'ai agent' or 'ai swarm' (only 'agy' is currently supported)"
         ),
         other => bail!(
             "unsupported agent command '{}': only 'agy' is currently supported",
@@ -62,8 +64,10 @@ pub fn validate_agent_name(name: &str) -> Result<()> {
 pub fn validate_agent_options(opts: &AgentOptions) -> Result<()> {
     validate_agent_command(&opts.command)?;
     validate_agent_name(&opts.name)?;
-    if opts.comms_socket_dir.as_os_str().is_empty() {
-        bail!("comms_socket_dir cannot be empty");
+    if let Some(dir) = &opts.comms_socket_dir {
+        if dir.as_os_str().is_empty() {
+            bail!("comms_socket_dir cannot be empty");
+        }
     }
     if opts.prompt.trim().is_empty() {
         bail!("PROMPT cannot be empty");
@@ -99,6 +103,53 @@ pub fn render_comms_prompt_section(agent_name: &str, teammates: &[String]) -> St
     out
 }
 
+/// Renders the git coordination prompt section for agents participating in an `ai swarm`.
+pub fn render_git_coordination_prompt_section(gc: &SwarmGitContext) -> String {
+    let mut out = String::from("## Git Coordination\n");
+    if let Some(branch) = &gc.branch {
+        out.push_str(&format!(
+            "- You are working in an isolated git worktree checked out on branch `{branch}` (branched from `{}`).\n\
+             - All agents in this swarm share the same git object store (`.git`), so commits you make on `{branch}` are immediately visible to teammates.\n",
+            gc.base_commit_short
+        ));
+    } else {
+        out.push_str(&format!(
+            "- You are running in read-only mode on the shared git repository (base commit `{}`).\n",
+            gc.base_commit_short
+        ));
+    }
+
+    if !gc.teammate_branches.is_empty() {
+        let formatted: Vec<String> = gc
+            .teammate_branches
+            .iter()
+            .map(|(name, br)| format!("`{name}` -> `{br}`"))
+            .collect();
+        out.push_str(&format!(
+            "- Writable teammate branches: {}.\n",
+            formatted.join(", ")
+        ));
+    }
+
+    if let Some(branch) = &gc.branch {
+        out.push_str(&format!(
+            "- Commit logical, verified units of work directly onto `{branch}` (`git add ... && git commit -m \"...\"`).\n\
+             - Do NOT run `git push`, rewrite other agents' branches, or switch away from `{branch}`.\n\
+             - To inspect or integrate teammate work, use `git log {base}..<branch>`, `git diff {base}..<branch>`, `git cherry-pick <sha>`, or `git merge <branch>`.\n\
+             - Coordinate commits, branch updates, and merge/review handoffs with teammates via `comms`.\n\n",
+            base = gc.base_commit_short
+        ));
+    } else {
+        out.push_str(&format!(
+            "- Inspect teammate commits and diffs using `git log {base}..<branch>`, `git diff {base}..<branch>`, and `git show <sha>`.\n\
+             - Share review findings and concrete commit/file feedback via `comms`.\n\n",
+            base = gc.base_commit_short
+        ));
+    }
+
+    out
+}
+
 /// Builds the command-specific non-interactive CLI arguments for an agent iteration.
 pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<String>> {
     validate_agent_command(cmd_name)?;
@@ -111,31 +162,60 @@ pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<Stri
     ])
 }
 
-/// Configuration for an autonomous `ai agent` run.
+/// Configuration for an autonomous `ai agent` or `ai swarm` run.
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
     pub command: String,
     pub name: String,
-    /// Host socket directory mounted at `/run/isolate-comms` for the comms server socket.
-    pub comms_socket_dir: PathBuf,
-    /// Optional peer agent names running concurrently in the same project composition.
+    /// Optional host socket directory mounted at `/run/isolate-comms` for the comms server socket.
+    /// When `None`, the agent runs standalone without inter-agent communication.
+    pub comms_socket_dir: Option<PathBuf>,
+    /// Optional peer agent names running concurrently in the same swarm.
     pub teammates: Vec<String>,
+    /// Optional git branch/coordination context when running inside a git-coordinated `ai swarm`.
+    pub git_coord: Option<SwarmGitContext>,
     pub prompt: String,
     pub max_iterations: usize,
     pub overrides: InvocationOverrides,
 }
 
-/// Returns `InvocationOverrides` wired to the comms server socket and `ISOLATE_AGENT_NAME`.
+/// Returns `InvocationOverrides` wired to the comms server socket, `ISOLATE_AGENT_NAME`,
+/// and git author/branch environment variables when applicable.
 pub fn effective_agent_overrides(opts: &AgentOptions) -> InvocationOverrides {
     let mut effective = opts.overrides.clone();
-    effective.comms_socket_dir = Some(opts.comms_socket_dir.clone());
-    effective.extra_env.insert(
-        "ISOLATE_COMMS_SOCKET".to_string(),
-        COMMS_SOCKET_CONTAINER_PATH.to_string(),
-    );
-    effective
-        .extra_env
-        .insert("ISOLATE_AGENT_NAME".to_string(), opts.name.clone());
+    if let Some(sock_dir) = &opts.comms_socket_dir {
+        effective.comms_socket_dir = Some(sock_dir.clone());
+        effective.extra_env.insert(
+            "ISOLATE_COMMS_SOCKET".to_string(),
+            COMMS_SOCKET_CONTAINER_PATH.to_string(),
+        );
+        effective
+            .extra_env
+            .insert("ISOLATE_AGENT_NAME".to_string(), opts.name.clone());
+    }
+    if let Some(gc) = &opts.git_coord {
+        effective
+            .extra_env
+            .insert("ISOLATE_SWARM_BASE".to_string(), gc.base_commit.clone());
+        if let Some(branch) = &gc.branch {
+            effective
+                .extra_env
+                .insert("ISOLATE_SWARM_BRANCH".to_string(), branch.clone());
+            let email = format!("{}@swarm.local", opts.name);
+            effective
+                .extra_env
+                .insert("GIT_AUTHOR_NAME".to_string(), opts.name.clone());
+            effective
+                .extra_env
+                .insert("GIT_AUTHOR_EMAIL".to_string(), email.clone());
+            effective
+                .extra_env
+                .insert("GIT_COMMITTER_NAME".to_string(), opts.name.clone());
+            effective
+                .extra_env
+                .insert("GIT_COMMITTER_EMAIL".to_string(), email);
+        }
+    }
     effective
 }
 
@@ -189,12 +269,14 @@ impl Write for SyncPrefixedWriter<'_, '_> {
     }
 }
 
-/// Runs all expanded agent instances concurrently against the shared communication server.
+/// Runs all expanded agent instances concurrently against the shared communication server
+/// (and optional per-agent git worktree/branch coordination plan).
 #[allow(clippy::too_many_arguments)]
 pub fn run_agent_composition_with_log<F>(
     config: &Config,
     instances: &[ResolvedAgentInstance],
     comms_socket_dir: &Path,
+    git_plan: Option<&SwarmGitPlan>,
     base_overrides: &InvocationOverrides,
     ctx: &HostContext,
     inspector: &(dyn WorktreeInspector + Sync),
@@ -219,11 +301,24 @@ where
             if inst.readonly {
                 overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
             }
+            let mut agent_ctx = ctx.clone();
+            let git_coord = if let Some(plan) = git_plan {
+                if let Some(ws) = plan.workspace_for(&inst.name) {
+                    agent_ctx.cwd = ws.workdir.clone();
+                }
+                overrides
+                    .extra_mounts
+                    .extend(plan.extra_mounts_for(&inst.name));
+                Some(plan.git_context_for(&inst.name))
+            } else {
+                None
+            };
             let opts = AgentOptions {
                 command: inst.command.clone(),
                 name: inst.name.clone(),
-                comms_socket_dir: comms_socket_dir.to_path_buf(),
+                comms_socket_dir: Some(comms_socket_dir.to_path_buf()),
                 teammates,
+                git_coord,
                 prompt: inst.prompt.clone(),
                 max_iterations: inst.max_iterations,
                 overrides,
@@ -238,7 +333,7 @@ where
                 let res = run_agent_loop_with_log(
                     config,
                     &opts,
-                    ctx,
+                    &agent_ctx,
                     inspector,
                     &mut writer,
                     |inv, on_line| runner_ref(&agent_name, inv, on_line),
@@ -275,7 +370,7 @@ pub struct IterationRecord {
     pub raw_stdout: String,
 }
 
-/// Final outcome of a completed autonomous `ai agent` run.
+/// Final outcome of a completed autonomous `ai swarm` agent run.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentRunResult {
     pub iterations_run: usize,
@@ -291,7 +386,9 @@ pub struct AgentRunResult {
 #[derive(Debug, Clone)]
 pub struct IterationPromptContext<'a> {
     pub agent_name: &'a str,
+    pub comms_enabled: bool,
     pub teammates: &'a [String],
+    pub git_coord: Option<&'a SwarmGitContext>,
     pub user_prompt: &'a str,
     pub iteration: usize,
     pub max_iterations: usize,
@@ -304,14 +401,36 @@ pub struct IterationPromptContext<'a> {
 /// Renders the autonomous iteration prompt passed to the agent command.
 pub fn build_iteration_prompt(pctx: &IterationPromptContext<'_>) -> String {
     let mut out = String::new();
-    out.push_str(
-        "You are an autonomous coding agent running inside an isolated container.\n\
-         Your goal is to complete the user's task in the current working directory and prepare a \
-         single, clean, cohesive change in the working tree with a git commit message ready for \
-         approval by the user.\n\n",
-    );
+    match pctx.git_coord {
+        Some(gc) if gc.branch.is_some() => {
+            out.push_str(
+                "You are an autonomous coding agent participating in a git-coordinated swarm inside an isolated container.\n\
+                 Your goal is to complete your assigned task in your dedicated git worktree/branch and coordinate with teammates via git and `comms`.\n\n",
+            );
+        }
+        Some(_) => {
+            out.push_str(
+                "You are an autonomous read-only agent participating in a git-coordinated swarm inside an isolated container.\n\
+                 Your goal is to inspect teammate branches via git, complete your review/analysis task, and share findings via `comms`.\n\n",
+            );
+        }
+        None => {
+            out.push_str(
+                "You are an autonomous coding agent running inside an isolated container.\n\
+                 Your goal is to complete the user's task in the current working directory and prepare a \
+                 single, clean, cohesive change in the working tree with a git commit message ready for \
+                 approval by the user.\n\n",
+            );
+        }
+    }
 
-    out.push_str(&render_comms_prompt_section(pctx.agent_name, pctx.teammates));
+    if pctx.comms_enabled {
+        out.push_str(&render_comms_prompt_section(pctx.agent_name, pctx.teammates));
+    }
+
+    if let Some(gc) = pctx.git_coord {
+        out.push_str(&render_git_coordination_prompt_section(gc));
+    }
 
     out.push_str("## Task\n");
     out.push_str(pctx.user_prompt.trim());
@@ -322,15 +441,41 @@ pub fn build_iteration_prompt(pctx: &IterationPromptContext<'_>) -> String {
         pctx.iteration, pctx.max_iterations
     ));
 
-    out.push_str(
-        "## Rules\n\
-         1. Make all required edits directly in the current working tree.\n\
-         2. Keep the result as a single clean, cohesive change (remove temporary/debug files before finishing).\n\
-         3. Do NOT run `git commit`, `git push`, or create branches/tags; leave changes uncommitted in the working tree for the user to review and approve.\n\
-         4. Verify your work (build, tests, or careful inspection) as thoroughly as this environment allows before marking the task done.\n\
-         5. If more work is needed, set `<done>false</done>` and list concrete remaining steps in `<next_steps>` so the next iteration can continue seamlessly.\n\
-         6. Only when you believe the task is fully complete, set `<done>true</done>` and provide a clear git commit message in `<commit_message>` (an imperative subject line, optionally followed by a blank line and concise body).\n\n",
-    );
+    match pctx.git_coord {
+        Some(gc) if gc.branch.is_some() => {
+            let branch = gc.branch.as_deref().unwrap_or("");
+            out.push_str(&format!(
+                "## Rules\n\
+                 1. Make all required edits in your isolated worktree on branch `{branch}`.\n\
+                 2. Keep your commits clean and cohesive (remove temporary/debug files before finishing).\n\
+                 3. Commit your completed work to `{branch}` (`git add ... && git commit -m \"...\"`); do NOT run `git push` or check out another agent's branch.\n\
+                 4. Verify your work (build, tests, or careful inspection) as thoroughly as this environment allows before marking the task done.\n\
+                 5. If more work is needed, set `<done>false</done>` and list concrete remaining steps in `<next_steps>` so the next iteration can continue seamlessly.\n\
+                 6. Only when you believe your task is fully complete, set `<done>true</done>` and provide a concise summary commit message in `<commit_message>`.\n\n"
+            ));
+        }
+        Some(_) => {
+            out.push_str(
+                "## Rules\n\
+                 1. Your repository mount is read-only; do NOT attempt to edit files or create commits.\n\
+                 2. Use `git log`, `git diff`, and `git show` to inspect teammate branches and commits.\n\
+                 3. Share actionable feedback and status updates with teammates via `comms`.\n\
+                 4. If more inspection is needed, set `<done>false</done>` and list concrete remaining steps in `<next_steps>`.\n\
+                 5. When your role is complete, set `<done>true</done>` and provide a concise summary line in `<commit_message>`.\n\n",
+            );
+        }
+        None => {
+            out.push_str(
+                "## Rules\n\
+                 1. Make all required edits directly in the current working tree.\n\
+                 2. Keep the result as a single clean, cohesive change (remove temporary/debug files before finishing).\n\
+                 3. Do NOT run `git commit`, `git push`, or create branches/tags; leave changes uncommitted in the working tree for the user to review and approve.\n\
+                 4. Verify your work (build, tests, or careful inspection) as thoroughly as this environment allows before marking the task done.\n\
+                 5. If more work is needed, set `<done>false</done>` and list concrete remaining steps in `<next_steps>` so the next iteration can continue seamlessly.\n\
+                 6. Only when you believe the task is fully complete, set `<done>true</done>` and provide a clear git commit message in `<commit_message>` (an imperative subject line, optionally followed by a blank line and concise body).\n\n",
+            );
+        }
+    }
 
     if pctx.iteration > 1 {
         out.push_str("## Context From Previous Iteration\n");
@@ -519,7 +664,9 @@ pub fn build_first_invocation(
     let worktree = inspector.snapshot(&container_ctx.cwd);
     let prompt = build_iteration_prompt(&IterationPromptContext {
         agent_name: &opts.name,
+        comms_enabled: opts.comms_socket_dir.is_some(),
         teammates: &opts.teammates,
+        git_coord: opts.git_coord.as_ref(),
         user_prompt: &opts.prompt,
         iteration: 1,
         max_iterations: opts.max_iterations,
@@ -589,15 +736,25 @@ where
     let initial_head = current_worktree.head.clone();
     let initially_dirty = current_worktree.has_changes();
     let overrides = effective_agent_overrides(opts);
-    let log_prefix = if opts.teammates.is_empty() {
+    let comms_enabled = opts.comms_socket_dir.is_some();
+    let log_prefix = if !comms_enabled {
         "[ai agent]".to_string()
+    } else if opts.teammates.is_empty() {
+        "[ai swarm]".to_string()
     } else {
-        format!("[ai agent:{}]", opts.name)
+        format!("[ai swarm:{}]", opts.name)
     };
 
     let _ = writeln!(log, "{log_prefix} Starting autonomous run");
     let _ = writeln!(log, "{log_prefix}   workdir: {}", container_ctx.cwd.display());
-    let _ = writeln!(log, "{log_prefix}   name: {}", opts.name);
+    if comms_enabled {
+        let _ = writeln!(log, "{log_prefix}   name: {}", opts.name);
+    }
+    if let Some(gc) = &opts.git_coord {
+        if let Some(branch) = &gc.branch {
+            let _ = writeln!(log, "{log_prefix}   branch: {branch}");
+        }
+    }
     if !opts.teammates.is_empty() {
         let _ = writeln!(
             log,
@@ -628,7 +785,9 @@ where
     for iteration in 1..=opts.max_iterations {
         let iter_prompt = build_iteration_prompt(&IterationPromptContext {
             agent_name: &opts.name,
+            comms_enabled,
             teammates: &opts.teammates,
+            git_coord: opts.git_coord.as_ref(),
             user_prompt: &opts.prompt,
             iteration,
             max_iterations: opts.max_iterations,

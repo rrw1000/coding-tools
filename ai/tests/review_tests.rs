@@ -1,5 +1,5 @@
-use ai::agent::build_agent_command_args;
-use ai::agent::git::{GitReviewInspector, ReviewContextInspector, ReviewGitContext, ReviewScope};
+use ai::swarm::build_agent_command_args;
+use ai::swarm::git::{GitReviewInspector, ReviewContextInspector, ReviewGitContext, ReviewScope};
 use ai::isolate::config::{
     default_config_path, BackendKind, Config, WorkdirAccess, DEFAULT_CONFIG_YAML,
 };

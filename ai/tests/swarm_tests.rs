@@ -1,8 +1,8 @@
-use ai::agent::git::{
-    stage_and_commit, write_commit_message, GitWorktreeInspector, WorktreeInspector,
-    WorktreeSnapshot, COMMIT_MSG_FILENAME,
+use ai::swarm::git::{
+    ensure_git_repository, stage_and_commit, write_commit_message, GitWorktreeInspector,
+    SwarmGitGuard, WorktreeInspector, WorktreeSnapshot, COMMIT_MSG_FILENAME,
 };
-use ai::agent::{
+use ai::swarm::{
     build_agent_command_args, build_first_invocation, effective_agent_overrides,
     parse_iteration_status, run_agent_composition_with_log, run_agent_loop,
     run_agent_loop_with_log, validate_agent_command, AgentOptions, IterationStatus,
@@ -50,6 +50,30 @@ impl Drop for TempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.0);
     }
+}
+
+fn init_git_repo(dir: &Path) {
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git must be installed for swarm tests");
+        assert!(
+            out.status.success(),
+            "git {:?} failed in {}: {}",
+            args,
+            dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    fs::write(dir.join("README.md"), "# test repo\n").unwrap();
+    run_git(&["add", "README.md"]);
+    run_git(&["-c", "commit.gpgsign=false", "commit", "-m", "initial commit"]);
 }
 
 fn make_ctx(tmp: &Path, is_tty: bool) -> (HostContext, PathBuf, PathBuf) {
@@ -207,8 +231,9 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "coder-1".to_string(),
-        comms_socket_dir: sock_dir.clone(),
+        comms_socket_dir: Some(sock_dir.clone()),
         teammates: vec!["coder-2".to_string(), "reviewer".to_string()],
+        git_coord: None,
         prompt: "add a greeting function".to_string(),
         max_iterations: 5,
         overrides: InvocationOverrides::default(),
@@ -273,8 +298,9 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     let bwrap_opts = AgentOptions {
         command: "agy".to_string(),
         name: "bwrap-agent".to_string(),
-        comms_socket_dir: sock_dir.clone(),
+        comms_socket_dir: Some(sock_dir.clone()),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "check bwrap".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides {
@@ -318,8 +344,9 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     let bash_opts = AgentOptions {
         command: "bash".to_string(),
         name: "coder-1".to_string(),
-        comms_socket_dir: sock_dir.clone(),
+        comms_socket_dir: Some(sock_dir.clone()),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "echo hi".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides::default(),
@@ -332,8 +359,9 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
         let bad_opts = AgentOptions {
             command: "agy".to_string(),
             name: bad_name.to_string(),
-            comms_socket_dir: sock_dir.clone(),
+            comms_socket_dir: Some(sock_dir.clone()),
             teammates: Vec::new(),
+            git_coord: None,
             prompt: "hi".to_string(),
             max_iterations: 3,
             overrides: InvocationOverrides::default(),
@@ -350,8 +378,9 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     let file_sock_opts = AgentOptions {
         command: "agy".to_string(),
         name: "coder-1".to_string(),
-        comms_socket_dir: file_sock,
+        comms_socket_dir: Some(file_sock),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "hi".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides::default(),
@@ -371,8 +400,9 @@ fn iterates_autonomously_until_done_and_passes_context_between_iterations() {
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "feature-agent".to_string(),
-        comms_socket_dir: tmp.path().join("comms-sock"),
+        comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "implement feature X with tests".to_string(),
         max_iterations: 5,
         overrides: InvocationOverrides {
@@ -499,8 +529,9 @@ fn retries_when_status_block_missing_and_fails_at_max_iterations_or_nonzero_exit
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "typo-fixer".to_string(),
-        comms_socket_dir: tmp.path().join("comms-sock"),
+        comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "fix typo".to_string(),
         max_iterations: 3,
         overrides: InvocationOverrides::default(),
@@ -532,8 +563,9 @@ fn retries_when_status_block_missing_and_fails_at_max_iterations_or_nonzero_exit
     let max_opts = AgentOptions {
         command: "agy".to_string(),
         name: "endless-agent".to_string(),
-        comms_socket_dir: tmp.path().join("comms-sock"),
+        comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "endless task".to_string(),
         max_iterations: 2,
         overrides: InvocationOverrides::default(),
@@ -598,8 +630,9 @@ fn detects_head_movement_and_writes_commit_message_file() {
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "head-checker".to_string(),
-        comms_socket_dir: tmp.path().join("comms-sock"),
+        comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "do something".to_string(),
         max_iterations: 2,
         overrides: InvocationOverrides::default(),
@@ -686,8 +719,8 @@ fn git_worktree_inspector_and_stage_and_commit_work_on_real_repo() {
 }
 
 #[test]
-fn cli_agent_e2e_dry_run_and_command_validation() {
-    let tmp = TempDir::new("cli-agent-e2e");
+fn cli_swarm_e2e_dry_run_and_command_validation() {
+    let tmp = TempDir::new("cli-swarm-e2e");
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
@@ -695,6 +728,7 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     let local_bin = home.join(".local/bin");
     let host_gemini_cfg = home.join(".gemini/config");
     fs::create_dir_all(&target_dir).unwrap();
+    init_git_repo(&target_dir);
     fs::create_dir_all(&comm_dir).unwrap();
     fs::create_dir_all(&local_bin).unwrap();
     fs::create_dir_all(&host_gemini_cfg).unwrap();
@@ -715,7 +749,7 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     // 1. Using `bash` as the agent command errors out cleanly.
     let bash_out = Command::new(bin)
         .env("HOME", &home)
-        .args(["agent", project_file.to_str().unwrap(), "bash"])
+        .args(["swarm", project_file.to_str().unwrap(), "bash"])
         .output()
         .unwrap();
     assert!(!bash_out.status.success());
@@ -725,11 +759,11 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
         "unexpected stderr: {bash_stderr}"
     );
 
-    // 2. `ai agent --dry-run <project.yaml> agy` initializes default config, loads cwd/commdir/name/prompt
+    // 2. `ai swarm --dry-run <project.yaml> agy` initializes default config, loads cwd/commdir/name/prompt
     //    from the project YAML, and outputs the isolated Docker invocation with `/comms` mount.
     let dry_run = Command::new(bin)
         .env("HOME", &home)
-        .args(["agent", "--dry-run", project_file.to_str().unwrap(), "agy"])
+        .args(["swarm", "--dry-run", project_file.to_str().unwrap(), "agy"])
         .output()
         .unwrap();
     assert!(
@@ -742,22 +776,24 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     let stdout = String::from_utf8_lossy(&dry_run.stdout);
     let canonical_target = fs::canonicalize(&target_dir).unwrap();
     let canonical_comm = fs::canonicalize(&comm_dir).unwrap();
-    let expected_mount = format!(
-        "{}:{}",
-        canonical_target.display(),
+    let expected_git_mount = format!(
+        "{0}/.git:{0}/.git",
         canonical_target.display()
     );
     let (comms_part, agent_part) = stdout
         .split_once("# Agent 'coder-1'")
         .expect("expected comms server + agent sections");
+    assert!(comms_part.contains("# Swarm git repo:"));
     assert!(comms_part.contains("--network none"));
     assert!(comms_part.contains(&format!("-v {}:/comms", canonical_comm.display())));
     assert!(comms_part.contains(":/run/isolate-comms"));
-    assert!(agent_part.contains(&expected_mount));
+    assert!(agent_part.contains(&expected_git_mount));
     assert!(!agent_part.contains(":/comms"));
     assert!(agent_part.contains(":/run/isolate-comms"));
     assert!(!agent_part.contains("--add-dir /comms"));
-    assert!(agent_part.contains(&format!("-w {}", canonical_target.display())));
+    assert!(agent_part.contains("ISOLATE_SWARM_BRANCH=swarm/"));
+    assert!(agent_part.contains("GIT_AUTHOR_NAME=coder-1"));
+    assert!(agent_part.contains("## Git Coordination"));
     assert!(agent_part.contains(&format!("--tmpfs '{}:rw,", home.display())));
     assert!(agent_part.contains(" isolate "));
     assert!(agent_part.contains("/usr/local/bin/agy"));
@@ -770,12 +806,12 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     assert!(agent_part.contains("comms announce"));
     assert!(agent_part.contains("add a README file"));
 
-    // 3. `--ubuntu` is rejected on `agent` (moved to `build` / `rebuild`), while `--backend bwrap`
+    // 3. `--ubuntu` is rejected on `swarm` (moved to `build` / `rebuild`), while `--backend bwrap`
     //    and CLI prompt / `--name` overrides work.
     let ubuntu_out = Command::new(bin)
         .env("HOME", &home)
         .args([
-            "agent",
+            "swarm",
             "--ubuntu",
             "24.04",
             "--dry-run",
@@ -789,7 +825,7 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     let bwrap_out = Command::new(bin)
         .env("HOME", &home)
         .args([
-            "agent",
+            "swarm",
             "--backend",
             "bwrap",
             "--name",
@@ -814,10 +850,10 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     assert!(bwrap_comms.contains(&format!("--bind {} /comms", canonical_comm.display())));
     assert!(bwrap_agent.contains("bwrap "));
     assert!(bwrap_agent.contains(&format!(
-        "--bind {} {}",
-        canonical_target.display(),
+        "--bind {0}/.git {0}/.git",
         canonical_target.display()
     )));
+    assert!(bwrap_agent.contains("--setenv ISOLATE_SWARM_BRANCH swarm/"));
     assert!(!bwrap_agent.contains(" /comms"));
     assert!(bwrap_agent.contains(" /run/isolate-comms"));
     assert!(bwrap_agent.contains("/run/isolate-bin/agy"));
@@ -828,7 +864,7 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     let zero_iter = Command::new(bin)
         .env("HOME", &home)
         .args([
-            "agent",
+            "swarm",
             "--max-iterations",
             "0",
             project_file.to_str().unwrap(),
@@ -840,7 +876,7 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
 
     let empty_prompt = Command::new(bin)
         .env("HOME", &home)
-        .args(["agent", project_file.to_str().unwrap(), "agy", "   "])
+        .args(["swarm", project_file.to_str().unwrap(), "agy", "   "])
         .output()
         .unwrap();
     assert!(!empty_prompt.status.success());
@@ -853,15 +889,15 @@ fn cli_agent_e2e_dry_run_and_command_validation() {
     .unwrap();
     let missing_prompt = Command::new(bin)
         .env("HOME", &home)
-        .args(["agent", no_prompt_proj.to_str().unwrap(), "agy"])
+        .args(["swarm", no_prompt_proj.to_str().unwrap(), "agy"])
         .output()
         .unwrap();
     assert!(!missing_prompt.status.success());
 }
 
 #[test]
-fn cli_agent_errors_when_isolate_image_is_missing_and_runs_when_present() {
-    let tmp = TempDir::new("cli-agent-image-check");
+fn cli_swarm_errors_when_isolate_image_is_missing_and_runs_when_present() {
+    let tmp = TempDir::new("cli-swarm-image-check");
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
@@ -872,6 +908,7 @@ fn cli_agent_errors_when_isolate_image_is_missing_and_runs_when_present() {
     let docker_log = tmp.path().join("docker.log");
 
     fs::create_dir_all(&target_dir).unwrap();
+    init_git_repo(&target_dir);
     fs::create_dir_all(&local_bin).unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
@@ -954,7 +991,7 @@ exit 1
         .env("HOME", &home)
         .env("PATH", &path_env)
         .args([
-            "agent",
+            "swarm",
             "--no-prompt",
             project_file.to_str().unwrap(),
             "agy",
@@ -971,14 +1008,14 @@ exit 1
     assert!(log_text.contains("image inspect isolate"));
     assert!(!log_text.contains("run "));
 
-    // 2. Once `isolate` image exists, `ai agent` creates a missing `commdir` and proceeds to run.
+    // 2. Once `isolate` image exists, `ai swarm` creates a missing `commdir` and proceeds to run.
     fs::write(&state_file, "present").unwrap();
     assert!(!comm_dir.exists());
     let ok_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
         .args([
-            "agent",
+            "swarm",
             "--no-prompt",
             project_file.to_str().unwrap(),
             "agy",
@@ -993,14 +1030,14 @@ exit 1
     assert!(comm_dir.is_dir(), "expected missing commdir to be created on execution");
     let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
     assert!(ok_stdout.contains("Agent Completed (1 iteration)"));
-    assert!(ok_stdout.contains("chore: complete change"));
+    assert!(ok_stdout.contains("=== Swarm Git Branches"));
     let final_log = fs::read_to_string(&docker_log).unwrap();
     assert!(final_log.contains(" isolate "));
 }
 
 #[test]
-fn cli_agent_suggests_deleting_old_config_when_image_lacks_net_init() {
-    let tmp = TempDir::new("cli-agent-old-config");
+fn cli_swarm_suggests_deleting_old_config_when_image_lacks_net_init() {
+    let tmp = TempDir::new("cli-swarm-old-config");
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
@@ -1010,6 +1047,7 @@ fn cli_agent_suggests_deleting_old_config_when_image_lacks_net_init() {
     let docker_log = tmp.path().join("docker.log");
 
     fs::create_dir_all(&target_dir).unwrap();
+    init_git_repo(&target_dir);
     fs::create_dir_all(&comm_dir).unwrap();
     fs::create_dir_all(&local_bin).unwrap();
     fs::write(
@@ -1060,7 +1098,7 @@ exit 1
         .env("HOME", &home)
         .env("PATH", &path_env)
         .args([
-            "agent",
+            "swarm",
             "--no-prompt",
             project_file.to_str().unwrap(),
             "agy",
@@ -1092,8 +1130,9 @@ fn outputs_detailed_per_iteration_activity_log() {
     let opts = AgentOptions {
         command: "agy".to_string(),
         name: "logger-agent".to_string(),
-        comms_socket_dir: tmp.path().join("comms-sock"),
+        comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
+        git_coord: None,
         prompt: "add core logic and verify tests".to_string(),
         max_iterations: 5,
         overrides: InvocationOverrides::default(),
@@ -1176,7 +1215,7 @@ fn outputs_detailed_per_iteration_activity_log() {
     assert_eq!(result.iterations_run, 2);
 
     let log_text = String::from_utf8(log_buf).unwrap();
-    assert!(log_text.contains("[ai agent] Starting autonomous run"));
+    assert!(log_text.contains("[ai swarm] Starting autonomous run"));
     assert!(log_text.contains("command: agy"));
     assert!(log_text.contains("prompt: add core logic and verify tests"));
 
@@ -1278,6 +1317,7 @@ fn runs_multi_agent_composition_concurrently_with_teammates_and_readonly_roles()
         &cfg,
         &instances,
         &sock_dir,
+        None,
         &InvocationOverrides::default(),
         &ctx,
         &inspector,
@@ -1329,13 +1369,13 @@ fn runs_multi_agent_composition_concurrently_with_teammates_and_readonly_roles()
     assert!(seen["reviewer"].1.contains("coder-1, coder-2"));
 
     let log_text = String::from_utf8(log_buf).unwrap();
-    assert!(log_text.contains("[ai agent:coder-1]"));
-    assert!(log_text.contains("[ai agent:coder-2]"));
-    assert!(log_text.contains("[ai agent:reviewer]"));
+    assert!(log_text.contains("[ai swarm:coder-1]"));
+    assert!(log_text.contains("[ai swarm:coder-2]"));
+    assert!(log_text.contains("[ai swarm:reviewer]"));
 }
 
 #[test]
-fn cli_agent_composition_e2e_routes_comms_through_server_and_logs_to_commdir() {
+fn cli_swarm_e2e_routes_comms_through_server_and_logs_to_commdir() {
     let tmp = TempDir::new("cli-composition-e2e");
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
@@ -1347,6 +1387,7 @@ fn cli_agent_composition_e2e_routes_comms_through_server_and_logs_to_commdir() {
     let cli_js = tmp.path().join("comms-cli.js");
 
     fs::create_dir_all(&target_dir).unwrap();
+    init_git_repo(&target_dir);
     fs::create_dir_all(&local_bin).unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
@@ -1375,7 +1416,8 @@ agents:
     .unwrap();
 
     // Fake `docker` that runs the real comms server container and has each agent container
-    // invoke the real `comms` CLI over the mounted Unix domain socket!
+    // invoke the real `comms` CLI over the mounted Unix domain socket AND make real git commits
+    // inside its assigned worktree/branch!
     let fake_docker = fake_bin.join("docker");
     let script = format!(
         r#"#!/bin/sh
@@ -1391,6 +1433,10 @@ if [ "$1" = "run" ]; then
     host_comms=""
     host_sock=""
     agent_name=""
+    swarm_branch=""
+    author_name=""
+    author_email=""
+    workdir=""
     prev=""
     for arg in "$@"; do
         if [ "$prev" = "-v" ]; then
@@ -1398,9 +1444,14 @@ if [ "$1" = "run" ]; then
                 *:/comms) host_comms="${{arg%:/comms}}" ;;
                 *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
             esac
+        elif [ "$prev" = "-w" ]; then
+            workdir="$arg"
         elif [ "$prev" = "-e" ]; then
             case "$arg" in
                 ISOLATE_AGENT_NAME=*) agent_name="${{arg#ISOLATE_AGENT_NAME=}}" ;;
+                ISOLATE_SWARM_BRANCH=*) swarm_branch="${{arg#ISOLATE_SWARM_BRANCH=}}" ;;
+                GIT_AUTHOR_NAME=*) author_name="${{arg#GIT_AUTHOR_NAME=}}" ;;
+                GIT_AUTHOR_EMAIL=*) author_email="${{arg#GIT_AUTHOR_EMAIL=}}" ;;
             esac
         fi
         prev="$arg"
@@ -1414,6 +1465,19 @@ if [ "$1" = "run" ]; then
     if [ -n "$host_comms" ]; then
         echo "ERROR: agent container unexpectedly received /comms mount" >&2
         exit 99
+    fi
+    # Writable agents commit to their dedicated swarm branch in their isolated worktree.
+    if [ -n "$swarm_branch" ]; then
+        printf 'work by %s\n' "$agent_name" > "$workdir/${{agent_name}}.txt"
+        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+        GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+            git -C "$workdir" add "${{agent_name}}.txt"
+        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+        GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+            git -C "$workdir" -c commit.gpgsign=false commit -m "feat($agent_name): add ${{agent_name}}.txt" >/dev/null
+    else
+        # Read-only agent verifies git history is readable.
+        git -C "$workdir" rev-parse HEAD >/dev/null
     fi
     ISOLATE_COMMS_SOCKET="$host_sock/comms.sock" ISOLATE_AGENT_NAME="$agent_name" node {cli_js} announce "online as $agent_name" >/dev/null
     ISOLATE_COMMS_SOCKET="$host_sock/comms.sock" ISOLATE_AGENT_NAME="$agent_name" node {cli_js} send --to all "hello from $agent_name" >/dev/null
@@ -1445,7 +1509,7 @@ exit 1
         .env("HOME", &home)
         .env("PATH", &path_env)
         .args([
-            "agent",
+            "swarm",
             "--no-prompt",
             "--log-file",
             log_file.to_str().unwrap(),
@@ -1456,10 +1520,46 @@ exit 1
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("=== Agent Composition Summary (3 instances) ==="));
+    assert!(stdout.contains("=== Swarm Summary (3 agents) ==="));
+    assert!(stdout.contains("=== Swarm Git Branches"));
     assert!(stdout.contains("'coder-1' completed"));
     assert!(stdout.contains("'coder-2' completed"));
     assert!(stdout.contains("'reviewer' [read-only] completed"));
+    assert!(stdout.contains("feat(coder-1): add coder-1.txt"));
+    assert!(stdout.contains("feat(coder-2): add coder-2.txt"));
+    assert!(stdout.contains("Merge:  git -C "));
+
+    // Both writable agents' branches were preserved in the host git repo, temporary worktrees
+    // were removed, and the host repo's working tree was left clean/untouched.
+    let branch_out = Command::new("git")
+        .arg("-C")
+        .arg(&target_dir)
+        .args(["branch", "--list", "swarm/*"])
+        .output()
+        .unwrap();
+    let branches = String::from_utf8_lossy(&branch_out.stdout);
+    assert!(
+        branches.contains("/coder-1") && branches.contains("/coder-2"),
+        "expected swarm branches for coder-1 and coder-2, got:\n{branches}"
+    );
+    assert!(
+        !branches.contains("/reviewer"),
+        "read-only reviewer should not have a writable branch:\n{branches}"
+    );
+    let wt_out = Command::new("git")
+        .arg("-C")
+        .arg(&target_dir)
+        .args(["worktree", "list", "--porcelain"])
+        .output()
+        .unwrap();
+    let wt_list = String::from_utf8_lossy(&wt_out.stdout);
+    assert_eq!(
+        wt_list.matches("worktree ").count(),
+        1,
+        "expected temporary swarm worktrees to be cleaned up, got:\n{wt_list}"
+    );
+    assert!(!target_dir.join("coder-1.txt").exists());
+    assert!(!target_dir.join("coder-2.txt").exists());
     assert!(
         !stdout.contains("[comms #"),
         "comms server console logs should go to stderr, not stdout:\n{stdout}"
@@ -1504,8 +1604,8 @@ exit 1
 }
 
 #[test]
-fn cli_agent_errors_when_isolate_image_lacks_comms_label() {
-    let tmp = TempDir::new("cli-agent-outdated-comms");
+fn cli_swarm_errors_when_isolate_image_lacks_comms_label() {
+    let tmp = TempDir::new("cli-swarm-outdated-comms");
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
@@ -1514,6 +1614,7 @@ fn cli_agent_errors_when_isolate_image_lacks_comms_label() {
     let fake_bin = tmp.path().join("fake-bin");
 
     fs::create_dir_all(&target_dir).unwrap();
+    init_git_repo(&target_dir);
     fs::create_dir_all(&local_bin).unwrap();
     fs::create_dir_all(&fake_bin).unwrap();
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
@@ -1549,7 +1650,7 @@ exit 1
     let out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args(["agent", "--no-prompt", project_file.to_str().unwrap()])
+        .args(["swarm", "--no-prompt", project_file.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -1558,4 +1659,336 @@ exit 1
         stderr.contains("communication server") && stderr.contains("ai rebuild"),
         "unexpected stderr: {stderr}"
     );
+}
+
+#[test]
+fn cli_agent_runs_single_standalone_agent_in_directory_without_comms_server() {
+    let tmp = TempDir::new("cli-single-agent");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let local_bin = home.join(".local/bin");
+    let fake_bin = tmp.path().join("fake-bin");
+    let docker_log = tmp.path().join("docker.log");
+    let log_file = tmp.path().join("agent.log");
+
+    fs::create_dir_all(&target_dir).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ai");
+    let canonical_target = fs::canonicalize(&target_dir).unwrap();
+
+    // 1. Rejects unsupported `--command bash`, `--max-iterations 0`, and blank prompt.
+    let bash_out = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "agent",
+            "--command",
+            "bash",
+            target_dir.to_str().unwrap(),
+            "do work",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bash_out.status.success());
+    assert!(String::from_utf8_lossy(&bash_out.stderr).contains("bash"));
+
+    let zero_iter = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "agent",
+            "--max-iterations",
+            "0",
+            target_dir.to_str().unwrap(),
+            "do work",
+        ])
+        .output()
+        .unwrap();
+    assert!(!zero_iter.status.success());
+
+    let blank_prompt = Command::new(bin)
+        .env("HOME", &home)
+        .args(["agent", target_dir.to_str().unwrap(), "   "])
+        .output()
+        .unwrap();
+    assert!(!blank_prompt.status.success());
+
+    // 2. `--dry-run` prints only the single container command (no comms server, no comms mounts/env/prompt).
+    let dry_run = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "agent",
+            "--dry-run",
+            target_dir.to_str().unwrap(),
+            "add",
+            "unit",
+            "tests",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        dry_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&dry_run.stderr)
+    );
+    let dry_stdout = String::from_utf8_lossy(&dry_run.stdout);
+    assert!(!dry_stdout.contains("# Comms server"));
+    assert!(!dry_stdout.contains("/usr/local/sbin/isolate-comms-server"));
+    assert!(!dry_stdout.contains("/run/isolate-comms"));
+    assert!(!dry_stdout.contains(":/comms"));
+    assert!(!dry_stdout.contains("ISOLATE_COMMS_SOCKET"));
+    assert!(!dry_stdout.contains("ISOLATE_AGENT_NAME"));
+    assert!(!dry_stdout.contains("comms announce"));
+    assert!(dry_stdout.contains(&format!(
+        "-v {}:{}",
+        canonical_target.display(),
+        canonical_target.display()
+    )));
+    assert!(dry_stdout.contains("/usr/local/bin/agy"));
+    assert!(dry_stdout.contains("add unit tests"));
+
+    // 3. `--readonly` + `--backend bwrap` mounts DIR read-only via bwrap.
+    let ro_dry = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "agent",
+            "--dry-run",
+            "--readonly",
+            "--backend",
+            "bwrap",
+            target_dir.to_str().unwrap(),
+            "audit code",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        ro_dry.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&ro_dry.stderr)
+    );
+    let ro_stdout = String::from_utf8_lossy(&ro_dry.stdout);
+    assert!(ro_stdout.contains("bwrap "));
+    assert!(ro_stdout.contains(&format!(
+        "--ro-bind {} {}",
+        canonical_target.display(),
+        canonical_target.display()
+    )));
+    assert!(!ro_stdout.contains(" /run/isolate-comms"));
+    assert!(!ro_stdout.contains("ISOLATE_COMMS_SOCKET"));
+
+    // 4. Full execution works against an image that has `ai.isolate.net_init` (no `ai.isolate.comms` required),
+    //    never launches a comms server, logs with `[ai agent]` prefix, and completes cleanly.
+    let fake_docker = fake_bin.join("docker");
+    let script = format!(
+        r#"#!/bin/sh
+set -e
+printf '%s\n' "$*" >> {log}
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1"}}}}}}]'
+    exit 0
+fi
+if [ "$1" = "run" ]; then
+    cat <<'EOF'
+Inspecting workspace...
+<ai_agent_status>
+<done>true</done>
+<summary>Added unit tests cleanly</summary>
+<next_steps></next_steps>
+<commit_message>test: add unit tests</commit_message>
+</ai_agent_status>
+EOF
+    exit 0
+fi
+exit 1
+"#,
+        log = docker_log.display(),
+    );
+    fs::write(&fake_docker, script).unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fake_bin.display(), existing_path);
+    let run_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "agent",
+            "--no-prompt",
+            "--log-file",
+            log_file.to_str().unwrap(),
+            target_dir.to_str().unwrap(),
+            "add unit tests",
+        ])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&run_out.stderr);
+    assert!(run_out.status.success(), "stderr: {stderr}");
+
+    let stdout = String::from_utf8_lossy(&run_out.stdout);
+    assert!(stdout.contains("=== Agent Completed (1 iteration) ==="));
+    assert!(stdout.contains("Added unit tests cleanly"));
+    assert!(stdout.contains("test: add unit tests"));
+    assert!(!stdout.contains("Comms log directory:"));
+
+    assert!(stderr.contains("[ai agent] Starting autonomous run"));
+    assert!(stderr.contains("[ai agent]   [iter 1] Inspecting workspace..."));
+    assert!(!stderr.contains("[ai swarm]"));
+
+    let log_file_text = fs::read_to_string(&log_file).unwrap();
+    assert!(log_file_text.contains("[ai agent] Starting autonomous run"));
+
+    let docker_calls = fs::read_to_string(&docker_log).unwrap();
+    assert!(!docker_calls.contains("isolate-comms-server"));
+    assert!(!docker_calls.contains("/run/isolate-comms"));
+}
+
+#[test]
+fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees() {
+    let tmp = TempDir::new("swarm-git-lifecycle");
+    let home = tmp.path().join("home");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+
+    // 1. Non-git directory is rejected by `ensure_git_repository` and `ai swarm`.
+    let non_git = tmp.path().join("plain-dir");
+    let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("proj.yaml");
+    fs::create_dir_all(&non_git).unwrap();
+    fs::write(
+        &project_file,
+        format!(
+            "name: coder\ncwd: {}\ncommdir: {}\nprompt: work\n",
+            non_git.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+    assert!(ensure_git_repository(&non_git)
+        .unwrap_err()
+        .to_string()
+        .contains("not inside a git repository"));
+
+    let bin = env!("CARGO_BIN_EXE_ai");
+    let cli_non_git = Command::new(bin)
+        .env("HOME", &home)
+        .args(["swarm", "--dry-run", project_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!cli_non_git.status.success());
+    assert!(String::from_utf8_lossy(&cli_non_git.stderr).contains("not inside a git repository"));
+
+    // 2. Unborn git repository (initialized, 0 commits) is rejected cleanly.
+    let unborn = tmp.path().join("unborn-repo");
+    fs::create_dir_all(&unborn).unwrap();
+    let init = Command::new("git")
+        .arg("-C")
+        .arg(&unborn)
+        .arg("init")
+        .output()
+        .unwrap();
+    assert!(init.status.success());
+    assert!(ensure_git_repository(&unborn)
+        .unwrap_err()
+        .to_string()
+        .contains("has no commits yet"));
+
+    let unborn_proj = tmp.path().join("unborn.yaml");
+    fs::write(
+        &unborn_proj,
+        format!(
+            "name: coder\ncwd: {}\ncommdir: {}\nprompt: work\n",
+            unborn.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+    let cli_unborn = Command::new(bin)
+        .env("HOME", &home)
+        .args(["swarm", "--dry-run", unborn_proj.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!cli_unborn.status.success());
+    assert!(String::from_utf8_lossy(&cli_unborn.stderr).contains("has no commits yet"));
+
+    // 3. Valid git repository: SwarmGitGuard creates isolated worktrees per writable agent,
+    //    auto-commits leftover worktree edits, prunes empty branches, and removes temp worktrees.
+    let repo = tmp.path().join("real-repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let repo_info = ensure_git_repository(&repo).unwrap();
+
+    let instances = vec![
+        ResolvedAgentInstance {
+            name: "coder-1".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "part 1".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+        ResolvedAgentInstance {
+            name: "coder-2".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "part 2".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+        ResolvedAgentInstance {
+            name: "reviewer".to_string(),
+            role: "reviewer".to_string(),
+            command: "agy".to_string(),
+            prompt: "review".to_string(),
+            readonly: true,
+            max_iterations: 2,
+        },
+    ];
+
+    let guard = SwarmGitGuard::create(repo_info, &instances).unwrap();
+    let ws1 = guard.plan().workspace_for("coder-1").unwrap().clone();
+    let ws2 = guard.plan().workspace_for("coder-2").unwrap().clone();
+    let ws_rev = guard.plan().workspace_for("reviewer").unwrap().clone();
+
+    assert!(ws1.workdir.is_dir() && ws1.branch.is_some());
+    assert!(ws2.workdir.is_dir() && ws2.branch.is_some());
+    assert_eq!(ws_rev.workdir, fs::canonicalize(&repo).unwrap());
+    assert!(ws_rev.branch.is_none());
+
+    // Leave an uncommitted file in `coder-1`'s worktree (should be auto-committed on finalize);
+    // leave `coder-2` completely untouched (its empty branch should be deleted on finalize).
+    fs::write(ws1.workdir.join("feature.txt"), "hello from coder-1\n").unwrap();
+
+    let outcomes = guard.finalize(&[
+        ("coder-1", Some("feat: add feature file")),
+        ("coder-2", Some("unused")),
+    ]);
+    assert_eq!(outcomes.len(), 2);
+
+    let o1 = outcomes.iter().find(|o| o.agent_name == "coder-1").unwrap();
+    assert!(o1.kept);
+    assert!(o1.auto_committed_worktree);
+    assert_eq!(o1.commit_count, 1);
+    assert!(o1.commits_oneline.contains("feat: add feature file"));
+
+    let o2 = outcomes.iter().find(|o| o.agent_name == "coder-2").unwrap();
+    assert!(!o2.kept);
+    assert_eq!(o2.commit_count, 0);
+
+    // Worktrees are removed; coder-1 branch exists; coder-2 empty branch was deleted.
+    assert!(!ws1.workdir.exists());
+    assert!(!ws2.workdir.exists());
+    let branches = String::from_utf8(
+        Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["branch", "--list", "swarm/*"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .unwrap();
+    assert!(branches.contains(&o1.branch));
+    assert!(!branches.contains(&o2.branch));
 }

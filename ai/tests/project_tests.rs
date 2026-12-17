@@ -116,7 +116,7 @@ fn create_and_load_project_yaml_with_relative_and_tilde_paths() {
 }
 
 #[test]
-fn cli_project_new_feeds_directly_into_agent_and_review_dry_run() {
+fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     let tmp = TempDir::new("cli-project-e2e");
     let home = tmp.path().join("home");
     let repo = tmp.path().join("demo-repo");
@@ -161,31 +161,68 @@ fn cli_project_new_feeds_directly_into_agent_and_review_dry_run() {
     assert!(!dup_out.status.success());
     assert!(String::from_utf8_lossy(&dup_out.stderr).contains("already exists"));
 
-    // 2. Running `ai agent --dry-run <project.yaml>` from a DIFFERENT directory still resolves
-    //    `cwd: .` and `commdir: ./comms` relative to `project.yaml`'s directory, launches the
-    //    default `agents:` composition (`coder` + read-only `reviewer`), and routes comms through
-    //    the containerized comms server instead of mounting `/comms` into agents.
-    let canonical_repo = fs::canonicalize(&repo).unwrap();
-    let agent_dry = Command::new(bin)
+    // 2a. Before `repo` is a git repository, `ai swarm` refuses to start.
+    let non_git_swarm = Command::new(bin)
         .env("HOME", &home)
         .current_dir(tmp.path())
-        .args(["agent", "--dry-run", project_yaml.to_str().unwrap()])
+        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!non_git_swarm.status.success());
+    assert!(
+        String::from_utf8_lossy(&non_git_swarm.stderr).contains("not inside a git repository"),
+        "expected git repo error, got: {}",
+        String::from_utf8_lossy(&non_git_swarm.stderr)
+    );
+
+    // Initialize a git repo with an initial commit so `ai swarm` can coordinate via git branches/worktrees.
+    let init_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    init_git(&["init"]);
+    init_git(&["config", "user.name", "Test User"]);
+    init_git(&["config", "user.email", "test@example.com"]);
+    fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    init_git(&["add", "README.md"]);
+    init_git(&["-c", "commit.gpgsign=false", "commit", "-m", "init"]);
+
+    // 2b. Running `ai swarm --dry-run <project.yaml>` from a DIFFERENT directory resolves
+    //    `cwd: .` and `commdir: ./comms` relative to `project.yaml`'s directory, plans per-agent
+    //    git worktree/branch coordination (`coder` + read-only `reviewer`), and routes comms through
+    //    the containerized comms server instead of mounting `/comms` into agents.
+    let canonical_repo = fs::canonicalize(&repo).unwrap();
+    let swarm_dry = Command::new(bin)
+        .env("HOME", &home)
+        .current_dir(tmp.path())
+        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
-        agent_dry.status.success(),
+        swarm_dry.status.success(),
         "stderr: {}",
-        String::from_utf8_lossy(&agent_dry.stderr)
+        String::from_utf8_lossy(&swarm_dry.stderr)
     );
-    let agent_stdout = String::from_utf8_lossy(&agent_dry.stdout);
-    let comms_section = agent_stdout
+    let swarm_stdout = String::from_utf8_lossy(&swarm_dry.stdout);
+    let comms_section = swarm_stdout
         .split("# Agent 'coder'")
         .next()
         .expect("expected comms server section before agents");
-    let agents_section = agent_stdout
+    let agents_section = swarm_stdout
         .split_once("# Agent 'coder'")
         .map(|(_, rest)| rest)
         .expect("expected # Agent 'coder' section");
+    assert!(comms_section.contains("# Swarm git repo:"));
     assert!(comms_section.contains("--network none"));
     assert!(comms_section.contains(&format!(
         "-v {}:/comms",
@@ -197,12 +234,16 @@ fn cli_project_new_feeds_directly_into_agent_and_review_dry_run() {
     assert!(agents_section.contains("ISOLATE_COMMS_SOCKET=/run/isolate-comms/comms.sock"));
     assert!(agents_section.contains("ISOLATE_AGENT_NAME=coder"));
     assert!(agents_section.contains("ISOLATE_AGENT_NAME=reviewer"));
+    assert!(agents_section.contains("ISOLATE_SWARM_BRANCH=swarm/"));
+    assert!(agents_section.contains("GIT_AUTHOR_NAME=coder"));
+    assert!(agents_section.contains("## Git Coordination"));
     assert!(agents_section.contains("# Agent 'reviewer' [read-only]"));
+    // Writable `coder` mounts the shared `.git` directory for its worktree.
     assert!(agents_section.contains(&format!(
-        "-v {}:{}",
-        canonical_repo.display(),
+        "-v {0}/.git:{0}/.git",
         canonical_repo.display()
     )));
+    // Read-only `reviewer` mounts the repo read-only.
     assert!(agents_section.contains(&format!(
         "-v {}:{}:ro",
         canonical_repo.display(),

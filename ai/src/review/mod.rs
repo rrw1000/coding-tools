@@ -1,5 +1,5 @@
-use crate::agent::git::{ReviewContextInspector, ReviewGitContext, ReviewScope};
-use crate::agent::{
+use crate::swarm::git::{ReviewContextInspector, ReviewGitContext, ReviewScope};
+use crate::swarm::{
     build_agent_command_args, extract_tag, log_multiline_field_with_prefix, non_empty_multiline,
     normalize_multiline, parse_bool_str, render_comms_prompt_section, single_line_preview,
     strip_code_fence, truncate_utf8, validate_agent_command, validate_agent_name,
