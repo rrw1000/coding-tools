@@ -1,10 +1,12 @@
 use ai::swarm::git::{
-    ensure_git_repository, stage_and_commit, write_commit_message, GitRepoInfo,
-    GitReviewInspector, GitWorktreeInspector, SwarmBranchOutcome, SwarmGitGuard, SwarmGitPlan,
+    ensure_git_repository, merge_swarm_branches, stage_and_commit, validate_branch_name,
+    write_commit_message, BranchMergeMethod, GitRepoInfo, GitReviewInspector, GitWorktreeInspector,
+    SwarmBranchOutcome, SwarmGitGuard, SwarmGitPlan, SwarmMergeOutcome,
 };
 use ai::swarm::{
     build_first_invocation, run_agent_composition_with_log, run_agent_loop_with_log,
-    validate_agent_command, validate_agent_name, AgentOptions, DEFAULT_MAX_ITERATIONS,
+    run_merge_agent_loop_with_log, validate_agent_command, validate_agent_name, AgentOptions,
+    MergeAgentOptions, DEFAULT_MAX_ITERATIONS,
 };
 use ai::comms::{allocate_socket_dir_path, build_comms_server_plan, start_comms_server_with_log};
 use ai::isolate::config::{
@@ -91,6 +93,10 @@ pub struct ProjectNewArgs {
     /// Agent name to write into the project YAML (default: derived from filename/directory)
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
+
+    /// Optional target git branch to merge completed swarm work into
+    #[arg(long, value_name = "BRANCH")]
+    pub branch: Option<String>,
 
     /// Initial prompt text to write into the project YAML
     #[arg(long, value_name = "PROMPT")]
@@ -215,6 +221,10 @@ pub struct SwarmArgs {
     /// Override the agent name (single-agent mode when no multi-agent 'agents' stanza is set)
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
+
+    /// Override the target git branch to merge completed swarm work into (created if it does not exist)
+    #[arg(long, value_name = "BRANCH")]
+    pub branch: Option<String>,
 
     /// Path to project YAML file defining cwd, commdir, prompt, and optional agents composition
     #[arg(value_name = "PROJECT")]
@@ -387,6 +397,7 @@ fn run_project(args: ProjectArgs) -> Result<()> {
                 name: new_args.name,
                 cwd: new_args.cwd,
                 commdir: new_args.commdir,
+                branch: new_args.branch,
                 prompt: new_args.prompt,
                 force: new_args.force,
             })?;
@@ -508,6 +519,14 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
 
     let ctx = HostContext::from_current_env()?;
     let project = load_project(&args.project, &ctx.home)?;
+    let target_branch = match args.branch.as_deref() {
+        Some(b) => {
+            let trimmed = b.trim();
+            validate_branch_name(trimmed).context("invalid --branch value")?;
+            Some(trimmed.to_string())
+        }
+        None => project.branch.clone(),
+    };
     let instances = project.expand_agent_instances(
         args.command.as_deref(),
         cli_prompt.as_deref(),
@@ -521,7 +540,10 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     // Swarms coordinate via per-agent git worktrees/branches sharing `.git`; require a git repo.
     let repo = ensure_git_repository(&ctx.cwd)?;
 
-    let needs_agy_creds = !args.dry_run && instances.iter().any(|inst| inst.command == "agy");
+    let merge_command = args.command.as_deref().unwrap_or(DEFAULT_AGENT_COMMAND);
+    let needs_agy_creds = !args.dry_run
+        && (instances.iter().any(|inst| inst.command == "agy")
+            || (target_branch.is_some() && merge_command == "agy"));
     let staged_creds = if needs_agy_creds {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
@@ -545,7 +567,8 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     let all_names: Vec<String> = instances.iter().map(|i| i.name.clone()).collect();
 
     if args.dry_run {
-        let git_plan = SwarmGitPlan::build(repo, &instances);
+        let git_plan =
+            SwarmGitPlan::build(repo, &instances).with_target_branch(target_branch.clone());
         let placeholder_sock_dir = allocate_socket_dir_path(&ctx);
         let comms_plan = build_comms_server_plan(
             &config,
@@ -559,10 +582,15 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             Some(b) => format!("{} ({})", git_plan.repo.base_head_short, b),
             None => git_plan.repo.base_head_short.clone(),
         };
+        let target_desc = match &target_branch {
+            Some(tb) => format!(", target branch: {tb}"),
+            None => String::new(),
+        };
         println!(
-            "# Swarm git repo: {} (base: {})",
+            "# Swarm git repo: {} (base: {}{})",
             git_plan.repo.repo_root.display(),
-            base_desc
+            base_desc,
+            target_desc
         );
         println!("# Comms server (logs to {})", commdir.display());
         println!("{}", comms_plan.invocation.format_shell_command());
@@ -624,12 +652,26 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             }
         }
     }
+    if target_branch.is_some() {
+        if let Some(target) = resolve_docker_target(&config, merge_command, &base_overrides)? {
+            if checked_targets.insert((target.image.clone(), target.block_local_network)) {
+                ensure_docker_image_ready_for(
+                    &target.image,
+                    target.block_local_network,
+                    true,
+                    Some(&config_path),
+                )?;
+                checked_images.insert(target.image);
+            }
+        }
+    }
     let comms_backend = args.backend.unwrap_or(config.backend);
     if comms_backend == BackendKind::Docker && !checked_images.contains(&config.docker.image) {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
-    let git_guard = SwarmGitGuard::create(repo.clone(), &instances)?;
+    let git_guard =
+        SwarmGitGuard::create_with_target(repo.clone(), &instances, target_branch.clone())?;
     let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
     let comms_guard = start_comms_server_with_log(
         &config,
@@ -643,7 +685,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
 
     if instances.len() == 1 {
         let inst = &instances[0];
-        let mut overrides = base_overrides;
+        let mut overrides = base_overrides.clone();
         if inst.readonly {
             overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
         }
@@ -653,6 +695,9 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         let mut agent_ctx = ctx.clone();
         if let Some(ws) = git_guard.plan().workspace_for(&inst.name) {
             agent_ctx.cwd = ws.workdir.clone();
+        }
+        if let Some(ref tb) = target_branch {
+            let _ = writeln!(log_writer, "[ai swarm]   target branch: {tb}");
         }
         if repo.initially_dirty {
             let _ = writeln!(
@@ -700,13 +745,20 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
                     println!("\nSummary:\n{}", result.summary);
                 }
 
-                print_swarm_git_summary(
+                return complete_swarm_git_outcome(
+                    &config,
+                    merge_command,
+                    args.max_iterations,
+                    &base_overrides,
+                    &ctx,
+                    &inspector,
                     &repo,
                     &commdir,
+                    target_branch.as_deref(),
                     &branch_outcomes,
                     args.log_file.as_deref(),
+                    &mut log_writer,
                 );
-                return Ok(());
             }
             Err(err) => {
                 let fallbacks = [(inst.name.as_str(), None)];
@@ -736,6 +788,9 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         repo.repo_root.display(),
         repo.base_head_short
     );
+    if let Some(ref tb) = target_branch {
+        let _ = writeln!(log_writer, "[ai swarm]   target branch: {tb}");
+    }
     if repo.initially_dirty {
         let _ = writeln!(
             log_writer,
@@ -821,25 +876,230 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         }
     }
 
-    print_swarm_git_summary(
-        &repo,
-        &commdir,
-        &branch_outcomes,
-        args.log_file.as_deref(),
-    );
-
     if !failures.is_empty() {
+        print_swarm_git_summary(
+            &repo,
+            &commdir,
+            &branch_outcomes,
+            args.log_file.as_deref(),
+        );
+        let merge_note = match &target_branch {
+            Some(tb) => format!(" Skipping automatic merge into '{tb}'."),
+            None => String::new(),
+        };
         bail!(
-            "{} of {} agents failed ({}). Any committed agent branches remain in '{}'; comms logs are in '{}'.",
+            "{} of {} agents failed ({}).{} Any committed agent branches remain in '{}'; comms logs are in '{}'.",
             failures.len(),
             outcomes.len(),
             failures.join("; "),
+            merge_note,
             repo.repo_root.display(),
             commdir.display()
         );
     }
 
-    Ok(())
+    complete_swarm_git_outcome(
+        &config,
+        merge_command,
+        args.max_iterations,
+        &base_overrides,
+        &ctx,
+        &inspector,
+        &repo,
+        &commdir,
+        target_branch.as_deref(),
+        &branch_outcomes,
+        args.log_file.as_deref(),
+        &mut log_writer,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn complete_swarm_git_outcome(
+    config: &Config,
+    merge_command: &str,
+    max_iterations: usize,
+    base_overrides: &InvocationOverrides,
+    ctx: &HostContext,
+    inspector: &GitWorktreeInspector,
+    repo: &GitRepoInfo,
+    commdir: &Path,
+    target_branch: Option<&str>,
+    branch_outcomes: &[SwarmBranchOutcome],
+    log_file: Option<&Path>,
+    log_writer: &mut SharedDualWriter,
+) -> Result<()> {
+    let Some(target) = target_branch else {
+        print_swarm_git_summary(repo, commdir, branch_outcomes, log_file);
+        return Ok(());
+    };
+
+    let kept: Vec<SwarmBranchOutcome> = branch_outcomes.iter().filter(|b| b.kept).cloned().collect();
+    if kept.is_empty() {
+        println!("\n=== Swarm Git Branches (base: {}) ===", repo.base_head_short);
+        println!("(no new commits were produced by any agent; skipping merge into '{target}')");
+        for b in branch_outcomes.iter().filter(|b| !b.kept) {
+            println!("\n- '{}': no commits (temporary branch removed)", b.agent_name);
+        }
+        println!("\nComms log directory: {}", commdir.display());
+        if let Some(log_path) = log_file {
+            println!("Saved activity log to: {}", log_path.display());
+        }
+        return Ok(());
+    }
+
+    let branch_label = if kept.len() == 1 { "branch" } else { "branches" };
+    let _ = writeln!(
+        log_writer,
+        "\n[ai swarm] Merging {} agent {} into target branch '{}'...",
+        kept.len(),
+        branch_label,
+        target
+    );
+    let _ = log_writer.flush();
+
+    let merge_result = merge_swarm_branches(repo, target, &kept, |conflict| {
+        let _ = writeln!(
+            log_writer,
+            "[ai swarm] Merge conflict merging '{}' into '{}' ({} conflicted file(s)); invoking merge agent...",
+            conflict.source_branch,
+            conflict.target_branch,
+            conflict.conflicted_files.len()
+        );
+        let _ = log_writer.flush();
+        let merge_opts = MergeAgentOptions {
+            command: merge_command.to_string(),
+            conflict: conflict.clone(),
+            max_iterations,
+            overrides: base_overrides.clone(),
+        };
+        run_merge_agent_loop_with_log(
+            config,
+            &merge_opts,
+            ctx,
+            inspector,
+            log_writer,
+            |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+        )
+    });
+
+    match merge_result {
+        Ok(merge_outcome) => {
+            let action = if merge_outcome.branch_created {
+                "created"
+            } else {
+                "updated"
+            };
+            let _ = writeln!(
+                log_writer,
+                "[ai swarm] Target branch '{}' {} at {}",
+                merge_outcome.target_branch, action, merge_outcome.final_head_short
+            );
+            let _ = log_writer.flush();
+            print_swarm_merge_summary(
+                repo,
+                commdir,
+                &merge_outcome,
+                branch_outcomes,
+                log_file,
+            );
+            Ok(())
+        }
+        Err(err) => {
+            print_swarm_git_summary(repo, commdir, branch_outcomes, log_file);
+            Err(err).with_context(|| {
+                format!(
+                    "failed to merge swarm branches into '{target}' (committed agent branches have been preserved)"
+                )
+            })
+        }
+    }
+}
+
+fn print_swarm_merge_summary(
+    repo: &GitRepoInfo,
+    commdir: &Path,
+    merge_outcome: &SwarmMergeOutcome,
+    branch_outcomes: &[SwarmBranchOutcome],
+    log_file: Option<&Path>,
+) {
+    let repo_esc = shell_escape(&repo.repo_root.to_string_lossy());
+    let target_esc = shell_escape(&merge_outcome.target_branch);
+    let action = if merge_outcome.branch_created {
+        "created"
+    } else {
+        "updated"
+    };
+
+    println!(
+        "\n=== Swarm Git Merge (target: {}, {}) ===",
+        merge_outcome.target_branch, action
+    );
+    println!(
+        "Target branch '{}' is now at {} (was {}).",
+        merge_outcome.target_branch,
+        merge_outcome.final_head_short,
+        merge_outcome.previous_head_short
+    );
+
+    for m in &merge_outcome.merged_branches {
+        let commit_label = if m.commit_count == 1 {
+            "commit"
+        } else {
+            "commits"
+        };
+        let method_desc = match &m.method {
+            BranchMergeMethod::FastForward => "fast-forward".to_string(),
+            BranchMergeMethod::AlreadyUpToDate => "already up to date".to_string(),
+            BranchMergeMethod::GitMerge => "merged cleanly".to_string(),
+            BranchMergeMethod::AgentResolved {
+                conflicted_files,
+                iterations_run,
+                ..
+            } => {
+                let iter_label = if *iterations_run == 1 {
+                    "iteration"
+                } else {
+                    "iterations"
+                };
+                format!(
+                    "resolved by merge agent in {} {} (conflicts: {})",
+                    iterations_run,
+                    iter_label,
+                    conflicted_files.join(", ")
+                )
+            }
+        };
+        println!(
+            "\n- '{}': merged '{}' ({} {}) [{}]",
+            m.agent_name, m.branch, m.commit_count, commit_label, method_desc
+        );
+        if let BranchMergeMethod::AgentResolved { summary, .. } = &m.method {
+            if !summary.trim().is_empty() {
+                println!("  Merge summary:\n{}", indent_block(summary, "    "));
+            }
+        }
+    }
+
+    if !merge_outcome.deleted_swarm_branches.is_empty() {
+        println!(
+            "\nCleaned up {} temporary swarm branch(es).",
+            merge_outcome.deleted_swarm_branches.len()
+        );
+    }
+
+    for b in branch_outcomes.iter().filter(|b| !b.kept) {
+        println!("\n- '{}': no commits (temporary branch removed)", b.agent_name);
+    }
+
+    println!(
+        "\nReview: git -C {repo_esc} diff {}..{target_esc}",
+        merge_outcome.previous_head_short
+    );
+    println!("\nComms log directory: {}", commdir.display());
+    if let Some(log_path) = log_file {
+        println!("Saved activity log to: {}", log_path.display());
+    }
 }
 
 fn print_swarm_git_summary(
@@ -1352,6 +1612,7 @@ mod tests {
         assert!(new_args.cwd.is_none());
         assert!(new_args.commdir.is_none());
         assert!(new_args.name.is_none());
+        assert!(new_args.branch.is_none());
         assert!(new_args.prompt.is_none());
         assert!(!new_args.force);
 
@@ -1365,6 +1626,8 @@ mod tests {
             "/tmp/comms",
             "--name",
             "coder-1",
+            "--branch",
+            "feature/widgets",
             "--prompt",
             "build feature X",
             "--force",
@@ -1381,6 +1644,7 @@ mod tests {
         assert_eq!(new_args.cwd.as_deref(), Some("/tmp/repo"));
         assert_eq!(new_args.commdir.as_deref(), Some("/tmp/comms"));
         assert_eq!(new_args.name.as_deref(), Some("coder-1"));
+        assert_eq!(new_args.branch.as_deref(), Some("feature/widgets"));
         assert_eq!(new_args.prompt.as_deref(), Some("build feature X"));
         assert!(new_args.force);
     }
@@ -1446,6 +1710,7 @@ mod tests {
         assert!(swarm.command.is_none());
         assert!(swarm.prompt.is_empty());
         assert!(swarm.name.is_none());
+        assert!(swarm.branch.is_none());
         assert_eq!(swarm.max_iterations, DEFAULT_MAX_ITERATIONS);
         assert!(!swarm.dry_run);
         assert!(!swarm.no_prompt);
@@ -1471,6 +1736,8 @@ mod tests {
             "/tmp/swarm.log",
             "--name",
             "worker_a",
+            "--branch",
+            "feature/swarm-out",
             "my-proj.yaml",
             "agy",
             "fix",
@@ -1487,6 +1754,7 @@ mod tests {
         assert_eq!(swarm.backend, Some(BackendKind::Bwrap));
         assert_eq!(swarm.max_iterations, 4);
         assert_eq!(swarm.name.as_deref(), Some("worker_a"));
+        assert_eq!(swarm.branch.as_deref(), Some("feature/swarm-out"));
         assert_eq!(swarm.project, PathBuf::from("my-proj.yaml"));
         assert_eq!(swarm.command.as_deref(), Some("agy"));
         assert_eq!(swarm.prompt, vec!["fix", "the", "bug"]);

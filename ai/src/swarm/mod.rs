@@ -1,11 +1,12 @@
 pub mod git;
 
 use crate::swarm::git::{
-    SwarmGitContext, SwarmGitPlan, WorktreeInspector, WorktreeSnapshot,
+    conflicted_files, is_git_ancestor, is_merge_in_progress, MergeConflictContext,
+    MergeResolutionResult, SwarmGitContext, SwarmGitPlan, WorktreeInspector, WorktreeSnapshot,
 };
 use crate::isolate::config::{Config, WorkdirAccess};
 use crate::isolate::runner::{
-    build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
+    build_invocation, ExtraMount, HostContext, Invocation, InvocationOverrides, RunOutput,
     COMMS_SOCKET_CONTAINER_PATH,
 };
 use crate::project::ResolvedAgentInstance;
@@ -135,16 +136,28 @@ pub fn render_git_coordination_prompt_section(gc: &SwarmGitContext) -> String {
         out.push_str(&format!(
             "- Commit logical, verified units of work directly onto `{branch}` (`git add ... && git commit -m \"...\"`).\n\
              - Do NOT run `git push`, rewrite other agents' branches, or switch away from `{branch}`.\n\
-             - To inspect or integrate teammate work, use `git log {base}..<branch>`, `git diff {base}..<branch>`, `git cherry-pick <sha>`, or `git merge <branch>`.\n\
-             - Coordinate commits, branch updates, and merge/review handoffs with teammates via `comms`.\n\n",
+             - To inspect or integrate teammate work, use `git log {base}..<branch>`, `git diff {base}..<branch>`, `git cherry-pick <sha>`, or `git merge <branch>`.\n",
             base = gc.base_commit_short
         ));
+        if let Some(target) = &gc.target_branch {
+            out.push_str(&format!(
+                "- When the swarm finishes, completed branches will be merged into `{target}` automatically; keep committing directly onto `{branch}`.\n"
+            ));
+        }
+        out.push_str(
+            "- Coordinate commits, branch updates, and merge/review handoffs with teammates via `comms`.\n\n",
+        );
     } else {
         out.push_str(&format!(
-            "- Inspect teammate commits and diffs using `git log {base}..<branch>`, `git diff {base}..<branch>`, and `git show <sha>`.\n\
-             - Share review findings and concrete commit/file feedback via `comms`.\n\n",
+            "- Inspect teammate commits and diffs using `git log {base}..<branch>`, `git diff {base}..<branch>`, and `git show <sha>`.\n",
             base = gc.base_commit_short
         ));
+        if let Some(target) = &gc.target_branch {
+            out.push_str(&format!(
+                "- When the swarm finishes, completed teammate branches will be merged into `{target}`.\n"
+            ));
+        }
+        out.push_str("- Share review findings and concrete commit/file feedback via `comms`.\n\n");
     }
 
     out
@@ -197,6 +210,11 @@ pub fn effective_agent_overrides(opts: &AgentOptions) -> InvocationOverrides {
         effective
             .extra_env
             .insert("ISOLATE_SWARM_BASE".to_string(), gc.base_commit.clone());
+        if let Some(target) = &gc.target_branch {
+            effective
+                .extra_env
+                .insert("ISOLATE_SWARM_TARGET_BRANCH".to_string(), target.clone());
+        }
         if let Some(branch) = &gc.branch {
             effective
                 .extra_env
@@ -1101,4 +1119,475 @@ fn log_worktree_progress_with_prefix(
             }
         }
     }
+}
+
+/// Configuration for the autonomous merge-conflict resolution agent invoked when
+/// merging a swarm branch into the configured target branch encounters conflicts.
+#[derive(Debug, Clone)]
+pub struct MergeAgentOptions {
+    pub command: String,
+    pub conflict: MergeConflictContext,
+    pub max_iterations: usize,
+    pub overrides: InvocationOverrides,
+}
+
+/// Returns `InvocationOverrides` wired for the merge-conflict resolution container
+/// (read-write merge worktree, shared `.git` mount, and git committer identity).
+pub fn effective_merge_agent_overrides(opts: &MergeAgentOptions) -> InvocationOverrides {
+    let mut effective = opts.overrides.clone();
+    effective.workdir_access = Some(WorkdirAccess::ReadWrite);
+    effective.comms_socket_dir = None;
+    let git_mount = ExtraMount {
+        source: opts.conflict.git_common_dir.clone(),
+        target: opts.conflict.git_common_dir.clone(),
+        readonly: false,
+    };
+    if !effective.extra_mounts.contains(&git_mount) {
+        effective.extra_mounts.push(git_mount);
+    }
+    effective.extra_env.insert(
+        "ISOLATE_SWARM_TARGET_BRANCH".to_string(),
+        opts.conflict.target_branch.clone(),
+    );
+    effective.extra_env.insert(
+        "ISOLATE_SWARM_MERGE_SOURCE".to_string(),
+        opts.conflict.source_branch.clone(),
+    );
+    effective
+        .extra_env
+        .insert("GIT_AUTHOR_NAME".to_string(), "swarm-merger".to_string());
+    effective.extra_env.insert(
+        "GIT_AUTHOR_EMAIL".to_string(),
+        "swarm-merger@swarm.local".to_string(),
+    );
+    effective
+        .extra_env
+        .insert("GIT_COMMITTER_NAME".to_string(), "swarm-merger".to_string());
+    effective.extra_env.insert(
+        "GIT_COMMITTER_EMAIL".to_string(),
+        "swarm-merger@swarm.local".to_string(),
+    );
+    effective
+        .extra_env
+        .insert("GIT_CONFIG_COUNT".to_string(), "1".to_string());
+    effective
+        .extra_env
+        .insert("GIT_CONFIG_KEY_0".to_string(), "commit.gpgsign".to_string());
+    effective
+        .extra_env
+        .insert("GIT_CONFIG_VALUE_0".to_string(), "false".to_string());
+    effective
+}
+
+/// Context used to render the prompt for a merge-conflict resolution iteration.
+#[derive(Debug, Clone)]
+pub struct MergeConflictPromptContext<'a> {
+    pub conflict: &'a MergeConflictContext,
+    pub current_conflicted_files: &'a [String],
+    pub merge_in_progress: bool,
+    pub iteration: usize,
+    pub max_iterations: usize,
+    pub previous_summary: Option<&'a str>,
+    pub previous_next_steps: Option<&'a str>,
+    pub feedback_note: Option<&'a str>,
+    pub worktree: &'a WorktreeSnapshot,
+}
+
+/// Renders the autonomous merge-conflict resolution prompt passed to the merge agent.
+pub fn build_merge_conflict_prompt(pctx: &MergeConflictPromptContext<'_>) -> String {
+    let c = pctx.conflict;
+    let mut out = format!(
+        "You are an autonomous merge-resolution agent running inside an isolated container.\n\
+         A coding swarm has finished, and merging agent `{agent}`'s branch `{source}` into target branch `{target}` encountered git merge conflicts.\n\
+         Your job is to resolve all conflicts cleanly in this temporary merge worktree, verify the merged result, and complete the merge commit.\n\n\
+         ## Merge Context\n\
+         - Target branch: `{target}` (pre-merge commit `{pre}`)\n\
+         - Source branch being merged: `{source}` (from agent `{agent}`)\n",
+        agent = c.agent_name,
+        source = c.source_branch,
+        target = c.target_branch,
+        pre = c.pre_merge_head,
+    );
+
+    if !c.already_merged.is_empty() {
+        let merged_list: Vec<String> = c
+            .already_merged
+            .iter()
+            .map(|(name, br)| format!("`{name}` (`{br}`)"))
+            .collect();
+        out.push_str(&format!(
+            "- Branches already merged into `{}` in this run: {}\n",
+            c.target_branch,
+            merged_list.join(", ")
+        ));
+    }
+
+    if !c.source_commits_oneline.trim().is_empty() {
+        out.push_str(&format!(
+            "- Commits on `{}`:\n```\n{}\n```\n",
+            c.source_branch,
+            truncate_utf8(c.source_commits_oneline.trim(), MAX_CONTEXT_SECTION_BYTES)
+        ));
+    }
+
+    if !pctx.current_conflicted_files.is_empty() {
+        out.push_str("- Currently conflicted files:\n");
+        for f in pctx.current_conflicted_files {
+            out.push_str(&format!("  - `{f}`\n"));
+        }
+    } else if pctx.merge_in_progress {
+        out.push_str("- No unmerged paths remain, but `MERGE_HEAD` is still active (the merge commit has not been created yet).\n");
+    }
+    out.push('\n');
+
+    out.push_str(&format!(
+        "## Iteration\nIteration {} of {}.\n\n",
+        pctx.iteration, pctx.max_iterations
+    ));
+
+    out.push_str(&format!(
+        "## Rules\n\
+         1. Inspect the conflicted files and git history (`git status`, `git diff`, `git log HEAD..MERGE_HEAD`, `git log MERGE_HEAD..HEAD`) to understand both sides.\n\
+         2. Resolve every conflict cleanly so the intended behavior of both `{target}` and `{source}` is preserved, with zero leftover conflict markers (`<<<<<<<`, `=======`, `>>>>>>>`).\n\
+         3. Verify the merged code (build, tests, or careful inspection) as thoroughly as this environment allows before committing.\n\
+         4. Stage all resolved files (`git add ...`) and complete the merge commit (`git commit --no-edit` or `git commit -m \"...\"`).\n\
+         5. Do NOT run `git merge --abort`, `git reset --hard`, `git push`, or discard commits from either `{target}` or `{source}`.\n\
+         6. Only set `<done>true</done>` once all conflicts are resolved, the merge commit is created, and `git status` is clean.\n\n",
+        target = c.target_branch,
+        source = c.source_branch,
+    ));
+
+    if pctx.iteration > 1 {
+        out.push_str("## Context From Previous Iteration\n");
+        if let Some(summary) = pctx.previous_summary.filter(|s| !s.trim().is_empty()) {
+            out.push_str("Previous summary:\n");
+            out.push_str(&truncate_utf8(summary.trim(), MAX_CONTEXT_SECTION_BYTES));
+            out.push_str("\n\n");
+        }
+        if let Some(next) = pctx.previous_next_steps.filter(|s| !s.trim().is_empty()) {
+            out.push_str("Remaining next steps:\n");
+            out.push_str(&truncate_utf8(next.trim(), MAX_CONTEXT_SECTION_BYTES));
+            out.push_str("\n\n");
+        }
+        if let Some(note) = pctx.feedback_note.filter(|s| !s.trim().is_empty()) {
+            out.push_str("Orchestrator note:\n");
+            out.push_str(&truncate_utf8(note.trim(), MAX_CONTEXT_SECTION_BYTES));
+            out.push_str("\n\n");
+        }
+    }
+
+    if pctx.worktree.is_git_repo {
+        out.push_str("## Current Working Tree State (Host Git)\n");
+        if pctx.worktree.has_changes() {
+            out.push_str("`git status --short`:\n```\n");
+            out.push_str(&truncate_utf8(
+                pctx.worktree.status_short.trim(),
+                MAX_CONTEXT_SECTION_BYTES,
+            ));
+            out.push_str("\n```\n\n");
+        } else {
+            out.push_str("Working tree is currently clean.\n\n");
+        }
+    }
+
+    out.push_str(
+        "## Required Final Status Block\n\
+         End your response with the following exact tag structure so the orchestrator can parse your status:\n\
+         <ai_agent_status>\n\
+         <done>true or false</done>\n\
+         <summary>\n\
+         Concise description of how you resolved the merge conflicts and what checks you ran.\n\
+         </summary>\n\
+         <next_steps>\n\
+         Concrete remaining work for the next iteration (leave empty if done is true).\n\
+         </next_steps>\n\
+         <commit_message>\n\
+         Optional short summary of the merge commit.\n\
+         </commit_message>\n\
+         </ai_agent_status>\n",
+    );
+
+    out
+}
+
+/// Runs the autonomous merge-conflict resolution agent loop against `opts.conflict.workdir`
+/// until all conflicts are resolved, the merge commit is completed, and git post-conditions pass.
+pub fn run_merge_agent_loop_with_log<F>(
+    config: &Config,
+    opts: &MergeAgentOptions,
+    ctx: &HostContext,
+    inspector: &dyn WorktreeInspector,
+    log: &mut dyn Write,
+    mut runner: F,
+) -> Result<MergeResolutionResult>
+where
+    F: FnMut(&Invocation, &mut dyn FnMut(&str)) -> Result<RunOutput>,
+{
+    validate_agent_command(&opts.command)?;
+    if opts.max_iterations == 0 {
+        bail!("--max-iterations must be at least 1");
+    }
+
+    let mut container_ctx = ctx.clone();
+    container_ctx.cwd = opts.conflict.workdir.clone();
+    container_ctx.is_tty = false;
+
+    let overrides = effective_merge_agent_overrides(opts);
+    let log_prefix = format!("[ai swarm:merge:{}]", opts.conflict.agent_name);
+
+    let _ = writeln!(
+        log,
+        "\n{log_prefix} Resolving merge conflict for '{}' -> '{}'",
+        opts.conflict.source_branch, opts.conflict.target_branch
+    );
+    let _ = writeln!(
+        log,
+        "{log_prefix}   workdir: {}",
+        container_ctx.cwd.display()
+    );
+    if !opts.conflict.conflicted_files.is_empty() {
+        let _ = writeln!(
+            log,
+            "{log_prefix}   conflicted files: {}",
+            opts.conflict.conflicted_files.join(", ")
+        );
+    }
+    let _ = writeln!(
+        log,
+        "{log_prefix}   max_iterations: {}",
+        opts.max_iterations
+    );
+    let _ = log.flush();
+
+    let mut current_worktree = inspector.snapshot(&container_ctx.cwd);
+    let mut previous_summary: Option<String> = None;
+    let mut previous_next_steps: Option<String> = None;
+    let mut feedback_note: Option<String> = None;
+
+    for iteration in 1..=opts.max_iterations {
+        let cur_conflicts = conflicted_files(&container_ctx.cwd);
+        let cur_in_progress = is_merge_in_progress(&container_ctx.cwd);
+        let iter_prompt = build_merge_conflict_prompt(&MergeConflictPromptContext {
+            conflict: &opts.conflict,
+            current_conflicted_files: &cur_conflicts,
+            merge_in_progress: cur_in_progress,
+            iteration,
+            max_iterations: opts.max_iterations,
+            previous_summary: previous_summary.as_deref(),
+            previous_next_steps: previous_next_steps.as_deref(),
+            feedback_note: feedback_note.as_deref(),
+            worktree: &current_worktree,
+        });
+
+        let cmd_args = build_agent_command_args(&opts.command, &iter_prompt)?;
+        let invocation = build_invocation(
+            config,
+            &opts.command,
+            &cmd_args,
+            &overrides,
+            &container_ctx,
+        )?;
+
+        let _ = writeln!(
+            log,
+            "\n{log_prefix} === Merge Iteration {}/{} ===",
+            iteration, opts.max_iterations
+        );
+        let _ = log.flush();
+
+        let started_at = Instant::now();
+        let mut streamed_any_line = false;
+        let mut status_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
+        let run_out = {
+            let mut on_line = |line: &str| {
+                streamed_any_line = true;
+                if let Some(visible) = status_filter.filter_line(line) {
+                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                    let _ = log.flush();
+                }
+            };
+            runner(&invocation, &mut on_line)?
+        };
+        let elapsed_secs = started_at.elapsed().as_secs_f64();
+
+        if !run_out.success {
+            let code_desc = match run_out.exit_code {
+                Some(code) => format!("exit code {code}"),
+                None => "terminated by signal".to_string(),
+            };
+            let _ = writeln!(
+                log,
+                "{log_prefix}   status: failed ({code_desc}) after {elapsed_secs:.1}s"
+            );
+            let _ = log.flush();
+            let snippet = truncate_utf8(run_out.stdout.trim(), 512);
+            if snippet.is_empty() {
+                bail!(
+                    "merge agent ('{}') failed on iteration {} ({})",
+                    opts.command,
+                    iteration,
+                    code_desc
+                );
+            } else {
+                bail!(
+                    "merge agent ('{}') failed on iteration {} ({}):\n{}",
+                    opts.command,
+                    iteration,
+                    code_desc,
+                    snippet
+                );
+            }
+        }
+
+        if !streamed_any_line {
+            let mut replay_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
+            for line in run_out.stdout.lines() {
+                if let Some(visible) = replay_filter.filter_line(line) {
+                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                }
+            }
+        }
+
+        let after_worktree = inspector.snapshot(&container_ctx.cwd);
+        let parsed = parse_iteration_status(&run_out.stdout);
+        let _ = writeln!(log, "{log_prefix}   duration: {elapsed_secs:.1}s");
+
+        match parsed {
+            Some(status) if status.done => {
+                log_multiline_field_with_prefix(
+                    log,
+                    &log_prefix,
+                    "what the merge agent did",
+                    &status.summary,
+                );
+                log_worktree_progress_with_prefix(
+                    log,
+                    &log_prefix,
+                    &current_worktree,
+                    &after_worktree,
+                );
+
+                let after_conflicts = conflicted_files(&container_ctx.cwd);
+                let after_in_progress = is_merge_in_progress(&container_ctx.cwd);
+                let validation_err = if !after_conflicts.is_empty() {
+                    Some(format!(
+                        "Unresolved merge conflicts remain in: {}. Resolve all conflict markers, stage the files with `git add`, and complete the merge commit.",
+                        after_conflicts.join(", ")
+                    ))
+                } else if after_in_progress {
+                    Some(
+                        "All conflicts appear resolved, but the merge commit has not been finalized yet (`MERGE_HEAD` is still present). Stage your resolved files (`git add ...`) and run `git commit --no-edit` to complete the merge."
+                            .to_string(),
+                    )
+                } else if !is_git_ancestor(
+                    &container_ctx.cwd,
+                    &opts.conflict.source_branch,
+                    "HEAD",
+                ) {
+                    Some(format!(
+                        "Branch '{}' is not merged into HEAD (the merge may have been aborted or reset). Run `git merge {}`, resolve all conflicts cleanly, and commit the merge.",
+                        opts.conflict.source_branch, opts.conflict.source_branch
+                    ))
+                } else if !is_git_ancestor(
+                    &container_ctx.cwd,
+                    &opts.conflict.pre_merge_head,
+                    "HEAD",
+                ) {
+                    Some(format!(
+                        "Previous target commit '{}' is no longer an ancestor of HEAD. Do not rewrite or discard existing commits on '{}'.",
+                        opts.conflict.pre_merge_head, opts.conflict.target_branch
+                    ))
+                } else if after_worktree.has_changes() {
+                    Some(
+                        "The merge worktree still has uncommitted changes. Clean up temporary files or commit your resolved changes so `git status` is clean."
+                            .to_string(),
+                    )
+                } else {
+                    None
+                };
+
+                if let Some(reason) = validation_err {
+                    let _ = writeln!(
+                        log,
+                        "{log_prefix}   status: incomplete ({})",
+                        single_line_preview(&reason, 200)
+                    );
+                    let _ = log.flush();
+                    previous_summary = non_empty_multiline(&status.summary);
+                    previous_next_steps = None;
+                    feedback_note = Some(reason);
+                } else {
+                    let _ = writeln!(log, "{log_prefix}   status: merge conflict resolved");
+                    let _ = log.flush();
+                    return Ok(MergeResolutionResult {
+                        iterations_run: iteration,
+                        summary: status.summary,
+                    });
+                }
+            }
+            Some(status) => {
+                log_multiline_field_with_prefix(
+                    log,
+                    &log_prefix,
+                    "what the merge agent did",
+                    &status.summary,
+                );
+                log_worktree_progress_with_prefix(
+                    log,
+                    &log_prefix,
+                    &current_worktree,
+                    &after_worktree,
+                );
+                let _ = writeln!(log, "{log_prefix}   status: continuing");
+                if let Some(next) = &status.next_steps {
+                    log_multiline_field_with_prefix(log, &log_prefix, "next steps", next);
+                }
+                let _ = log.flush();
+                previous_summary = non_empty_multiline(&status.summary);
+                previous_next_steps = status.next_steps;
+                feedback_note = None;
+            }
+            None => {
+                log_worktree_progress_with_prefix(
+                    log,
+                    &log_prefix,
+                    &current_worktree,
+                    &after_worktree,
+                );
+                let _ = writeln!(
+                    log,
+                    "{log_prefix}   status: continuing (no <ai_agent_status> block found; reminding merge agent)"
+                );
+                let _ = log.flush();
+                previous_summary = non_empty_multiline(&truncate_utf8(
+                    run_out.stdout.trim(),
+                    MAX_CONTEXT_SECTION_BYTES,
+                ));
+                previous_next_steps = None;
+                feedback_note = Some(
+                    "Your previous response did not end with a valid <ai_agent_status> block. Verify conflict resolution, ensure the merge commit is complete, and end your response with <ai_agent_status>...</ai_agent_status>."
+                        .to_string(),
+                );
+            }
+        }
+
+        current_worktree = after_worktree;
+    }
+
+    let last_detail = feedback_note
+        .or(previous_next_steps)
+        .or(previous_summary)
+        .unwrap_or_else(|| "no status summary reported".to_string());
+    let _ = writeln!(
+        log,
+        "\n{log_prefix} Stopped: reached max iterations ({}) without completing merge conflict resolution.",
+        opts.max_iterations
+    );
+    let _ = log.flush();
+    bail!(
+        "merge agent did not resolve conflicts for '{}' within {} iterations (last status: {})",
+        opts.conflict.source_branch,
+        opts.max_iterations,
+        last_detail
+    )
 }

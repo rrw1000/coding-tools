@@ -146,13 +146,13 @@ ai agent --backend bwrap . "Add unit tests"
 
 ## `ai project new`
 
-Creates a default project YAML file defining `name`, `cwd`, `commdir`, `prompt`, and an `agents` composition stanza for use with `ai swarm` and `ai review`:
+Creates a default project YAML file defining `name`, `cwd`, `commdir`, optional `branch`, `prompt`, and an `agents` composition stanza for use with `ai swarm` and `ai review`:
 
 ```bash
 ai project new <FILENAME>
 ai project new project.yaml
 ai project new my-project.yaml
-ai project new --cwd /path/to/repo --commdir /tmp/comms --name coder-1 --prompt "Add tests" coder.yaml
+ai project new --cwd /path/to/repo --commdir /tmp/comms --name coder-1 --branch feature/widgets --prompt "Add tests" coder.yaml
 ai project new --force project.yaml
 ```
 
@@ -165,6 +165,7 @@ Example generated `project.yaml`:
 name: my-project
 cwd: .
 commdir: ./comms
+# branch: swarm/output  # Optional: git branch to merge completed swarm work into (created if missing)
 prompt: |
   Describe the task for the agent here.
 
@@ -185,6 +186,7 @@ agents:
 ```
 
 - Relative `cwd` and `commdir` paths are resolved relative to the directory containing the project YAML file, and `~` is expanded to `$HOME`.
+- Optional `branch`: target git branch name into which `ai swarm` merges completed agent branches when the swarm finishes (created from the swarm's base commit if it does not yet exist; overridable via `ai swarm --branch <BRANCH>`).
 - If `name` is omitted in a hand-written YAML file, it defaults to a sanitized form of the file stem (or parent directory for `project.yaml`).
 - Each entry in `agents:` supports:
   - `name`: role base name (`count: 1` runs as `<name>`; `count > 1` spawns `<name>-1`, `<name>-2`, ..., `<name>-<count>` concurrently).
@@ -210,6 +212,7 @@ ai swarm project.yaml
 ai swarm project.yaml agy
 ai swarm project.yaml agy "Override shared project prompt on the command line"
 ai swarm --name coder-2 solo-project.yaml
+ai swarm --branch feature/widgets project.yaml
 ai swarm --max-iterations 5 project.yaml
 ai swarm --dry-run project.yaml
 ai swarm --no-prompt project.yaml
@@ -226,7 +229,12 @@ ai swarm --backend bwrap project.yaml
 5. Tells each agent its name, its branch, its teammates' branches, and how to coordinate via `git` and the built-in `comms` CLI (`comms announce`, `comms send [--to <agent>] [--reply-to <id>]`, `comms list`, `comms who`).
 6. Runs all expanded agent instances concurrently, invoking `agy` non-interactively (`--dangerously-skip-permissions --output-format text --print <prompt>`) up to `max_iterations` (default: 10), feeding host-side worktree `git status` / `git diff --stat` and prior summaries into each iteration.
 7. Streams a live per-iteration activity log to `stderr` (and optionally `--log-file <PATH>`), prefixed with `[ai swarm:<name>]` for multi-agent swarms.
-8. Stops the communication server cleanly once all agents finish, auto-commits any leftover uncommitted edits in writable worktrees onto their branches, removes the temporary worktrees (pruning empty branches with no commits), and prints a summary of kept agent branches with ready-to-run `git diff` and `git merge` commands.
+8. Stops the communication server cleanly once all agents finish, auto-commits any leftover uncommitted edits in writable worktrees onto their branches, and removes the temporary worktrees (pruning empty branches with no commits).
+9. If `branch` is configured in `<PROJECT>` (or passed via `--branch <BRANCH>`) and all agents succeeded with at least one commit, merges the completed agent branches into that target branch inside a temporary merge worktree (creating the target branch from the swarm base commit if it does not yet exist):
+   - Attempts a fast host-side `git merge` for each branch first.
+   - If a merge conflict occurs, launches an isolated merge-resolution agent in the merge worktree to resolve conflicts, verify, and complete the merge commit.
+   - Once every branch is cleanly merged, updates (or creates) the target branch atomically and deletes the temporary `swarm/<run-id>/<agent>` branches. If any agent or merge fails, the target branch is left untouched and all committed `swarm/<run-id>/<agent>` branches are preserved.
+   - If no target `branch` is configured, prints a summary of kept agent branches with ready-to-run `git diff` and `git merge` commands.
 
 ## `ai review`
 

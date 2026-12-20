@@ -57,6 +57,7 @@ fn create_and_load_project_yaml_with_relative_and_tilde_paths() {
     assert_eq!(loaded.name, "my-app");
     assert_eq!(loaded.cwd, work_dir.join("."));
     assert_eq!(loaded.commdir, work_dir.join("./comms"));
+    assert_eq!(loaded.branch, None);
     assert_eq!(loaded.prompt.as_deref(), Some(DEFAULT_PROJECT_PROMPT));
     assert_eq!(loaded.agents.len(), 2);
     assert_eq!(loaded.agents[0].name, "coder");
@@ -81,6 +82,7 @@ fn create_and_load_project_yaml_with_relative_and_tilde_paths() {
         name: Some("worker_1".to_string()),
         cwd: Some("~/repo".to_string()),
         commdir: Some("~/shared/comms".to_string()),
+        branch: Some("feature/widgets".to_string()),
         prompt: Some("Step 1: fix #42\nStep 2: add tests".to_string()),
         force: true,
     })
@@ -89,10 +91,28 @@ fn create_and_load_project_yaml_with_relative_and_tilde_paths() {
     assert_eq!(reloaded.name, "worker_1");
     assert_eq!(reloaded.cwd, home.join("repo"));
     assert_eq!(reloaded.commdir, home.join("shared/comms"));
+    assert_eq!(reloaded.branch.as_deref(), Some("feature/widgets"));
     assert_eq!(
         reloaded.prompt.as_deref(),
         Some("Step 1: fix #42\nStep 2: add tests")
     );
+
+    // Invalid branch names in project YAML or NewProjectOptions are rejected.
+    let bad_branch_err = create_project_file(&NewProjectOptions {
+        path: tmp.path().join("bad-branch.yaml"),
+        branch: Some("bad..branch".to_string()),
+        ..NewProjectOptions::default()
+    })
+    .unwrap_err();
+    assert!(bad_branch_err.to_string().contains("branch"));
+
+    let bad_yaml = tmp.path().join("bad-branch-load.yaml");
+    fs::write(
+        &bad_yaml,
+        "cwd: ./my-app\ncommdir: ./comms\nbranch: -starts-with-dash\nprompt: hi\n",
+    )
+    .unwrap();
+    assert!(load_project(&bad_yaml, &home).is_err());
 
     // 4. Minimal hand-written YAML omitting `name` derives a valid name from the file stem.
     let minimal = tmp.path().join("backend-worker.yaml");

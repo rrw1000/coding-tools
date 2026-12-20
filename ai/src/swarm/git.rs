@@ -414,6 +414,117 @@ pub struct GitRepoInfo {
     pub initially_dirty: bool,
 }
 
+/// Validates that `branch` is a safe, well-formed git local branch name (matching
+/// `git check-ref-format --branch`).
+pub fn validate_branch_name(branch: &str) -> Result<()> {
+    if branch.is_empty() {
+        bail!("git branch name cannot be empty");
+    }
+    if branch.trim() != branch {
+        bail!(
+            "invalid git branch name '{}': cannot have leading or trailing whitespace",
+            branch
+        );
+    }
+    if branch.starts_with('-') {
+        bail!(
+            "invalid git branch name '{}': cannot start with '-'",
+            branch
+        );
+    }
+    if branch == "@" || branch == "HEAD" {
+        bail!("invalid git branch name '{}'", branch);
+    }
+    if branch.starts_with('/') || branch.ends_with('/') || branch.contains("//") {
+        bail!(
+            "invalid git branch name '{}': cannot start/end with '/' or contain '//'",
+            branch
+        );
+    }
+    if branch.contains("..") || branch.contains("@{") {
+        bail!(
+            "invalid git branch name '{}': cannot contain '..' or '@{{'",
+            branch
+        );
+    }
+    if branch.bytes().any(|b| {
+        b <= 0x20
+            || b == 0x7f
+            || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+    }) {
+        bail!(
+            "invalid git branch name '{}': contains whitespace, control, or forbidden git ref characters",
+            branch
+        );
+    }
+    for component in branch.split('/') {
+        if component.is_empty()
+            || component.starts_with('.')
+            || component.ends_with('.')
+            || component.ends_with(".lock")
+        {
+            bail!(
+                "invalid git branch name '{}': invalid path component '{}'",
+                branch,
+                component
+            );
+        }
+    }
+    Ok(())
+}
+
+/// Returns `true` if `workdir` currently has an in-progress git merge (`MERGE_HEAD` exists).
+pub fn is_merge_in_progress(workdir: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["rev-parse", "--verify", "-q", "MERGE_HEAD"])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+/// Returns the list of currently unmerged (conflicted) paths in `workdir`.
+pub fn conflicted_files(workdir: &Path) -> Vec<String> {
+    run_git_stdout(workdir, &["diff", "--name-only", "--diff-filter=U"])
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Returns `true` if `ancestor` is an ancestor of (or equal to) `descendant` in `workdir`.
+pub fn is_git_ancestor(workdir: &Path, ancestor: &str, descendant: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(workdir)
+        .args(["merge-base", "--is-ancestor", ancestor, descendant])
+        .status()
+        .is_ok_and(|s| s.success())
+}
+
+/// Finds the worktree path where local branch `branch` is currently checked out, if any.
+pub fn find_worktree_for_branch(repo_root: &Path, branch: &str) -> Option<PathBuf> {
+    let raw = run_git_stdout(repo_root, &["worktree", "list", "--porcelain"])?;
+    let target_ref = format!("refs/heads/{branch}");
+    let mut current_wt: Option<PathBuf> = None;
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            current_wt = None;
+            continue;
+        }
+        if let Some(path) = line.strip_prefix("worktree ") {
+            current_wt = Some(PathBuf::from(path));
+        } else if let Some(br) = line.strip_prefix("branch ") {
+            if br.trim() == target_ref {
+                return current_wt;
+            }
+        }
+    }
+    None
+}
+
 /// Git branch/coordination metadata injected into a swarm agent's prompt and environment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwarmGitContext {
@@ -425,6 +536,8 @@ pub struct SwarmGitContext {
     pub branch: Option<String>,
     /// `(teammate_name, branch_name)` pairs for writable teammates in this swarm.
     pub teammate_branches: Vec<(String, String)>,
+    /// Optional configured target branch into which completed swarm branches will be merged.
+    pub target_branch: Option<String>,
 }
 
 /// Per-agent git workspace assignment within a swarm run.
@@ -447,6 +560,7 @@ pub struct SwarmGitPlan {
     pub repo: GitRepoInfo,
     pub worktrees_root: PathBuf,
     pub workspaces: Vec<SwarmAgentGitWorkspace>,
+    pub target_branch: Option<String>,
 }
 
 /// Final summary for a writable agent's git branch after worktree cleanup.
@@ -630,7 +744,14 @@ impl SwarmGitPlan {
             repo,
             worktrees_root,
             workspaces,
+            target_branch: None,
         }
+    }
+
+    /// Attaches an optional target merge branch to this plan.
+    pub fn with_target_branch(mut self, target_branch: Option<String>) -> Self {
+        self.target_branch = target_branch;
+        self
     }
 
     /// Returns the workspace assigned to `agent_name`, if present in this plan.
@@ -654,6 +775,7 @@ impl SwarmGitPlan {
             base_commit_short: self.repo.base_head_short.clone(),
             branch,
             teammate_branches,
+            target_branch: self.target_branch.clone(),
         }
     }
 
@@ -681,7 +803,17 @@ impl SwarmGitPlan {
 impl SwarmGitGuard {
     /// Creates real per-agent git worktrees and branches for all writable instances in `instances`.
     pub fn create(repo: GitRepoInfo, instances: &[ResolvedAgentInstance]) -> Result<Self> {
-        let plan = SwarmGitPlan::build(repo, instances);
+        Self::create_with_target(repo, instances, None)
+    }
+
+    /// Creates real per-agent git worktrees and branches for all writable instances in `instances`,
+    /// recording an optional target merge branch in the plan.
+    pub fn create_with_target(
+        repo: GitRepoInfo,
+        instances: &[ResolvedAgentInstance],
+        target_branch: Option<String>,
+    ) -> Result<Self> {
+        let plan = SwarmGitPlan::build(repo, instances).with_target_branch(target_branch);
         let has_writable = plan.workspaces.iter().any(|w| !w.readonly);
         if has_writable {
             fs::create_dir_all(&plan.worktrees_root).with_context(|| {
@@ -917,4 +1049,450 @@ fn prune_worktrees(repo_root: &Path) {
         .arg(repo_root)
         .args(["worktree", "prune"])
         .output();
+}
+
+/// How a single agent branch was integrated into the swarm target branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BranchMergeMethod {
+    /// Target branch fast-forwarded directly to the agent branch.
+    FastForward,
+    /// Agent branch was already contained in the target branch.
+    AlreadyUpToDate,
+    /// Clean 3-way git merge with no conflicts.
+    GitMerge,
+    /// Merge conflict occurred and was resolved by the isolated merge agent.
+    AgentResolved {
+        conflicted_files: Vec<String>,
+        iterations_run: usize,
+        summary: String,
+    },
+}
+
+/// Outcome of merging one agent's branch into the target branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergedBranchRecord {
+    pub agent_name: String,
+    pub branch: String,
+    pub commit_count: usize,
+    pub method: BranchMergeMethod,
+}
+
+/// Context passed to the conflict-resolution callback (isolated merge agent) when
+/// `git merge` reports conflicts in the temporary merge worktree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeConflictContext {
+    /// Temporary merge worktree path (detached at the current target branch tip, mid-merge).
+    pub workdir: PathBuf,
+    /// Shared `.git` common directory to bind-mount read-write into the merge container.
+    pub git_common_dir: PathBuf,
+    /// Target branch name being constructed/updated.
+    pub target_branch: String,
+    /// Agent name whose branch is being merged.
+    pub agent_name: String,
+    /// Agent's swarm branch name being merged into `HEAD`.
+    pub source_branch: String,
+    /// Commit SHA of `HEAD` right before `git merge <source_branch>` started.
+    pub pre_merge_head: String,
+    /// List of currently unmerged/conflicted paths (`git diff --name-only --diff-filter=U`).
+    pub conflicted_files: Vec<String>,
+    /// Oneline commit summary of `source_branch`.
+    pub source_commits_oneline: String,
+    /// Already-merged `(agent_name, branch_name)` pairs in this run.
+    pub already_merged: Vec<(String, String)>,
+}
+
+/// Result returned by a conflict-resolution callback after resolving conflicts and committing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MergeResolutionResult {
+    pub iterations_run: usize,
+    pub summary: String,
+}
+
+/// Final summary of merging completed swarm branches into a configured target branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmMergeOutcome {
+    pub target_branch: String,
+    /// `true` if `target_branch` was newly created; `false` if an existing branch was updated.
+    pub branch_created: bool,
+    /// Previous commit SHA of `target_branch` (or `repo.base_head` if newly created).
+    pub previous_head: String,
+    pub previous_head_short: String,
+    /// Final commit SHA of `target_branch` after all merges.
+    pub final_head: String,
+    pub final_head_short: String,
+    /// Per-branch merge outcomes in merge order.
+    pub merged_branches: Vec<MergedBranchRecord>,
+    /// Temporary `swarm/*` branches deleted after the target branch was updated.
+    pub deleted_swarm_branches: Vec<String>,
+}
+
+struct TempMergeWorktreeGuard {
+    repo_root: PathBuf,
+    merge_root: PathBuf,
+    workdir: PathBuf,
+}
+
+impl TempMergeWorktreeGuard {
+    fn create_detached(
+        repo_root: &Path,
+        merge_root: PathBuf,
+        workdir: PathBuf,
+        start_commit: &str,
+    ) -> Result<Self> {
+        fs::create_dir_all(&merge_root).with_context(|| {
+            format!(
+                "failed to create swarm merge worktree directory '{}'",
+                merge_root.display()
+            )
+        })?;
+        fs::set_permissions(&merge_root, fs::Permissions::from_mode(0o700)).with_context(|| {
+            format!(
+                "failed to set permissions on swarm merge worktree directory '{}'",
+                merge_root.display()
+            )
+        })?;
+
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args([
+                "worktree",
+                "add",
+                "--detach",
+                &workdir.to_string_lossy(),
+                start_commit,
+            ])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to run 'git worktree add --detach' at '{}'",
+                    workdir.display()
+                )
+            })?;
+        if !out.status.success() {
+            let _ = fs::remove_dir_all(&merge_root);
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "failed to create temporary merge worktree at '{}': {}",
+                workdir.display(),
+                stderr.trim()
+            );
+        }
+
+        Ok(Self {
+            repo_root: repo_root.to_path_buf(),
+            merge_root,
+            workdir,
+        })
+    }
+}
+
+impl Drop for TempMergeWorktreeGuard {
+    fn drop(&mut self) {
+        remove_worktree(&self.repo_root, &self.workdir);
+        let _ = fs::remove_dir_all(&self.merge_root);
+        prune_worktrees(&self.repo_root);
+    }
+}
+
+/// Merges all `kept_branches` into `target_branch` (creating `target_branch` from `repo.base_head`
+/// if it does not yet exist).
+///
+/// Merges happen inside an isolated temporary worktree so the host repository working tree is never
+/// left half-merged on failure. For each branch, host `git merge` is attempted first; if a merge
+/// conflict occurs, `resolve_conflict` is invoked to resolve and commit the merge.
+///
+/// Once every branch is cleanly merged, `target_branch` is updated atomically (or fast-forwarded in
+/// place if currently checked out in a clean worktree), the temporary merge worktree is removed,
+/// and the merged per-agent `swarm/*` branches are deleted.
+pub fn merge_swarm_branches<F>(
+    repo: &GitRepoInfo,
+    target_branch: &str,
+    kept_branches: &[SwarmBranchOutcome],
+    mut resolve_conflict: F,
+) -> Result<SwarmMergeOutcome>
+where
+    F: FnMut(&MergeConflictContext) -> Result<MergeResolutionResult>,
+{
+    validate_branch_name(target_branch)?;
+    if kept_branches.is_empty() {
+        bail!("no agent branches with commits to merge into '{target_branch}'");
+    }
+
+    let existed = branch_exists(&repo.repo_root, target_branch);
+    let checked_out_wt = if existed {
+        find_worktree_for_branch(&repo.repo_root, target_branch)
+    } else {
+        None
+    };
+
+    if let Some(ref wt_path) = checked_out_wt {
+        let dirty_tracked = run_git_stdout(
+            wt_path,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+        if dirty_tracked {
+            bail!(
+                "cannot merge into branch '{}' because it is currently checked out with uncommitted changes in '{}'; commit or stash those changes, or switch branches (agent branches have been kept)",
+                target_branch,
+                wt_path.display()
+            );
+        }
+    }
+
+    let start_commit = if existed {
+        run_git_stdout(
+            &repo.repo_root,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{target_branch}^{{commit}}"),
+            ],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("failed to resolve existing target branch '{target_branch}'"))?
+    } else {
+        repo.base_head.clone()
+    };
+    let start_commit_short =
+        run_git_stdout(&repo.repo_root, &["rev-parse", "--short", &start_commit])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| start_commit.chars().take(7).collect());
+
+    let seq = SWARM_GIT_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stamp = format_utc_run_stamp();
+    let merge_root = std::env::temp_dir().join(format!(
+        "ai-swarm-merge-{}-{stamp}-{seq}",
+        std::process::id()
+    ));
+    let merge_workdir = merge_root.join("worktree");
+    let wt_guard = TempMergeWorktreeGuard::create_detached(
+        &repo.repo_root,
+        merge_root,
+        merge_workdir.clone(),
+        &start_commit,
+    )?;
+
+    let mut merged_branches = Vec::with_capacity(kept_branches.len());
+    let mut already_merged: Vec<(String, String)> = Vec::new();
+
+    for b in kept_branches {
+        let pre_merge_head = run_git_stdout(&merge_workdir, &["rev-parse", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .context("failed to read HEAD in temporary merge worktree")?;
+
+        if is_git_ancestor(&merge_workdir, &b.branch, "HEAD") {
+            merged_branches.push(MergedBranchRecord {
+                agent_name: b.agent_name.clone(),
+                branch: b.branch.clone(),
+                commit_count: b.commit_count,
+                method: BranchMergeMethod::AlreadyUpToDate,
+            });
+            already_merged.push((b.agent_name.clone(), b.branch.clone()));
+            continue;
+        }
+
+        let will_ff = is_git_ancestor(&merge_workdir, "HEAD", &b.branch);
+        let merge_msg = format!("Merge swarm branch '{}' into {}", b.branch, target_branch);
+        let merge_out = Command::new("git")
+            .arg("-C")
+            .arg(&merge_workdir)
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "merge",
+                "--no-edit",
+                "-m",
+                &merge_msg,
+                &b.branch,
+            ])
+            .env("GIT_AUTHOR_NAME", "ai-swarm")
+            .env("GIT_AUTHOR_EMAIL", "swarm@swarm.local")
+            .env("GIT_COMMITTER_NAME", "ai-swarm")
+            .env("GIT_COMMITTER_EMAIL", "swarm@swarm.local")
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to run 'git merge' for branch '{}' into '{}'",
+                    b.branch, target_branch
+                )
+            })?;
+
+        if merge_out.status.success() {
+            let method = if will_ff {
+                BranchMergeMethod::FastForward
+            } else {
+                BranchMergeMethod::GitMerge
+            };
+            merged_branches.push(MergedBranchRecord {
+                agent_name: b.agent_name.clone(),
+                branch: b.branch.clone(),
+                commit_count: b.commit_count,
+                method,
+            });
+            already_merged.push((b.agent_name.clone(), b.branch.clone()));
+            continue;
+        }
+
+        let conflicts = conflicted_files(&merge_workdir);
+        let in_progress = is_merge_in_progress(&merge_workdir);
+        if conflicts.is_empty() && !in_progress {
+            let stderr = String::from_utf8_lossy(&merge_out.stderr);
+            let stdout = String::from_utf8_lossy(&merge_out.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            bail!(
+                "git merge of '{}' into '{}' failed: {}",
+                b.branch,
+                target_branch,
+                detail
+            );
+        }
+
+        let conflict_ctx = MergeConflictContext {
+            workdir: merge_workdir.clone(),
+            git_common_dir: repo.git_common_dir.clone(),
+            target_branch: target_branch.to_string(),
+            agent_name: b.agent_name.clone(),
+            source_branch: b.branch.clone(),
+            pre_merge_head: pre_merge_head.clone(),
+            conflicted_files: conflicts.clone(),
+            source_commits_oneline: b.commits_oneline.clone(),
+            already_merged: already_merged.clone(),
+        };
+
+        let res = resolve_conflict(&conflict_ctx).with_context(|| {
+            format!(
+                "failed to resolve merge conflicts for '{}' into '{}'",
+                b.branch, target_branch
+            )
+        })?;
+
+        let remaining_conflicts = conflicted_files(&merge_workdir);
+        if !remaining_conflicts.is_empty() {
+            bail!(
+                "merge conflict resolution for '{}' left unresolved files: {}",
+                b.branch,
+                remaining_conflicts.join(", ")
+            );
+        }
+        if is_merge_in_progress(&merge_workdir) {
+            bail!(
+                "merge conflict resolution for '{}' did not complete the merge commit (MERGE_HEAD still present)",
+                b.branch
+            );
+        }
+        let dirty = run_git_stdout(&merge_workdir, &["status", "--porcelain", "--", "."])
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
+        if dirty {
+            bail!(
+                "merge conflict resolution for '{}' left uncommitted changes in the merge worktree",
+                b.branch
+            );
+        }
+        if !is_git_ancestor(&merge_workdir, &b.branch, "HEAD") {
+            bail!(
+                "merge conflict resolution finished, but '{}' is not merged into HEAD",
+                b.branch
+            );
+        }
+        if !is_git_ancestor(&merge_workdir, &pre_merge_head, "HEAD") {
+            bail!(
+                "merge conflict resolution finished, but previous target branch history ({}) is no longer an ancestor of HEAD",
+                pre_merge_head
+            );
+        }
+
+        merged_branches.push(MergedBranchRecord {
+            agent_name: b.agent_name.clone(),
+            branch: b.branch.clone(),
+            commit_count: b.commit_count,
+            method: BranchMergeMethod::AgentResolved {
+                conflicted_files: conflicts,
+                iterations_run: res.iterations_run,
+                summary: res.summary,
+            },
+        });
+        already_merged.push((b.agent_name.clone(), b.branch.clone()));
+    }
+
+    let final_head = run_git_stdout(&merge_workdir, &["rev-parse", "HEAD"])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .context("failed to read final HEAD in temporary merge worktree")?;
+    let final_head_short = run_git_stdout(&repo.repo_root, &["rev-parse", "--short", &final_head])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| final_head.chars().take(7).collect());
+
+    if let Some(ref wt_path) = checked_out_wt {
+        let ff_out = Command::new("git")
+            .arg("-C")
+            .arg(wt_path)
+            .args(["merge", "--ff-only", &final_head])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to fast-forward checked-out branch '{}' in '{}'",
+                    target_branch,
+                    wt_path.display()
+                )
+            })?;
+        if !ff_out.status.success() {
+            let stderr = String::from_utf8_lossy(&ff_out.stderr);
+            bail!(
+                "failed to fast-forward checked-out branch '{}' in '{}': {} (agent branches have been kept)",
+                target_branch,
+                wt_path.display(),
+                stderr.trim()
+            );
+        }
+    } else {
+        let full_ref = format!("refs/heads/{target_branch}");
+        let old_oid = if existed { start_commit.as_str() } else { "" };
+        let upd = Command::new("git")
+            .arg("-C")
+            .arg(&repo.repo_root)
+            .args(["update-ref", &full_ref, &final_head, old_oid])
+            .output()
+            .with_context(|| format!("failed to update git ref '{full_ref}'"))?;
+        if !upd.status.success() {
+            let stderr = String::from_utf8_lossy(&upd.stderr);
+            bail!(
+                "failed to update target branch '{}': {} (agent branches have been kept)",
+                target_branch,
+                stderr.trim()
+            );
+        }
+    }
+
+    drop(wt_guard);
+
+    let mut deleted_swarm_branches = Vec::new();
+    for b in kept_branches {
+        if b.branch != target_branch {
+            delete_branch(&repo.repo_root, &b.branch);
+            deleted_swarm_branches.push(b.branch.clone());
+        }
+    }
+
+    Ok(SwarmMergeOutcome {
+        target_branch: target_branch.to_string(),
+        branch_created: !existed,
+        previous_head: start_commit,
+        previous_head_short: start_commit_short,
+        final_head,
+        final_head_short,
+        merged_branches,
+        deleted_swarm_branches,
+    })
 }

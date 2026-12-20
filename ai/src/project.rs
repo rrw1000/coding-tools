@@ -1,3 +1,4 @@
+use crate::swarm::git::validate_branch_name;
 use crate::swarm::{validate_agent_command, validate_agent_name};
 use crate::isolate::config::expand_tilde;
 use anyhow::{bail, Context, Result};
@@ -65,6 +66,10 @@ pub struct ProjectConfig {
     pub cwd: String,
     /// Shared host directory where the communication server logs all messages.
     pub commdir: String,
+    /// Optional target git branch name into which completed swarm work is merged
+    /// (created if it does not exist).
+    #[serde(default)]
+    pub branch: Option<String>,
     /// Shared project goal / task prompt (for `ai swarm`) or review focus (for `ai review`).
     #[serde(default)]
     pub prompt: Option<String>,
@@ -81,6 +86,7 @@ pub struct ResolvedProject {
     pub name: String,
     pub cwd: PathBuf,
     pub commdir: PathBuf,
+    pub branch: Option<String>,
     pub prompt: Option<String>,
     pub agents: Vec<AgentCompositionEntry>,
 }
@@ -235,6 +241,7 @@ pub struct NewProjectOptions {
     pub name: Option<String>,
     pub cwd: Option<String>,
     pub commdir: Option<String>,
+    pub branch: Option<String>,
     pub prompt: Option<String>,
     pub force: bool,
 }
@@ -246,6 +253,7 @@ impl Default for NewProjectOptions {
             name: None,
             cwd: None,
             commdir: None,
+            branch: None,
             prompt: None,
             force: false,
         }
@@ -336,6 +344,21 @@ pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
         None => derive_agent_name(path),
     };
 
+    let branch = match cfg.branch {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                validate_branch_name(trimmed).with_context(|| {
+                    format!("invalid 'branch' in project file '{}'", path.display())
+                })?;
+                Some(trimmed.to_string())
+            }
+        }
+        None => None,
+    };
+
     let prompt = cfg
         .prompt
         .map(|p| p.replace("\r\n", "\n").trim().to_string())
@@ -346,6 +369,7 @@ pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
         name,
         cwd,
         commdir,
+        branch,
         prompt,
         agents: cfg.agents,
     })
@@ -357,10 +381,20 @@ fn yaml_scalar(value: &str) -> String {
 }
 
 /// Renders a commented default project YAML document that round-trips cleanly through [`load_project`].
-pub fn render_default_project_yaml(name: &str, cwd: &str, commdir: &str, prompt: &str) -> String {
+pub fn render_default_project_yaml(
+    name: &str,
+    cwd: &str,
+    commdir: &str,
+    branch: Option<&str>,
+    prompt: &str,
+) -> String {
     let name_yaml = yaml_scalar(name);
     let cwd_yaml = yaml_scalar(cwd);
     let commdir_yaml = yaml_scalar(commdir);
+    let branch_line = match branch {
+        Some(b) => format!("branch: {}\n", yaml_scalar(b)),
+        None => "# branch: swarm/output  # Optional: git branch to merge completed swarm work into (created if missing)\n".to_string(),
+    };
 
     let normalized_prompt = prompt.replace("\r\n", "\n");
     let mut prompt_block = String::new();
@@ -381,6 +415,7 @@ pub fn render_default_project_yaml(name: &str, cwd: &str, commdir: &str, prompt:
             "name: {name_yaml}\n",
             "cwd: {cwd_yaml}\n",
             "commdir: {commdir_yaml}\n",
+            "{branch_line}",
             "prompt: |\n",
             "{prompt_block}",
             "\n",
@@ -402,6 +437,7 @@ pub fn render_default_project_yaml(name: &str, cwd: &str, commdir: &str, prompt:
         name_yaml = name_yaml,
         cwd_yaml = cwd_yaml,
         commdir_yaml = commdir_yaml,
+        branch_line = branch_line,
         prompt_block = prompt_block,
     )
 }
@@ -425,6 +461,14 @@ pub fn create_project_file(opts: &NewProjectOptions) -> Result<PathBuf> {
     if commdir.trim().is_empty() {
         bail!("--commdir cannot be empty");
     }
+    let branch = match opts.branch.as_deref() {
+        Some(b) => {
+            let trimmed = b.trim();
+            validate_branch_name(trimmed).context("invalid --branch value")?;
+            Some(trimmed)
+        }
+        None => None,
+    };
     let prompt = opts.prompt.as_deref().unwrap_or(DEFAULT_PROJECT_PROMPT);
 
     if let Some(parent) = opts.path.parent() {
@@ -438,7 +482,7 @@ pub fn create_project_file(opts: &NewProjectOptions) -> Result<PathBuf> {
         }
     }
 
-    let content = render_default_project_yaml(&name, cwd, commdir, prompt);
+    let content = render_default_project_yaml(&name, cwd, commdir, branch, prompt);
 
     if opts.force {
         fs::write(&opts.path, content.as_bytes()).with_context(|| {

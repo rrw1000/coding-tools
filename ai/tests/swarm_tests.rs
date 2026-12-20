@@ -1,11 +1,13 @@
 use ai::swarm::git::{
-    ensure_git_repository, stage_and_commit, write_commit_message, GitWorktreeInspector,
+    ensure_git_repository, merge_swarm_branches, stage_and_commit, validate_branch_name,
+    write_commit_message, BranchMergeMethod, GitWorktreeInspector, MergeResolutionResult,
     SwarmGitGuard, WorktreeInspector, WorktreeSnapshot, COMMIT_MSG_FILENAME,
 };
 use ai::swarm::{
     build_agent_command_args, build_first_invocation, effective_agent_overrides,
     parse_iteration_status, run_agent_composition_with_log, run_agent_loop,
-    run_agent_loop_with_log, validate_agent_command, AgentOptions, IterationStatus,
+    run_agent_loop_with_log, run_merge_agent_loop_with_log, validate_agent_command, AgentOptions,
+    IterationStatus, MergeAgentOptions,
 };
 use ai::isolate::config::{
     default_config_path, ubuntu_image, BackendKind, Config, DEFAULT_CONFIG_YAML,
@@ -1991,4 +1993,693 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
     .unwrap();
     assert!(branches.contains(&o1.branch));
     assert!(!branches.contains(&o2.branch));
+}
+
+#[test]
+fn validates_git_branch_names() {
+    for good in [
+        "main",
+        "feature/widgets",
+        "swarm/output-1",
+        "release_v1.2.3",
+        "a/b/c",
+    ] {
+        assert!(
+            validate_branch_name(good).is_ok(),
+            "expected valid branch name {good:?}"
+        );
+    }
+    for bad in [
+        "",
+        "   ",
+        " leading",
+        "-dash",
+        "@",
+        "HEAD",
+        "/leading-slash",
+        "trailing-slash/",
+        "double//slash",
+        "bad..dots",
+        "bad@{ref}",
+        "has space",
+        "tilde~1",
+        "caret^2",
+        "colon:ref",
+        "glob*",
+        "a/.hidden",
+        "a/trailing.",
+        "a/foo.lock",
+    ] {
+        assert!(
+            validate_branch_name(bad).is_err(),
+            "expected invalid branch name {bad:?}"
+        );
+    }
+}
+
+fn git_in(dir: &Path, args: &[&str]) -> String {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "git {:?} failed in {}: {}",
+        args,
+        dir.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+#[test]
+fn merge_swarm_branches_creates_and_updates_target_branch_and_cleans_up() {
+    let tmp = TempDir::new("swarm-merge-clean");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let instances = vec![
+        ResolvedAgentInstance {
+            name: "coder-1".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "p1".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+        ResolvedAgentInstance {
+            name: "coder-2".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "p2".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+    ];
+
+    // 1. Target branch does not exist yet -> created from base, both disjoint branches merged,
+    //    temporary swarm/* branches deleted, host working tree untouched.
+    let repo_info = ensure_git_repository(&repo).unwrap();
+    let guard = SwarmGitGuard::create_with_target(
+        repo_info.clone(),
+        &instances,
+        Some("feature/widgets".to_string()),
+    )
+    .unwrap();
+    let ws1 = guard.plan().workspace_for("coder-1").unwrap().clone();
+    let ws2 = guard.plan().workspace_for("coder-2").unwrap().clone();
+
+    fs::write(ws1.workdir.join("one.txt"), "from coder-1\n").unwrap();
+    fs::write(ws2.workdir.join("two.txt"), "from coder-2\n").unwrap();
+
+    let outcomes = guard.finalize(&[
+        ("coder-1", Some("feat: add one.txt")),
+        ("coder-2", Some("feat: add two.txt")),
+    ]);
+    let kept: Vec<_> = outcomes.iter().filter(|o| o.kept).cloned().collect();
+    assert_eq!(kept.len(), 2);
+
+    let merge_res = merge_swarm_branches(&repo_info, "feature/widgets", &kept, |_ctx| {
+        panic!("clean merge must not invoke conflict resolver")
+    })
+    .unwrap();
+    assert!(merge_res.branch_created);
+    assert_eq!(merge_res.target_branch, "feature/widgets");
+    assert_eq!(merge_res.merged_branches.len(), 2);
+    assert_eq!(merge_res.merged_branches[0].method, BranchMergeMethod::FastForward);
+    assert_eq!(merge_res.merged_branches[1].method, BranchMergeMethod::GitMerge);
+    assert_eq!(merge_res.deleted_swarm_branches.len(), 2);
+
+    assert_eq!(
+        git_in(&repo, &["show", "feature/widgets:one.txt"]).trim(),
+        "from coder-1"
+    );
+    assert_eq!(
+        git_in(&repo, &["show", "feature/widgets:two.txt"]).trim(),
+        "from coder-2"
+    );
+    // Temporary swarm/* branches deleted and no leftover worktrees.
+    assert!(git_in(&repo, &["branch", "--list", "swarm/*"]).trim().is_empty());
+    assert_eq!(
+        git_in(&repo, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+    // Host working tree (still on initial branch) is untouched.
+    assert!(!repo.join("one.txt").exists());
+    assert!(!repo.join("two.txt").exists());
+
+    // 2. Target branch already exists (not checked out) -> updated cleanly with new commits.
+    let single_instance = vec![instances[0].clone()];
+    let repo_info2 = ensure_git_repository(&repo).unwrap();
+    let guard2 = SwarmGitGuard::create(repo_info2.clone(), &single_instance).unwrap();
+    let ws_next = guard2.plan().workspace_for("coder-1").unwrap().clone();
+    fs::write(ws_next.workdir.join("three.txt"), "from run 2\n").unwrap();
+    let outcomes2 = guard2.finalize(&[("coder-1", Some("feat: add three.txt"))]);
+    let kept2: Vec<_> = outcomes2.iter().filter(|o| o.kept).cloned().collect();
+
+    let merge_res2 = merge_swarm_branches(&repo_info2, "feature/widgets", &kept2, |_ctx| {
+        panic!("clean merge into existing branch must not invoke conflict resolver")
+    })
+    .unwrap();
+    assert!(!merge_res2.branch_created);
+    assert_eq!(
+        git_in(&repo, &["show", "feature/widgets:one.txt"]).trim(),
+        "from coder-1"
+    );
+    assert_eq!(
+        git_in(&repo, &["show", "feature/widgets:three.txt"]).trim(),
+        "from run 2"
+    );
+    assert!(git_in(&repo, &["branch", "--list", "swarm/*"]).trim().is_empty());
+
+    // 3. Target branch IS currently checked out in `repo`:
+    //    3a. Dirty tracked working tree refuses safely and preserves swarm/* branch.
+    let current_branch = git_in(&repo, &["symbolic-ref", "--short", "HEAD"])
+        .trim()
+        .to_string();
+    let repo_info3 = ensure_git_repository(&repo).unwrap();
+    let guard3 = SwarmGitGuard::create(repo_info3.clone(), &single_instance).unwrap();
+    let ws3 = guard3.plan().workspace_for("coder-1").unwrap().clone();
+    fs::write(ws3.workdir.join("four.txt"), "from run 3\n").unwrap();
+    let outcomes3 = guard3.finalize(&[("coder-1", Some("feat: add four.txt"))]);
+    let kept3: Vec<_> = outcomes3.iter().filter(|o| o.kept).cloned().collect();
+
+    // Dirty a tracked file in host repo.
+    fs::write(repo.join("README.md"), "# dirty host edit\n").unwrap();
+    let dirty_err =
+        merge_swarm_branches(&repo_info3, &current_branch, &kept3, |_| unreachable!())
+            .unwrap_err();
+    assert!(dirty_err.to_string().contains("uncommitted changes"));
+    // Swarm branch was preserved!
+    assert!(git_in(&repo, &["branch", "--list", "swarm/*"]).contains(&kept3[0].branch));
+
+    //    3b. Clean tracked working tree (even with an untracked project.yaml!) fast-forwards cleanly!
+    git_in(&repo, &["checkout", "--", "README.md"]);
+    fs::write(repo.join("untracked-project.yaml"), "cwd: .\n").unwrap();
+    let merge_res3 =
+        merge_swarm_branches(&repo_info3, &current_branch, &kept3, |_| unreachable!()).unwrap();
+    assert!(!merge_res3.branch_created);
+    assert_eq!(fs::read_to_string(repo.join("four.txt")).unwrap(), "from run 3\n");
+    assert!(repo.join("untracked-project.yaml").exists());
+    assert!(git_in(&repo, &["branch", "--list", "swarm/*"]).trim().is_empty());
+}
+
+#[test]
+fn merge_swarm_branches_handles_conflicts_and_aborts_safely_on_failure() {
+    let tmp = TempDir::new("swarm-merge-conflict");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let instances = vec![
+        ResolvedAgentInstance {
+            name: "coder-1".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "p1".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+        ResolvedAgentInstance {
+            name: "coder-2".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "p2".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+    ];
+
+    let repo_info = ensure_git_repository(&repo).unwrap();
+    let guard = SwarmGitGuard::create(repo_info.clone(), &instances).unwrap();
+    let ws1 = guard.plan().workspace_for("coder-1").unwrap().clone();
+    let ws2 = guard.plan().workspace_for("coder-2").unwrap().clone();
+
+    // Both agents edit README.md with conflicting content.
+    fs::write(ws1.workdir.join("README.md"), "# repo by coder-1\n").unwrap();
+    fs::write(ws2.workdir.join("README.md"), "# repo by coder-2\n").unwrap();
+
+    let outcomes = guard.finalize(&[
+        ("coder-1", Some("docs: update README from coder-1")),
+        ("coder-2", Some("docs: update README from coder-2")),
+    ]);
+    let kept: Vec<_> = outcomes.iter().filter(|o| o.kept).cloned().collect();
+    assert_eq!(kept.len(), 2);
+
+    // 1. If conflict resolver cheats by running `git merge --abort`, merge_swarm_branches rejects
+    //    it, does NOT create the target branch, and preserves both swarm/* branches.
+    let abort_err = merge_swarm_branches(&repo_info, "feature/aborted", &kept, |ctx| {
+        assert_eq!(ctx.conflicted_files, vec!["README.md".to_string()]);
+        git_in(&ctx.workdir, &["merge", "--abort"]);
+        Ok(MergeResolutionResult {
+            iterations_run: 1,
+            summary: "aborted".to_string(),
+        })
+    })
+    .unwrap_err();
+    assert!(
+        abort_err.to_string().contains("not merged into HEAD"),
+        "unexpected error: {abort_err}"
+    );
+    assert!(git_in(&repo, &["branch", "--list", "feature/aborted"])
+        .trim()
+        .is_empty());
+    let preserved = git_in(&repo, &["branch", "--list", "swarm/*"]);
+    assert!(preserved.contains(&kept[0].branch) && preserved.contains(&kept[1].branch));
+
+    // 2. When conflict resolver resolves README.md and commits, target branch is created and
+    //    temporary swarm/* branches are cleaned up.
+    let mut saw_conflict = false;
+    let merge_res = merge_swarm_branches(&repo_info, "feature/resolved", &kept, |ctx| {
+        saw_conflict = true;
+        assert_eq!(ctx.target_branch, "feature/resolved");
+        assert_eq!(ctx.agent_name, "coder-2");
+        assert_eq!(ctx.conflicted_files, vec!["README.md".to_string()]);
+        assert_eq!(ctx.already_merged.len(), 1);
+        assert_eq!(ctx.already_merged[0].0, "coder-1");
+
+        fs::write(
+            ctx.workdir.join("README.md"),
+            "# repo by coder-1 and coder-2\n",
+        )
+        .unwrap();
+        git_in(&ctx.workdir, &["add", "README.md"]);
+        git_in(
+            &ctx.workdir,
+            &["-c", "commit.gpgsign=false", "commit", "--no-edit"],
+        );
+        Ok(MergeResolutionResult {
+            iterations_run: 1,
+            summary: "Combined README edits from coder-1 and coder-2".to_string(),
+        })
+    })
+    .unwrap();
+    assert!(saw_conflict);
+    assert!(merge_res.branch_created);
+    assert_eq!(
+        git_in(&repo, &["show", "feature/resolved:README.md"]).trim(),
+        "# repo by coder-1 and coder-2"
+    );
+    assert!(matches!(
+        &merge_res.merged_branches[1].method,
+        BranchMergeMethod::AgentResolved {
+            conflicted_files,
+            iterations_run: 1,
+            ..
+        } if conflicted_files == &vec!["README.md".to_string()]
+    ));
+    assert!(git_in(&repo, &["branch", "--list", "swarm/*"]).trim().is_empty());
+    assert_eq!(
+        git_in(&repo, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
+}
+
+#[test]
+fn merge_agent_loop_retries_until_conflicts_are_resolved_and_committed() {
+    let tmp = TempDir::new("merge-agent-loop");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+
+    let instances = vec![
+        ResolvedAgentInstance {
+            name: "coder-1".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "p1".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+        ResolvedAgentInstance {
+            name: "coder-2".to_string(),
+            role: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "p2".to_string(),
+            readonly: false,
+            max_iterations: 2,
+        },
+    ];
+    let repo_info = ensure_git_repository(&repo).unwrap();
+    let guard = SwarmGitGuard::create(repo_info.clone(), &instances).unwrap();
+    let ws1 = guard.plan().workspace_for("coder-1").unwrap().clone();
+    let ws2 = guard.plan().workspace_for("coder-2").unwrap().clone();
+    fs::write(ws1.workdir.join("README.md"), "line from coder-1\n").unwrap();
+    fs::write(ws2.workdir.join("README.md"), "line from coder-2\n").unwrap();
+    let outcomes = guard.finalize(&[
+        ("coder-1", Some("feat: coder-1 README")),
+        ("coder-2", Some("feat: coder-2 README")),
+    ]);
+    let kept: Vec<_> = outcomes.iter().filter(|o| o.kept).cloned().collect();
+
+    let mut seen_prompts = Vec::new();
+    let mut log_buf = Vec::new();
+    let inspector = GitWorktreeInspector;
+
+    let merge_res = merge_swarm_branches(&repo_info, "feature/agent-loop", &kept, |conflict| {
+        let merge_opts = MergeAgentOptions {
+            command: "agy".to_string(),
+            conflict: conflict.clone(),
+            max_iterations: 4,
+            overrides: InvocationOverrides::default(),
+        };
+        let mut iter_count = 0usize;
+        run_merge_agent_loop_with_log(
+            &cfg,
+            &merge_opts,
+            &ctx,
+            &inspector,
+            &mut log_buf,
+            |inv, _on_line| {
+                iter_count += 1;
+                let print_idx = inv.args.iter().position(|a| a == "--print").unwrap();
+                seen_prompts.push(inv.args[print_idx + 1].clone());
+
+                match iter_count {
+                    1 => {
+                        // Prematurely claims done while README.md is still conflicted.
+                    }
+                    2 => {
+                        // Resolves and stages README.md, but forgets to run `git commit`.
+                        fs::write(
+                            conflict.workdir.join("README.md"),
+                            "line from coder-1 + coder-2\n",
+                        )
+                        .unwrap();
+                        git_in(&conflict.workdir, &["add", "README.md"]);
+                    }
+                    3 => {
+                        // Completes the merge commit!
+                        git_in(
+                            &conflict.workdir,
+                            &["-c", "commit.gpgsign=false", "commit", "--no-edit"],
+                        );
+                    }
+                    _ => panic!("unexpected extra merge iteration"),
+                }
+
+                Ok(RunOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: format!(
+                        "Merge attempt {iter_count}\n\
+                         <ai_agent_status>\n\
+                         <done>true</done>\n\
+                         <summary>Resolved conflict on attempt {iter_count}</summary>\n\
+                         <next_steps></next_steps>\n\
+                         <commit_message></commit_message>\n\
+                         </ai_agent_status>\n"
+                    ),
+                })
+            },
+        )
+    })
+    .unwrap();
+
+    assert_eq!(seen_prompts.len(), 3);
+    assert!(seen_prompts[0].contains("feature/agent-loop"));
+    assert!(seen_prompts[0].contains("`README.md`"));
+    assert!(seen_prompts[1].contains("Unresolved merge conflicts remain"));
+    assert!(seen_prompts[2].contains("MERGE_HEAD"));
+
+    assert_eq!(
+        git_in(&repo, &["show", "feature/agent-loop:README.md"]).trim(),
+        "line from coder-1 + coder-2"
+    );
+    assert!(matches!(
+        &merge_res.merged_branches[1].method,
+        BranchMergeMethod::AgentResolved {
+            iterations_run: 3,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn cli_swarm_merges_into_configured_branch_and_resolves_conflicts_via_agent() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let tmp = TempDir::new("cli-swarm-merge-e2e");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("team.yaml");
+    let local_bin = home.join(".local/bin");
+    let fake_bin = tmp.path().join("fake-bin");
+    let scripts_dir = tmp.path().join("comms-scripts");
+
+    fs::create_dir_all(&target_dir).unwrap();
+    init_git_repo(&target_dir);
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&scripts_dir).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+
+    let server_js = scripts_dir.join("server.js");
+    let cli_js = scripts_dir.join("cli.js");
+    fs::write(&server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
+    fs::write(&cli_js, ISOLATE_COMMS_CLI_SCRIPT).unwrap();
+
+    fs::write(
+        &project_file,
+        format!(
+            r#"cwd: {}
+commdir: {}
+branch: feature/widgets
+prompt: Build widget module
+agents:
+  - name: coder
+    count: 2
+    prompt: Implement and test widget code.
+  - name: reviewer
+    count: 1
+    readonly: true
+    prompt: Review coder output.
+"#,
+            target_dir.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    // 1. `--dry-run` shows configured target branch and `--branch` CLI override.
+    let dry = Command::new(bin)
+        .env("HOME", &home)
+        .args(["swarm", "--dry-run", project_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
+    let dry_stdout = String::from_utf8_lossy(&dry.stdout);
+    assert!(dry_stdout.contains("target branch: feature/widgets"));
+    assert!(dry_stdout.contains("ISOLATE_SWARM_TARGET_BRANCH=feature/widgets"));
+
+    let dry_override = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "swarm",
+            "--dry-run",
+            "--branch",
+            "feature/cli-override",
+            project_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(dry_override.status.success());
+    assert!(String::from_utf8_lossy(&dry_override.stdout)
+        .contains("target branch: feature/cli-override"));
+
+    // Fake docker script supporting both normal swarm agents (disjoint or conflicting via
+    // TEST_CONFLICT_MODE=1) and the conflict-resolution merge agent!
+    let merge_agent_marker = tmp.path().join("merge-agent-ran.txt");
+    let fake_docker = fake_bin.join("docker");
+    let script = format!(
+        r#"#!/bin/sh
+set -e
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1","ai.isolate.comms":"1"}}}}}}]'
+    exit 0
+fi
+if [ "$1" = "stop" ]; then
+    exit 0
+fi
+if [ "$1" = "run" ]; then
+    host_comms=""
+    host_sock=""
+    agent_name=""
+    swarm_branch=""
+    merge_source=""
+    target_branch=""
+    author_name=""
+    author_email=""
+    workdir=""
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "-v" ]; then
+            case "$arg" in
+                *:/comms) host_comms="${{arg%:/comms}}" ;;
+                *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
+            esac
+        elif [ "$prev" = "-w" ]; then
+            workdir="$arg"
+        elif [ "$prev" = "-e" ]; then
+            case "$arg" in
+                ISOLATE_AGENT_NAME=*) agent_name="${{arg#ISOLATE_AGENT_NAME=}}" ;;
+                ISOLATE_SWARM_BRANCH=*) swarm_branch="${{arg#ISOLATE_SWARM_BRANCH=}}" ;;
+                ISOLATE_SWARM_MERGE_SOURCE=*) merge_source="${{arg#ISOLATE_SWARM_MERGE_SOURCE=}}" ;;
+                ISOLATE_SWARM_TARGET_BRANCH=*) target_branch="${{arg#ISOLATE_SWARM_TARGET_BRANCH=}}" ;;
+                GIT_AUTHOR_NAME=*) author_name="${{arg#GIT_AUTHOR_NAME=}}" ;;
+                GIT_AUTHOR_EMAIL=*) author_email="${{arg#GIT_AUTHOR_EMAIL=}}" ;;
+            esac
+        fi
+        prev="$arg"
+    done
+    case " $* " in
+        *" /usr/local/sbin/isolate-comms-server "*)
+            exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
+            ;;
+    esac
+    # Merge-conflict resolution agent container!
+    if [ -n "$merge_source" ]; then
+        printf '%s -> %s\n' "$merge_source" "$target_branch" >> {marker}
+        printf 'resolved both coder-1 and coder-2\n' > "$workdir/README.md"
+        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+        GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+            git -C "$workdir" add README.md
+        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+        GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+            git -C "$workdir" -c commit.gpgsign=false commit --no-edit >/dev/null
+        cat <<'EOF'
+Resolved merge conflict in README.md.
+<ai_agent_status>
+<done>true</done>
+<summary>Resolved README.md conflict combining both agents</summary>
+<next_steps></next_steps>
+<commit_message></commit_message>
+</ai_agent_status>
+EOF
+        exit 0
+    fi
+    if [ -n "$swarm_branch" ]; then
+        if [ "$TEST_CONFLICT_MODE" = "1" ]; then
+            printf 'conflicting line from %s\n' "$agent_name" > "$workdir/README.md"
+            GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+            GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+                git -C "$workdir" add README.md
+            GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+            GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+                git -C "$workdir" -c commit.gpgsign=false commit -m "docs($agent_name): edit README" >/dev/null
+        else
+            printf 'work by %s\n' "$agent_name" > "$workdir/${{agent_name}}.txt"
+            GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+            GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+                git -C "$workdir" add "${{agent_name}}.txt"
+            GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+            GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+                git -C "$workdir" -c commit.gpgsign=false commit -m "feat($agent_name): add ${{agent_name}}.txt" >/dev/null
+        fi
+    fi
+    ISOLATE_COMMS_SOCKET="$host_sock/comms.sock" ISOLATE_AGENT_NAME="$agent_name" node {cli_js} announce "online as $agent_name" >/dev/null
+    cat <<EOF
+Agent $agent_name finished.
+<ai_agent_status>
+<done>true</done>
+<summary>$agent_name done</summary>
+<next_steps></next_steps>
+<commit_message>feat: $agent_name work</commit_message>
+</ai_agent_status>
+EOF
+    exit 0
+fi
+exit 1
+"#,
+        server_js = server_js.display(),
+        cli_js = cli_js.display(),
+        marker = merge_agent_marker.display(),
+    );
+    fs::write(&fake_docker, script).unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fake_bin.display(), existing_path);
+
+    // 2. Clean multi-agent swarm run: creates `feature/widgets`, merges both coders via host git
+    //    (no merge agent invoked), and deletes temporary `swarm/*` branches.
+    let clean_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["swarm", "--no-prompt", project_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        clean_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_stdout = String::from_utf8_lossy(&clean_out.stdout);
+    assert!(clean_stdout.contains("=== Swarm Git Merge (target: feature/widgets, created) ==="));
+    assert!(clean_stdout.contains("Cleaned up 2 temporary swarm branch(es)."));
+    assert!(!merge_agent_marker.exists(), "merge agent should not run on clean merge");
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/widgets:coder-1.txt"]).trim(),
+        "work by coder-1"
+    );
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/widgets:coder-2.txt"]).trim(),
+        "work by coder-2"
+    );
+    assert!(git_in(&target_dir, &["branch", "--list", "swarm/*"]).trim().is_empty());
+
+    // 3. Conflicting multi-agent swarm run with `--branch feature/conflict-resolved`:
+    //    host merge hits conflict -> isolated merge agent runs -> resolves conflict and commits ->
+    //    creates `feature/conflict-resolved` and deletes temporary `swarm/*` branches!
+    let conflict_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .env("TEST_CONFLICT_MODE", "1")
+        .args([
+            "swarm",
+            "--no-prompt",
+            "--branch",
+            "feature/conflict-resolved",
+            project_file.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        conflict_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&conflict_out.stderr)
+    );
+    let conflict_stdout = String::from_utf8_lossy(&conflict_out.stdout);
+    assert!(conflict_stdout
+        .contains("=== Swarm Git Merge (target: feature/conflict-resolved, created) ==="));
+    assert!(conflict_stdout.contains("resolved by merge agent"));
+    assert!(merge_agent_marker.exists(), "expected merge agent to run on conflict");
+    let marker_text = fs::read_to_string(&merge_agent_marker).unwrap();
+    assert!(marker_text.contains("-> feature/conflict-resolved"));
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/conflict-resolved:README.md"]).trim(),
+        "resolved both coder-1 and coder-2"
+    );
+    assert!(git_in(&target_dir, &["branch", "--list", "swarm/*"]).trim().is_empty());
+    assert_eq!(
+        git_in(&target_dir, &["worktree", "list", "--porcelain"])
+            .matches("worktree ")
+            .count(),
+        1
+    );
 }
