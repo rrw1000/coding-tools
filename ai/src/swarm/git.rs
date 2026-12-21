@@ -1,6 +1,7 @@
 use crate::isolate::runner::ExtraMount;
 use crate::project::ResolvedAgentInstance;
 use anyhow::{bail, Context, Result};
+use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -687,6 +688,31 @@ fn branch_exists(repo_root: &Path, branch: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
+fn branch_prefix_exists(repo_root: &Path, prefix: &str) -> bool {
+    run_git_stdout(
+        repo_root,
+        &["for-each-ref", "--count=1", "--format=%(refname)", &format!("refs/heads/{prefix}")],
+    )
+    .is_some_and(|s| !s.trim().is_empty())
+}
+
+fn allocate_unique_dynamic_run_id(repo_root: &Path) -> String {
+    let base_stamp = format_utc_run_stamp();
+    for attempt in 0..1000u64 {
+        let candidate = if attempt == 0 {
+            base_stamp.clone()
+        } else {
+            let seq = SWARM_GIT_RUN_COUNTER.fetch_add(1, Ordering::Relaxed) + 1;
+            format!("{base_stamp}-{seq}")
+        };
+        if !branch_prefix_exists(repo_root, &format!("swarm/{candidate}/")) {
+            return candidate;
+        }
+    }
+    let seq = SWARM_GIT_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!("{base_stamp}-{}-{seq}", std::process::id())
+}
+
 fn allocate_unique_run_id(repo_root: &Path, instances: &[ResolvedAgentInstance]) -> String {
     let base_stamp = format_utc_run_stamp();
     for attempt in 0..1000u64 {
@@ -748,10 +774,50 @@ impl SwarmGitPlan {
         }
     }
 
+    /// Builds an empty dynamic git coordination plan for a coordinator-managed swarm where
+    /// worker workspaces/branches are allocated on demand as the coordinator starts agents.
+    pub fn build_dynamic(repo: GitRepoInfo, target_branch: Option<String>) -> Self {
+        let run_id = allocate_unique_dynamic_run_id(&repo.repo_root);
+        let seq = SWARM_GIT_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let worktrees_root = std::env::temp_dir().join(format!(
+            "ai-swarm-{}-{run_id}-{seq}",
+            std::process::id()
+        ));
+
+        Self {
+            run_id,
+            repo,
+            worktrees_root,
+            workspaces: Vec::new(),
+            target_branch,
+        }
+    }
+
     /// Attaches an optional target merge branch to this plan.
     pub fn with_target_branch(mut self, target_branch: Option<String>) -> Self {
         self.target_branch = target_branch;
         self
+    }
+
+    /// Returns extra read-only bind mounts needed for a read-only agent (such as the coordinator)
+    /// running at `repo.repo_root`.
+    pub fn extra_mounts_for_readonly_root(&self) -> Vec<ExtraMount> {
+        if self.repo.git_common_dir.starts_with(&self.repo.repo_root) {
+            return Vec::new();
+        }
+        vec![ExtraMount {
+            source: self.repo.git_common_dir.clone(),
+            target: self.repo.git_common_dir.clone(),
+            readonly: true,
+        }]
+    }
+
+    /// Returns the number of commits `branch` has ahead of `self.repo.base_head`.
+    pub fn commit_count_ahead(&self, branch: &str) -> usize {
+        let range = format!("{}..{branch}", self.repo.base_head);
+        run_git_stdout(&self.repo.repo_root, &["rev-list", "--count", &range])
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
     }
 
     /// Returns the workspace assigned to `agent_name`, if present in this plan.
@@ -801,6 +867,96 @@ impl SwarmGitPlan {
 }
 
 impl SwarmGitGuard {
+    /// Creates an empty dynamic git guard for a coordinator-managed swarm; per-agent worktrees
+    /// and branches are created on demand via [`SwarmGitGuard::add_workspace`].
+    pub fn new_dynamic(repo: GitRepoInfo, target_branch: Option<String>) -> Self {
+        let plan = SwarmGitPlan::build_dynamic(repo, target_branch);
+        Self {
+            plan,
+            created_worktrees: Vec::new(),
+            cleaned_up: false,
+        }
+    }
+
+    /// Dynamically allocates and creates a workspace (and isolated git worktree/branch if
+    /// writable) for `agent_name`.
+    pub fn add_workspace(
+        &mut self,
+        agent_name: &str,
+        readonly: bool,
+    ) -> Result<SwarmAgentGitWorkspace> {
+        if self.plan.workspace_for(agent_name).is_some() {
+            bail!("git workspace for agent '{}' already exists", agent_name);
+        }
+
+        if readonly {
+            let ws = SwarmAgentGitWorkspace {
+                agent_name: agent_name.to_string(),
+                workdir: self.plan.repo.repo_root.clone(),
+                branch: None,
+                readonly: true,
+            };
+            self.plan.workspaces.push(ws.clone());
+            return Ok(ws);
+        }
+
+        if !self.plan.worktrees_root.exists() {
+            fs::create_dir_all(&self.plan.worktrees_root).with_context(|| {
+                format!(
+                    "failed to create swarm worktrees directory '{}'",
+                    self.plan.worktrees_root.display()
+                )
+            })?;
+            fs::set_permissions(&self.plan.worktrees_root, fs::Permissions::from_mode(0o700))
+                .with_context(|| {
+                    format!(
+                        "failed to set permissions on swarm worktrees directory '{}'",
+                        self.plan.worktrees_root.display()
+                    )
+                })?;
+        }
+
+        let workdir = self.plan.worktrees_root.join(agent_name);
+        let branch = format!("swarm/{}/{}", self.plan.run_id, agent_name);
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&self.plan.repo.repo_root)
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                &branch,
+                &workdir.to_string_lossy(),
+                &self.plan.repo.base_head,
+            ])
+            .output()
+            .with_context(|| {
+                format!(
+                    "failed to run 'git worktree add' for branch '{branch}' at '{}'",
+                    workdir.display()
+                )
+            })?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            bail!(
+                "failed to create git worktree for branch '{}' at '{}': {}",
+                branch,
+                workdir.display(),
+                stderr.trim()
+            );
+        }
+
+        let ws = SwarmAgentGitWorkspace {
+            agent_name: agent_name.to_string(),
+            workdir: workdir.clone(),
+            branch: Some(branch.clone()),
+            readonly: false,
+        };
+        self.plan.workspaces.push(ws.clone());
+        self.created_worktrees.push((workdir, branch));
+        Ok(ws)
+    }
+
     /// Creates real per-agent git worktrees and branches for all writable instances in `instances`.
     pub fn create(repo: GitRepoInfo, instances: &[ResolvedAgentInstance]) -> Result<Self> {
         Self::create_with_target(repo, instances, None)
@@ -886,8 +1042,19 @@ impl SwarmGitGuard {
     /// Auto-commits any remaining uncommitted edits in writable worktrees onto their branches,
     /// collects branch summaries, removes temporary worktrees, and deletes empty branches.
     pub fn finalize(
+        self,
+        fallback_commit_messages: &[(&str, Option<&str>)],
+    ) -> Vec<SwarmBranchOutcome> {
+        self.finalize_with_skip_auto_commit(fallback_commit_messages, &BTreeSet::new())
+    }
+
+    /// Finalizes all worktrees and branches like [`SwarmGitGuard::finalize`], skipping automatic
+    /// WIP commits for any agent name present in `skip_auto_commit` (for example, agents that were
+    /// explicitly stopped by the coordinator).
+    pub fn finalize_with_skip_auto_commit(
         mut self,
         fallback_commit_messages: &[(&str, Option<&str>)],
+        skip_auto_commit: &BTreeSet<String>,
     ) -> Vec<SwarmBranchOutcome> {
         let mut outcomes = Vec::new();
         let repo_root = self.plan.repo.repo_root.clone();
@@ -904,7 +1071,7 @@ impl SwarmGitGuard {
                 .and_then(|(_, msg)| *msg);
 
             let mut auto_committed_worktree = false;
-            if ws.workdir.exists() {
+            if ws.workdir.exists() && !skip_auto_commit.contains(&ws.agent_name) {
                 let dirty = run_git_stdout(&ws.workdir, &["status", "--porcelain", "--", "."])
                     .map(|s| !s.trim().is_empty())
                     .unwrap_or(false);

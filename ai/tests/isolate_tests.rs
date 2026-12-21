@@ -1,11 +1,13 @@
 use ai::isolate::config::{
     default_config_path, ensure_default_config, expand_env_template, expand_tilde, load_config,
     resolve_host_binary, ubuntu_image, BackendKind, Config, DockerConfig, DEFAULT_CONFIG_YAML,
-    DEFAULT_ISOLATE_IMAGE,
+    DEFAULT_DOCKER_SHM_SIZE, DEFAULT_ISOLATE_IMAGE,
 };
 use ai::isolate::image::{
-    generate_dockerfile, plan_image_build, ISOLATE_NET_INIT_LABEL, ISOLATE_NET_INIT_PATH,
-    ISOLATE_NET_INIT_SCRIPT,
+    generate_dockerfile, plan_image_build, ISOLATE_BROWSER_LABEL, ISOLATE_CHROME_WRAPPER_PATH,
+    ISOLATE_CHROME_WRAPPER_SCRIPT, ISOLATE_NET_INIT_LABEL, ISOLATE_NET_INIT_PATH,
+    ISOLATE_NET_INIT_SCRIPT, ISOLATE_WEBCHECK_CLI_PATH, ISOLATE_WEBCHECK_CLI_SCRIPT,
+    PLAYWRIGHT_BROWSERS_PATH,
 };
 use ai::isolate::runner::{
     build_invocation, is_statically_blocked_ipv4, is_statically_blocked_ipv6, resolve_docker_image,
@@ -1563,4 +1565,366 @@ commands:
         String::from_utf8_lossy(&opt_out.stderr)
     );
     assert!(String::from_utf8_lossy(&opt_out.stdout).contains("FAKE_DOCKER_RUN:"));
+}
+
+fn extract_dockerfile_printf_block(df: &str, dest_path: &str) -> String {
+    let end_marker = format!("chmod 0755 {dest_path}");
+    let end_pos = df
+        .find(&end_marker)
+        .unwrap_or_else(|| panic!("expected '{end_marker}' in Dockerfile"));
+    let prefix = &df[..end_pos];
+    let run_marker = "RUN printf '%s\\n' \\\n";
+    let start_pos = prefix
+        .rfind(run_marker)
+        .unwrap_or_else(|| panic!("expected RUN printf block before '{end_marker}'"));
+    df[start_pos + 4..end_pos + end_marker.len()].to_string()
+}
+
+#[test]
+fn docker_shm_size_defaults_and_supports_per_command_override() {
+    let tmp = TempDir::new("shm-size");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+
+    assert_eq!(
+        DockerConfig::default().shm_size.as_deref(),
+        Some(DEFAULT_DOCKER_SHM_SIZE)
+    );
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    assert_eq!(cfg.docker.shm_size.as_deref(), Some("512m"));
+
+    let inv = build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(inv.args.windows(2).any(|w| w == ["--shm-size", "512m"]));
+
+    let custom_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+docker:
+  shm_size: 1g
+commands:
+  agy:
+    bin: ~/.local/bin/agy
+  bash:
+    bin: /bin/bash
+    docker:
+      shm_size: ""
+"#,
+    )
+    .unwrap();
+    let agy_inv =
+        build_invocation(&custom_cfg, "agy", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(agy_inv.args.windows(2).any(|w| w == ["--shm-size", "1g"]));
+
+    let bash_inv =
+        build_invocation(&custom_cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(!bash_inv.args.contains(&"--shm-size".to_string()));
+}
+
+#[test]
+fn dockerfile_includes_captive_chromium_playwright_and_visual_check_tools() {
+    let tmp = TempDir::new("browser-image");
+    let df = generate_dockerfile("ubuntu:26.04");
+
+    assert!(df.contains(&format!("{ISOLATE_BROWSER_LABEL}=\"1\"")));
+    assert!(df.contains(&format!("PLAYWRIGHT_BROWSERS_PATH={PLAYWRIGHT_BROWSERS_PATH}")));
+    assert!(df.contains("NODE_PATH=/usr/local/lib/node_modules"));
+    assert!(df.contains(&format!("CHROME_BIN={ISOLATE_CHROME_WRAPPER_PATH}")));
+    assert!(df.contains(&format!("CHROMIUM_PATH={ISOLATE_CHROME_WRAPPER_PATH}")));
+    assert!(df.contains(&format!("PUPPETEER_EXECUTABLE_PATH={ISOLATE_CHROME_WRAPPER_PATH}")));
+    assert!(df.contains("PUPPETEER_SKIP_DOWNLOAD=true"));
+    for pkg in [
+        "fontconfig",
+        "fonts-dejavu-core",
+        "fonts-liberation",
+        "fonts-noto-color-emoji",
+        "imagemagick",
+        "jq",
+        "xvfb",
+    ] {
+        assert!(df.contains(pkg), "expected apt package '{pkg}' in Dockerfile");
+    }
+    assert!(df.contains("npm install -g playwright@latest @playwright/test@latest"));
+    assert!(df.contains("playwright install --with-deps chromium"));
+    assert!(df.contains("PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24"));
+    assert!(df.contains("--no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage"));
+    assert!(df.contains("/usr/local/bin/google-chrome"));
+    assert!(df.contains("/usr/local/bin/chromium-browser"));
+    assert!(df.contains("/usr/local/bin/chrome"));
+
+    // 1. Render captive chromium wrapper straight from Dockerfile, validate with `sh -n`, and test execution.
+    let wrapper_path = tmp.path().join("chromium");
+    let wrapper_snippet = extract_dockerfile_printf_block(&df, ISOLATE_CHROME_WRAPPER_PATH)
+        .replace(ISOLATE_CHROME_WRAPPER_PATH, &wrapper_path.display().to_string());
+    let render_wrapper = Command::new("/bin/sh")
+        .args(["-c", &wrapper_snippet])
+        .output()
+        .unwrap();
+    assert!(
+        render_wrapper.status.success(),
+        "failed to render chromium wrapper: {}",
+        String::from_utf8_lossy(&render_wrapper.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&wrapper_path).unwrap(),
+        ISOLATE_CHROME_WRAPPER_SCRIPT
+    );
+    let sh_check = Command::new("/bin/sh")
+        .args(["-n", wrapper_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        sh_check.status.success(),
+        "sh -n failed: {}",
+        String::from_utf8_lossy(&sh_check.stderr)
+    );
+
+    let fake_browsers = tmp.path().join("ms-playwright");
+    let fake_chrome_dir = fake_browsers.join("chromium-1200/chrome-linux64");
+    fs::create_dir_all(&fake_chrome_dir).unwrap();
+    let fake_chrome = fake_chrome_dir.join("chrome");
+    fs::write(&fake_chrome, "#!/bin/sh\nprintf 'CHROME_ARGS:%s\\n' \"$*\"\n").unwrap();
+    fs::set_permissions(&fake_chrome, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let chrome_run = Command::new(&wrapper_path)
+        .env("PLAYWRIGHT_BROWSERS_PATH", &fake_browsers)
+        .env("NODE_PATH", tmp.path().join("empty-node-modules"))
+        .args(["--headless", "--screenshot=/tmp/out.png", "http://127.0.0.1:8080"])
+        .output()
+        .unwrap();
+    assert!(
+        chrome_run.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&chrome_run.stderr)
+    );
+    let chrome_stdout = String::from_utf8_lossy(&chrome_run.stdout);
+    assert!(chrome_stdout.contains("--no-sandbox"));
+    assert!(chrome_stdout.contains("--disable-setuid-sandbox"));
+    assert!(chrome_stdout.contains("--disable-dev-shm-usage"));
+    assert!(chrome_stdout.contains("--disable-gpu"));
+    assert!(chrome_stdout.contains("--headless --screenshot=/tmp/out.png http://127.0.0.1:8080"));
+
+    // 2. Render `webcheck` CLI straight from Dockerfile, validate with `node --check`, and run end-to-end tests.
+    let webcheck_path = tmp.path().join("webcheck");
+    let webcheck_snippet = extract_dockerfile_printf_block(&df, ISOLATE_WEBCHECK_CLI_PATH)
+        .replace(ISOLATE_WEBCHECK_CLI_PATH, &webcheck_path.display().to_string());
+    let render_webcheck = Command::new("/bin/sh")
+        .args(["-c", &webcheck_snippet])
+        .output()
+        .unwrap();
+    assert!(
+        render_webcheck.status.success(),
+        "failed to render webcheck: {}",
+        String::from_utf8_lossy(&render_webcheck.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&webcheck_path).unwrap(),
+        ISOLATE_WEBCHECK_CLI_SCRIPT
+    );
+
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let node_check = Command::new("node")
+        .args(["--check", webcheck_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        node_check.status.success(),
+        "node --check failed: {}",
+        String::from_utf8_lossy(&node_check.stderr)
+    );
+
+    // Mock playwright module in NODE_PATH that fetches the live static server over HTTP!
+    let mock_node_modules = tmp.path().join("node_modules");
+    let mock_pw_dir = mock_node_modules.join("playwright");
+    fs::create_dir_all(&mock_pw_dir).unwrap();
+    fs::write(
+        mock_pw_dir.join("index.js"),
+        format!(
+            r#"const fs = require('fs');
+const http = require('http');
+function fetchUrl(url) {{
+  return new Promise((resolve, reject) => {{
+    http.get(url, (res) => {{
+      const chunks = [];
+      res.on('data', (c) => chunks.push(c));
+      res.on('end', () => resolve({{ status: res.statusCode, body: Buffer.concat(chunks).toString('utf8') }}));
+    }}).on('error', reject);
+  }});
+}}
+module.exports = {{
+  chromium: {{
+    executablePath: () => {chrome_json},
+    async launch(opts) {{
+      if (!opts.args || !opts.args.includes('--no-sandbox')) {{
+        throw new Error('expected --no-sandbox');
+      }}
+      return {{
+        async newContext(ctxOpts) {{
+          return {{
+            async newPage() {{
+              let lastUrl = '';
+              let lastHtml = '';
+              const handlers = {{}};
+              return {{
+                setDefaultTimeout() {{}},
+                on(ev, fn) {{ handlers[ev] = fn; }},
+                async goto(url) {{
+                  lastUrl = url;
+                  const res = await fetchUrl(url);
+                  lastHtml = res.body;
+                  return {{ status: () => res.status }};
+                }},
+                url() {{ return lastUrl; }},
+                async content() {{ return lastHtml; }},
+                async screenshot(opts) {{
+                  fs.writeFileSync(opts.path, Buffer.from('FAKEPNG:' + ctxOpts.viewport.width + 'x' + ctxOpts.viewport.height));
+                }},
+                async evaluate() {{
+                  return {{
+                    title: 'Mock App',
+                    innerWidth: ctxOpts.viewport.width,
+                    innerHeight: ctxOpts.viewport.height,
+                    scrollWidth: ctxOpts.viewport.width,
+                    scrollHeight: 900,
+                    horizontalOverflow: false,
+                    imageCount: 0,
+                    brokenImages: [],
+                    textPreview: 'Hello Visual World',
+                  }};
+                }},
+              }};
+            }},
+            async close() {{}},
+          }};
+        }},
+        async close() {{}},
+      }};
+    }},
+  }},
+}};
+"#,
+            chrome_json = serde_json::to_string(&fake_chrome.display().to_string()).unwrap(),
+        ),
+    )
+    .unwrap();
+
+    // Create a static site directory to serve via `--serve-dir`.
+    let site_dir = tmp.path().join("site");
+    fs::create_dir_all(&site_dir).unwrap();
+    fs::write(
+        site_dir.join("index.html"),
+        "<!doctype html><html><head><title>Mock App</title></head><body><h1>Hello Visual World</h1></body></html>",
+    )
+    .unwrap();
+
+    let shot_base = tmp.path().join("out/preview.png");
+    let dom_out = tmp.path().join("out/dom.html");
+    let capture_out = Command::new("node")
+        .env("NODE_PATH", &mock_node_modules)
+        .env("PLAYWRIGHT_BROWSERS_PATH", &fake_browsers)
+        .args([
+            webcheck_path.to_str().unwrap(),
+            "capture",
+            "--serve-dir",
+            site_dir.to_str().unwrap(),
+            "/",
+            "--viewport",
+            "1280x800",
+            "--viewport",
+            "390x844",
+            "--out",
+            shot_base.to_str().unwrap(),
+            "--dump-dom",
+            dom_out.to_str().unwrap(),
+            "--dump-text",
+            "--fail-on-error",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        capture_out.status.success(),
+        "webcheck capture failed: {}",
+        String::from_utf8_lossy(&capture_out.stderr)
+    );
+    let capture_json: serde_json::Value =
+        serde_json::from_slice(&capture_out.stdout).expect("expected valid JSON from webcheck");
+    assert_eq!(capture_json["ok"], true);
+    let captures = capture_json["captures"].as_array().unwrap();
+    assert_eq!(captures.len(), 2);
+    assert_eq!(captures[0]["viewport"], "1280x800");
+    assert_eq!(captures[0]["status"], 200);
+    assert_eq!(captures[0]["title"], "Mock App");
+    assert_eq!(captures[0]["textPreview"], "Hello Visual World");
+    assert_eq!(captures[1]["viewport"], "390x844");
+    assert!(tmp.path().join("out/preview-1280x800.png").exists());
+    assert!(tmp.path().join("out/preview-390x844.png").exists());
+    assert!(fs::read_to_string(&dom_out)
+        .unwrap()
+        .contains("<h1>Hello Visual World</h1>"));
+
+    // Verify `webcheck doctor --json` succeeds with mock playwright & fake chromium.
+    let doctor_out = Command::new("node")
+        .env("NODE_PATH", &mock_node_modules)
+        .env("PLAYWRIGHT_BROWSERS_PATH", &fake_browsers)
+        .args([webcheck_path.to_str().unwrap(), "doctor", "--json"])
+        .output()
+        .unwrap();
+    assert!(
+        doctor_out.status.success(),
+        "webcheck doctor failed: {}",
+        String::from_utf8_lossy(&doctor_out.stderr)
+    );
+    let doctor_json: serde_json::Value = serde_json::from_slice(&doctor_out.stdout).unwrap();
+    assert_eq!(doctor_json["ok"], true);
+    assert_eq!(doctor_json["playwright"], true);
+    assert_eq!(
+        doctor_json["chromiumExecutable"],
+        fake_chrome.display().to_string()
+    );
+
+    // Verify `webcheck diff --json` handles ImageMagick compare exit code 1 (differing pixels).
+    let fake_im_bin = tmp.path().join("fake-im-bin");
+    fs::create_dir_all(&fake_im_bin).unwrap();
+    let fake_identify = fake_im_bin.join("identify");
+    fs::write(&fake_identify, "#!/bin/sh\necho '100 50'\n").unwrap();
+    fs::set_permissions(&fake_identify, fs::Permissions::from_mode(0o755)).unwrap();
+    let fake_compare = fake_im_bin.join("compare");
+    fs::write(
+        &fake_compare,
+        "#!/bin/sh\nfor last; do :; done\nprintf 'DIFFIMG' > \"$last\"\necho '25' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_compare, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let img_a = tmp.path().join("a.png");
+    let img_b = tmp.path().join("b.png");
+    let img_diff = tmp.path().join("diff.png");
+    fs::write(&img_a, "A").unwrap();
+    fs::write(&img_b, "B").unwrap();
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let diff_out = Command::new("node")
+        .env("PATH", format!("{}:{existing_path}", fake_im_bin.display()))
+        .args([
+            webcheck_path.to_str().unwrap(),
+            "diff",
+            img_a.to_str().unwrap(),
+            img_b.to_str().unwrap(),
+            "--out",
+            img_diff.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        diff_out.status.success(),
+        "webcheck diff failed: {}",
+        String::from_utf8_lossy(&diff_out.stderr)
+    );
+    let diff_json: serde_json::Value = serde_json::from_slice(&diff_out.stdout).unwrap();
+    assert_eq!(diff_json["identical"], false);
+    assert_eq!(diff_json["diffPixels"], 25);
+    assert_eq!(diff_json["diffPercent"], 0.5);
+    assert!(img_diff.exists());
 }

@@ -1,4 +1,4 @@
-use ai::comms::{build_comms_server_plan, probe_health, COMMS_SOCKET_FILENAME};
+use ai::comms::{build_comms_server_plan, probe_health, COMMS_LOG_FILENAME, COMMS_SOCKET_FILENAME};
 use ai::isolate::config::{BackendKind, Config, DEFAULT_CONFIG_YAML};
 use ai::isolate::image::{
     generate_dockerfile, ISOLATE_COMMS_CLI_PATH, ISOLATE_COMMS_CLI_SCRIPT,
@@ -193,11 +193,29 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
 
         assert_eq!(run_cli("coder-1", &["health"]).trim(), "ok");
 
-        // 1. Announce and exchange messages from multiple agents.
+        let log_file = comm_dir.join(COMMS_LOG_FILENAME);
+        // Server initializes a valid empty JSON log file on startup.
+        let initial_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&log_file).unwrap()).unwrap();
+        assert_eq!(initial_doc["messages"].as_array().unwrap().len(), 0);
+        assert_eq!(initial_doc["agents"].as_array().unwrap().len(), 0);
+
+        // 1. Announce and exchange messages from multiple agents, checking progressive JSON writes
+        //    after each communication while the server is still running.
         let ann1 = run_cli("coder-1", &["announce", "starting auth refactor"]);
         assert!(ann1.contains("coder-1"));
+        let after_1: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&log_file).unwrap()).unwrap();
+        assert_eq!(after_1["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(after_1["messages"][0]["from"], "coder-1");
+        assert_eq!(after_1["messages"][0]["kind"], "announce");
+        assert_eq!(after_1["messages"][0]["body"], "starting auth refactor");
+
         let ann2 = run_cli("reviewer", &["announce", "standing by for review"]);
         assert!(ann2.contains("reviewer"));
+        let after_2: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&log_file).unwrap()).unwrap();
+        assert_eq!(after_2["messages"].as_array().unwrap().len(), 2);
 
         let who_json = run_cli("coder-1", &["who", "--json"]);
         assert!(who_json.contains("\"coder-1\""));
@@ -249,31 +267,39 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
             "expected HTTP 400 for invalid agent name, got: {resp}"
         );
 
-        // 4. Every accepted announcement/message is logged to `comm_dir` as `<date>_<time>_..._<agent>.txt`.
-        let mut log_files: Vec<PathBuf> = fs::read_dir(&comm_dir)
+        // 4. All accepted announcements/messages are logged into a single `comms.json` file
+        //    (no per-message `.txt` files or leftover `.tmp` files).
+        let dir_entries: Vec<String> = fs::read_dir(&comm_dir)
             .unwrap()
             .filter_map(|e| e.ok())
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|ext| ext == "txt"))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
-        log_files.sort();
-        assert_eq!(log_files.len(), 5, "expected 5 logged .txt files");
+        assert_eq!(
+            dir_entries,
+            vec![COMMS_LOG_FILENAME.to_string()],
+            "expected only comms.json in comm_dir, got: {dir_entries:?}"
+        );
 
-        let combined_logs: String = log_files
-            .iter()
-            .map(|p| fs::read_to_string(p).unwrap())
-            .collect::<Vec<_>>()
-            .join("\n---\n");
-        assert!(combined_logs.contains("from: coder-1"));
-        assert!(combined_logs.contains("to: reviewer"));
-        assert!(combined_logs.contains("reply_to: 3"));
-        assert!(combined_logs.contains("LGTM on auth.rs"));
-        assert!(combined_logs.contains("ready to merge"));
+        let log_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&log_file).unwrap()).unwrap();
+        let logged_msgs = log_doc["messages"].as_array().unwrap();
+        assert_eq!(logged_msgs.len(), 5, "expected 5 logged messages in comms.json");
+        assert_eq!(logged_msgs[2]["from"], "coder-1");
+        assert_eq!(logged_msgs[2]["to"], "reviewer");
+        assert_eq!(logged_msgs[3]["reply_to"], "3");
+        assert_eq!(logged_msgs[3]["body"], "LGTM on auth.rs");
+        assert_eq!(logged_msgs[4]["body"], "ready to merge\nall tests pass");
+        assert_eq!(log_doc["agents"].as_array().unwrap().len(), 3);
 
         // 4b. Every accepted message is also logged to the server's console (`stdout`),
-        //     while rejected messages are not.
+        //     while rejected messages are not. Abruptly killing (SIGKILL) the server leaves
+        //     `comms.json` intact with all 5 messages.
         let mut server_stdout = server.0.stdout.take().unwrap();
         drop(server);
+        let after_kill_doc: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&log_file).unwrap()).unwrap();
+        assert_eq!(after_kill_doc["messages"].as_array().unwrap().len(), 5);
+
         let mut console_out = String::new();
         server_stdout.read_to_string(&mut console_out).unwrap();
         assert!(
@@ -302,8 +328,8 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
         );
     }
 
-    // 5. Restarting the comms server against the same `comm_dir` reloads existing history
-    //    without re-logging old messages to console, and continues sequence numbering from #6.
+    // 5. Restarting the comms server against the same `comm_dir` reloads existing history from
+    //    `comms.json` without re-logging old messages to console, and continues sequence numbering from #6.
     {
         let mut restarted = spawn_server();
         wait_for_health(&socket_path);
@@ -317,6 +343,14 @@ fn comms_server_live_end_to_end_logging_filtering_validation_and_reload() {
             next_msg.contains("#6"),
             "expected sequence #6 after reload, got: {next_msg}"
         );
+
+        let after_restart_doc: serde_json::Value = serde_json::from_str(
+            &fs::read_to_string(comm_dir.join(COMMS_LOG_FILENAME)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_restart_doc["messages"].as_array().unwrap().len(), 6);
+        assert_eq!(after_restart_doc["messages"][5]["id"], 6);
+        assert_eq!(after_restart_doc["messages"][5]["body"], "after restart");
 
         let mut restarted_stdout = restarted.0.stdout.take().unwrap();
         drop(restarted);

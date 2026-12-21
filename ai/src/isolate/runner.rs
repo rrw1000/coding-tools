@@ -13,6 +13,9 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+use std::time::Duration;
 
 /// Path inside the comms server container where the host log directory is mounted.
 pub const COMMS_CONTAINER_PATH: &str = "/comms";
@@ -254,6 +257,107 @@ pub struct ResolvedCopy {
     pub restrict_mode: bool,
 }
 
+#[derive(Debug, Clone)]
+struct ActiveProcess {
+    pid: u32,
+    docker_container_name: Option<String>,
+}
+
+/// Cooperative + OS-level cancellation handle for stopping a running agent container cleanly.
+#[derive(Debug, Default)]
+pub struct CancelToken {
+    cancelled: AtomicBool,
+    active_process: Mutex<Option<ActiveProcess>>,
+    condvar: Condvar,
+}
+
+impl CancelToken {
+    /// Creates a new uncancelled token.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` if cancellation has been requested.
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Blocks until this token is cancelled or `timeout` elapses; returns `true` if cancelled.
+    pub fn wait_cancelled_timeout(&self, timeout: Duration) -> bool {
+        let guard = self
+            .active_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.load(Ordering::SeqCst) {
+            return true;
+        }
+        let (_guard, _) = self
+            .condvar
+            .wait_timeout_while(guard, timeout, |_| !self.cancelled.load(Ordering::SeqCst))
+            .unwrap_or_else(|p| p.into_inner());
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Requests cancellation and terminates any currently running child process / Docker container.
+    pub fn cancel(&self) {
+        let active = {
+            let guard = self
+                .active_process
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            self.cancelled.store(true, Ordering::SeqCst);
+            self.condvar.notify_all();
+            guard.clone()
+        };
+        if let Some(proc) = active {
+            terminate_active_process(&proc);
+        }
+    }
+
+    fn register_process(&self, pid: u32, docker_container_name: Option<String>) -> bool {
+        let mut guard = self
+            .active_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if self.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        *guard = Some(ActiveProcess {
+            pid,
+            docker_container_name,
+        });
+        true
+    }
+
+    fn clear_process(&self) {
+        let mut guard = self
+            .active_process
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        *guard = None;
+    }
+}
+
+fn terminate_active_process(proc: &ActiveProcess) {
+    if let Some(name) = &proc.docker_container_name {
+        let _ = Command::new("docker")
+            .args(["stop", "-t", "2", name])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    if proc.pid > 0 && proc.pid <= i32::MAX as u32 {
+        let pid = proc.pid as libc::pid_t;
+        // SAFETY: sending SIGKILL to the dedicated process group (created via setpgid) and PID
+        // of a child we spawned and have not yet reaped.
+        unsafe {
+            libc::kill(-pid, libc::SIGKILL);
+            libc::kill(pid, libc::SIGKILL);
+        }
+    }
+}
+
 /// Complete container invocation plan before execution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invocation {
@@ -299,53 +403,123 @@ impl Invocation {
     /// Runs the container invocation as a child process with stdin closed, stderr inherited
     /// (for live progress/diagnostics), and stdout captured while streaming each completed line
     /// to `on_line`.
-    pub fn run_capturing_stdout_with_line_cb<F>(&self, mut on_line: F) -> Result<RunOutput>
+    pub fn run_capturing_stdout_with_line_cb<F>(&self, on_line: F) -> Result<RunOutput>
     where
         F: FnMut(&str),
     {
+        self.run_capturing_stdout_cancellable_with_line_cb(None, on_line)
+    }
+
+    /// Runs the container invocation like [`Invocation::run_capturing_stdout_with_line_cb`],
+    /// supporting live cancellation via `cancel`.
+    pub fn run_capturing_stdout_cancellable_with_line_cb<F>(
+        &self,
+        cancel: Option<&CancelToken>,
+        mut on_line: F,
+    ) -> Result<RunOutput>
+    where
+        F: FnMut(&str),
+    {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            return Ok(RunOutput {
+                exit_code: None,
+                success: false,
+                stdout: String::new(),
+            });
+        }
+
         self.ensure_create_dirs()?;
 
-        let mut child = Command::new(&self.program)
-            .args(&self.args)
+        let mut cmd = Command::new(&self.program);
+        cmd.args(&self.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .with_context(|| {
-                format!(
-                    "failed to execute container runtime '{}'",
-                    self.program
-                )
-            })?;
-
-        let mut stdout_buf = String::new();
-        if let Some(child_stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(child_stdout);
-            let mut line_bytes = Vec::new();
-            loop {
-                line_bytes.clear();
-                let n = reader.read_until(b'\n', &mut line_bytes).with_context(|| {
-                    format!(
-                        "failed reading stdout from container runtime '{}'",
-                        self.program
-                    )
-                })?;
-                if n == 0 {
-                    break;
-                }
-                let line = String::from_utf8_lossy(&line_bytes);
-                stdout_buf.push_str(&line);
-                let trimmed_line = line.trim_end_matches(|c| c == '\r' || c == '\n');
-                on_line(trimmed_line);
+            .stderr(Stdio::inherit());
+        if cancel.is_some() {
+            // Put cancellable children in their own process group so stopping kills any
+            // subprocesses holding stdout open immediately.
+            // SAFETY: `setpgid(0, 0)` is async-signal-safe and only affects the spawned child.
+            unsafe {
+                cmd.pre_exec(|| {
+                    libc::setpgid(0, 0);
+                    Ok(())
+                });
             }
         }
+        let mut child = cmd.spawn().with_context(|| {
+            format!(
+                "failed to execute container runtime '{}'",
+                self.program
+            )
+        })?;
+
+        let docker_name = if self.program == "docker" {
+            self.args
+                .windows(2)
+                .find(|w| w[0] == "--name")
+                .map(|w| w[1].clone())
+        } else {
+            None
+        };
+
+        if let Some(tok) = cancel {
+            if !tok.register_process(child.id(), docker_name.clone()) {
+                terminate_active_process(&ActiveProcess {
+                    pid: child.id(),
+                    docker_container_name: docker_name,
+                });
+                let _ = child.wait();
+                return Ok(RunOutput {
+                    exit_code: None,
+                    success: false,
+                    stdout: String::new(),
+                });
+            }
+        }
+
+        let mut stdout_buf = String::new();
+        let read_result: Result<()> = (|| {
+            if let Some(child_stdout) = child.stdout.take() {
+                let mut reader = BufReader::new(child_stdout);
+                let mut line_bytes = Vec::new();
+                loop {
+                    line_bytes.clear();
+                    match reader.read_until(b'\n', &mut line_bytes) {
+                        Ok(0) => break,
+                        Ok(_) => {
+                            let line = String::from_utf8_lossy(&line_bytes);
+                            stdout_buf.push_str(&line);
+                            let trimmed_line = line.trim_end_matches(['\r', '\n']);
+                            on_line(trimmed_line);
+                        }
+                        Err(_) if cancel.is_some_and(|c| c.is_cancelled()) => break,
+                        Err(e) => {
+                            return Err(e).with_context(|| {
+                                format!(
+                                    "failed reading stdout from container runtime '{}'",
+                                    self.program
+                                )
+                            });
+                        }
+                    }
+                }
+            }
+            Ok(())
+        })();
 
         let status = child.wait().with_context(|| {
             format!(
                 "failed while waiting for container runtime '{}'",
                 self.program
             )
-        })?;
+        });
+
+        if let Some(tok) = cancel {
+            tok.clear_process();
+        }
+
+        read_result?;
+        let status = status?;
 
         Ok(RunOutput {
             exit_code: status.code(),
@@ -404,6 +578,9 @@ pub struct ExtraMount {
 pub struct InvocationOverrides {
     pub backend: Option<BackendKind>,
     pub docker_image: Option<String>,
+    /// Optional explicit Docker container name (`--name`), enabling targeted `docker stop`
+    /// when a managed swarm worker is cancelled.
+    pub docker_container_name: Option<String>,
     pub workdir_access: Option<WorkdirAccess>,
     /// Host socket directory mounted at `/run/isolate-comms` so agents talk to the comms server
     /// over `/run/isolate-comms/comms.sock` instead of accessing `<commdir>` directly.
@@ -544,6 +721,7 @@ pub fn build_invocation(
             config,
             cmd_cfg,
             overrides.docker_image.as_deref(),
+            overrides.docker_container_name.as_deref(),
             workdir_access,
             writable_home,
             &host_bin,
@@ -847,6 +1025,7 @@ fn build_docker_invocation(
     config: &Config,
     cmd_cfg: &CommandConfig,
     docker_image_override: Option<&str>,
+    docker_container_name: Option<&str>,
     workdir_access: WorkdirAccess,
     writable_home: bool,
     host_bin: &Path,
@@ -872,7 +1051,12 @@ fn build_docker_invocation(
     let enforce_net_isolation =
         docker_cfg.block_local_network && docker_cfg.network.as_deref() != Some("none");
 
-    let mut args = vec!["run".to_string(), "--rm".to_string(), "-i".to_string()];
+    let mut args = vec!["run".to_string(), "--rm".to_string()];
+    if let Some(name) = docker_container_name {
+        args.push("--name".to_string());
+        args.push(name.to_string());
+    }
+    args.push("-i".to_string());
 
     if ctx.is_tty {
         args.push("-t".to_string());
@@ -901,6 +1085,15 @@ fn build_docker_invocation(
     }
     if docker_cfg.read_only_rootfs {
         args.push("--read-only".to_string());
+    }
+    if let Some(shm_size) = docker_cfg
+        .shm_size
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        args.push("--shm-size".to_string());
+        args.push(shm_size.to_string());
     }
     if let Some(network) = &docker_cfg.network {
         args.push("--network".to_string());

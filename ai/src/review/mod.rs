@@ -1,15 +1,16 @@
 use crate::swarm::git::{ReviewContextInspector, ReviewGitContext, ReviewScope};
 use crate::swarm::{
     build_agent_command_args, extract_tag, log_multiline_field_with_prefix, non_empty_multiline,
-    normalize_multiline, parse_bool_str, render_comms_prompt_section, single_line_preview,
-    strip_code_fence, truncate_utf8, validate_agent_command, validate_agent_name,
-    StatusBlockLineFilter,
+    normalize_multiline, parse_bool_str, render_comms_prompt_section,
+    render_visual_verification_prompt_section, single_line_preview, strip_code_fence,
+    truncate_utf8, validate_agent_command, validate_agent_name, StatusBlockLineFilter,
 };
 use crate::isolate::config::{Config, WorkdirAccess};
 use crate::isolate::runner::{
     build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
     COMMS_SOCKET_CONTAINER_PATH,
 };
+use crate::usage::{AgyStreamParser, TokenUsage};
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::fmt;
@@ -95,6 +96,8 @@ pub struct ReviewIterationRecord {
     pub iteration: usize,
     pub status: Option<ReviewStatus>,
     pub raw_stdout: String,
+    pub usage: Option<TokenUsage>,
+    pub conversation_id: Option<String>,
 }
 
 /// Final outcome of a completed `ai review` run.
@@ -106,6 +109,8 @@ pub struct ReviewRunResult {
     pub summary: String,
     pub findings: String,
     pub history: Vec<ReviewIterationRecord>,
+    pub token_usage: TokenUsage,
+    pub usage_reported: bool,
 }
 
 /// Context used to render the prompt for a single review iteration.
@@ -166,6 +171,7 @@ pub fn build_review_prompt(pctx: &ReviewPromptContext<'_>) -> String {
     );
 
     out.push_str(&render_comms_prompt_section(pctx.agent_name, &[]));
+    out.push_str(render_visual_verification_prompt_section());
 
     out.push_str(&format!(
         "## Review Target\nScope: {}.\n\n",
@@ -449,6 +455,8 @@ where
     let mut previous_findings: Option<String> = None;
     let mut previous_next_steps: Option<String> = None;
     let mut feedback_note: Option<String> = None;
+    let mut total_token_usage = TokenUsage::default();
+    let mut usage_reported = false;
 
     for iteration in 1..=opts.max_iterations {
         let iter_prompt = build_review_prompt(&ReviewPromptContext {
@@ -486,21 +494,27 @@ where
         let _ = log.flush();
 
         let started_at = Instant::now();
-        let mut streamed_any_line = false;
+        let mut parser = AgyStreamParser::new();
         let mut status_filter = StatusBlockLineFilter::new(REVIEW_OPEN_TAG, REVIEW_CLOSE_TAG);
         let run_out = {
             let mut on_line = |line: &str| {
-                streamed_any_line = true;
-                if let Some(visible) = status_filter.filter_line(line) {
-                    let _ = writeln!(log, "[ai review]   [iter {iteration}] {visible}");
-                    let _ = log.flush();
-                }
+                parser.push_line(line, |text_line| {
+                    if let Some(visible) = status_filter.filter_line(text_line) {
+                        let _ = writeln!(log, "[ai review]   [iter {iteration}] {visible}");
+                        let _ = log.flush();
+                    }
+                });
             };
             runner(&invocation, &mut on_line)?
         };
         let elapsed_secs = started_at.elapsed().as_secs_f64();
 
         if !run_out.success {
+            let agy_out = parser.finish(&run_out.stdout, |_| {});
+            if let Some(usage) = agy_out.usage {
+                total_token_usage.add_assign(&usage);
+                let _ = writeln!(log, "[ai review]   tokens: {usage}");
+            }
             let code_desc = match run_out.exit_code {
                 Some(code) => format!("exit code {code}"),
                 None => "terminated by signal".to_string(),
@@ -511,7 +525,13 @@ where
             );
             let _ = log.flush();
 
-            let snippet = truncate_utf8(run_out.stdout.trim(), 512);
+            let err_source = agy_out
+                .error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!agy_out.text.trim().is_empty()).then_some(agy_out.text.as_str()))
+                .unwrap_or(run_out.stdout.as_str());
+            let snippet = truncate_utf8(err_source.trim(), 512);
             if snippet.is_empty() {
                 bail!(
                     "review command '{}' failed on iteration {} ({})",
@@ -530,23 +550,30 @@ where
             }
         }
 
-        if !streamed_any_line {
-            let mut replay_filter = StatusBlockLineFilter::new(REVIEW_OPEN_TAG, REVIEW_CLOSE_TAG);
-            for line in run_out.stdout.lines() {
-                if let Some(visible) = replay_filter.filter_line(line) {
-                    let _ = writeln!(log, "[ai review]   [iter {iteration}] {visible}");
-                }
+        let agy_out = parser.finish(&run_out.stdout, |text_line| {
+            if let Some(visible) = status_filter.filter_line(text_line) {
+                let _ = writeln!(log, "[ai review]   [iter {iteration}] {visible}");
+                let _ = log.flush();
             }
+        });
+        if let Some(usage) = agy_out.usage {
+            total_token_usage.add_assign(&usage);
+            usage_reported = true;
         }
 
-        let parsed = parse_review_status(&run_out.stdout);
+        let parsed = parse_review_status(&agy_out.text);
         history.push(ReviewIterationRecord {
             iteration,
             status: parsed.clone(),
             raw_stdout: run_out.stdout.clone(),
+            usage: agy_out.usage,
+            conversation_id: agy_out.conversation_id.clone(),
         });
 
         let _ = writeln!(log, "[ai review]   duration: {elapsed_secs:.1}s");
+        if let Some(usage) = agy_out.usage {
+            let _ = writeln!(log, "[ai review]   tokens: {usage}");
+        }
 
         match parsed {
             Some(status) if status.done => {
@@ -567,6 +594,8 @@ where
                         summary: status.summary,
                         findings,
                         history,
+                        token_usage: total_token_usage,
+                        usage_reported,
                     });
                 }
 
@@ -604,7 +633,7 @@ where
                 let _ = log.flush();
 
                 previous_summary = non_empty_multiline(&truncate_utf8(
-                    run_out.stdout.trim(),
+                    agy_out.text.trim(),
                     MAX_CONTEXT_SECTION_BYTES,
                 ));
                 previous_next_steps = None;
@@ -644,6 +673,9 @@ pub fn format_review_report(result: &ReviewRunResult) -> String {
         result.scope.description(),
         result.verdict
     );
+    if result.usage_reported {
+        out.push_str(&format!("Tokens: {}\n", result.token_usage));
+    }
     if !result.summary.trim().is_empty() {
         out.push_str(&format!("\nSummary:\n{}\n", result.summary.trim()));
     }

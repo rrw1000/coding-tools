@@ -1,14 +1,22 @@
+use ai::swarm::coordinator::{
+    build_first_coordinator_invocation, format_swarm_limits_summary,
+    run_coordinated_swarm_with_log_and_tracker, CoordinatedSwarmOptions, ManagedAgentState,
+};
 use ai::swarm::git::{
     ensure_git_repository, merge_swarm_branches, stage_and_commit, validate_branch_name,
     write_commit_message, BranchMergeMethod, GitRepoInfo, GitReviewInspector, GitWorktreeInspector,
     SwarmBranchOutcome, SwarmGitGuard, SwarmGitPlan, SwarmMergeOutcome,
 };
 use ai::swarm::{
-    build_first_invocation, run_agent_composition_with_log, run_agent_loop_with_log,
-    run_merge_agent_loop_with_log, validate_agent_command, validate_agent_name, AgentOptions,
-    MergeAgentOptions, DEFAULT_MAX_ITERATIONS,
+    build_first_invocation, run_agent_loop_with_log, run_merge_agent_loop_with_log_and_tracker,
+    validate_agent_command, validate_agent_name, AgentOptions, MergeAgentOptions,
+    DEFAULT_MAX_ITERATIONS,
 };
-use ai::comms::{allocate_socket_dir_path, build_comms_server_plan, start_comms_server_with_log};
+use ai::usage::{SwarmTokenReport, TokenUsageTracker};
+use ai::comms::{
+    allocate_socket_dir_path, build_comms_server_plan, start_comms_server_with_log,
+    COMMS_LOG_FILENAME,
+};
 use ai::isolate::config::{
     default_config_path, ensure_default_config, load_config, BackendKind, Config, WorkdirAccess,
 };
@@ -21,7 +29,8 @@ use ai::isolate::runner::{
     InvocationOverrides,
 };
 use ai::project::{
-    create_project_file, load_project, NewProjectOptions, DEFAULT_AGENT_COMMAND,
+    create_project_file, load_project, NewProjectOptions, ResolvedAgentInstance,
+    DEFAULT_AGENT_COMMAND,
 };
 use ai::review::{
     build_first_review_invocation, format_review_report, run_review_loop_with_log, ReviewOptions,
@@ -94,7 +103,7 @@ pub struct ProjectNewArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Optional target git branch to merge completed swarm work into
+    /// Target git branch to merge completed swarm work into (default: main)
     #[arg(long, value_name = "BRANCH")]
     pub branch: Option<String>,
 
@@ -163,9 +172,13 @@ pub struct AgentArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Maximum number of autonomous iterations before stopping
+    /// Maximum number of autonomous iterations per worker agent before stopping
     #[arg(long, default_value_t = DEFAULT_MAX_ITERATIONS, value_name = "N")]
     pub max_iterations: usize,
+
+    /// Maximum number of coordinator turns before stopping (default: coordinator.max_iterations or 20)
+    #[arg(long, value_name = "N")]
+    pub coordinator_max_iterations: Option<usize>,
 
     /// Skip the interactive commit approval prompt and leave changes in the working tree
     #[arg(long)]
@@ -206,9 +219,13 @@ pub struct SwarmArgs {
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Maximum number of autonomous iterations before stopping
+    /// Maximum number of autonomous iterations per worker agent before stopping
     #[arg(long, default_value_t = DEFAULT_MAX_ITERATIONS, value_name = "N")]
     pub max_iterations: usize,
+
+    /// Maximum number of coordinator turns before stopping (default: coordinator.max_iterations or 20)
+    #[arg(long, value_name = "N")]
+    pub coordinator_max_iterations: Option<usize>,
 
     /// Skip the interactive commit approval prompt and leave changes in the working tree
     #[arg(long)]
@@ -217,6 +234,10 @@ pub struct SwarmArgs {
     /// Also write the per-iteration agent activity log to a file
     #[arg(long, value_name = "PATH")]
     pub log_file: Option<PathBuf>,
+
+    /// Also write the JSON token usage report to a file when the swarm terminates
+    #[arg(long, value_name = "PATH")]
+    pub token_report: Option<PathBuf>,
 
     /// Override the agent name (single-agent mode when no multi-agent 'agents' stanza is set)
     #[arg(long, value_name = "NAME")]
@@ -350,6 +371,7 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     let overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
+        docker_container_name: None,
         workdir_access: None,
         comms_socket_dir: None,
         extra_mounts: Vec::new(),
@@ -431,6 +453,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     let overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
+        docker_container_name: None,
         workdir_access: args.readonly.then_some(WorkdirAccess::ReadOnly),
         comms_socket_dir: None,
         extra_mounts: Vec::new(),
@@ -486,6 +509,9 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         "\n=== Agent Completed ({} {}) ===",
         result.iterations_run, iter_label
     );
+    if result.history.iter().any(|h| h.usage.is_some()) {
+        println!("Tokens: {}", result.token_usage);
+    }
 
     if !result.summary.is_empty() {
         println!("\nSummary:\n{}", result.summary);
@@ -505,6 +531,9 @@ fn run_agent(args: AgentArgs) -> Result<()> {
 fn run_swarm(args: SwarmArgs) -> Result<()> {
     if args.max_iterations == 0 {
         bail!("--max-iterations must be at least 1");
+    }
+    if let Some(0) = args.coordinator_max_iterations {
+        bail!("--coordinator-max-iterations must be at least 1");
     }
 
     let cli_prompt = if !args.prompt.is_empty() {
@@ -527,11 +556,12 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         }
         None => project.branch.clone(),
     };
-    let instances = project.expand_agent_instances(
+    let spec = project.resolve_swarm_spec(
         args.command.as_deref(),
         cli_prompt.as_deref(),
         args.name.as_deref(),
         args.max_iterations,
+        args.coordinator_max_iterations,
     )?;
     let (commdir, _) = resolve_commdir(&project.commdir)?;
 
@@ -542,7 +572,8 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
 
     let merge_command = args.command.as_deref().unwrap_or(DEFAULT_AGENT_COMMAND);
     let needs_agy_creds = !args.dry_run
-        && (instances.iter().any(|inst| inst.command == "agy")
+        && (spec.coordinator.command == "agy"
+            || spec.roles.iter().any(|r| r.command == "agy")
             || (target_branch.is_some() && merge_command == "agy"));
     let staged_creds = if needs_agy_creds {
         Some(stage_agy_host_credentials(&ctx)?)
@@ -553,6 +584,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     let base_overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
+        docker_container_name: None,
         workdir_access: None,
         comms_socket_dir: None,
         extra_mounts: Vec::new(),
@@ -564,11 +596,22 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     };
 
     let inspector = GitWorktreeInspector;
-    let all_names: Vec<String> = instances.iter().map(|i| i.name.clone()).collect();
 
     if args.dry_run {
-        let git_plan =
-            SwarmGitPlan::build(repo, &instances).with_target_branch(target_branch.clone());
+        let preview_instances: Vec<ResolvedAgentInstance> = spec
+            .roles
+            .iter()
+            .map(|r| ResolvedAgentInstance {
+                name: format!("{}-1", r.name),
+                role: r.name.clone(),
+                command: r.command.clone(),
+                prompt: r.prompt.clone(),
+                readonly: r.readonly,
+                max_iterations: r.max_iterations,
+            })
+            .collect();
+        let git_plan = SwarmGitPlan::build(repo, &preview_instances)
+            .with_target_branch(target_branch.clone());
         let placeholder_sock_dir = allocate_socket_dir_path(&ctx);
         let comms_plan = build_comms_server_plan(
             &config,
@@ -592,15 +635,24 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             base_desc,
             target_desc
         );
+        println!("# Swarm limits: {}", format_swarm_limits_summary(&spec));
         println!("# Comms server (logs to {})", commdir.display());
         println!("{}", comms_plan.invocation.format_shell_command());
 
-        for inst in &instances {
-            let teammates: Vec<String> = all_names
-                .iter()
-                .filter(|n| **n != inst.name)
-                .cloned()
-                .collect();
+        let coord_opts = CoordinatedSwarmOptions {
+            spec: spec.clone(),
+            comms_socket_dir: placeholder_sock_dir.clone(),
+            base_overrides: base_overrides.clone(),
+        };
+        let coord_inv =
+            build_first_coordinator_invocation(&config, &coord_opts, &git_plan, &ctx)?;
+        println!(
+            "\n# Coordinator '{}' [read-only] (max_iterations: {})",
+            spec.coordinator.name, spec.coordinator.max_iterations
+        );
+        println!("{}", coord_inv.format_shell_command());
+
+        for (role, inst) in spec.roles.iter().zip(preview_instances.iter()) {
             let mut overrides = base_overrides.clone();
             if inst.readonly {
                 overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
@@ -624,14 +676,21 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
                 command: inst.command.clone(),
                 name: inst.name.clone(),
                 comms_socket_dir: Some(placeholder_sock_dir.clone()),
-                teammates,
+                teammates: vec![spec.coordinator.name.clone()],
                 git_coord: Some(git_plan.git_context_for(&inst.name)),
                 prompt: inst.prompt.clone(),
                 max_iterations: inst.max_iterations,
                 overrides,
             };
             let invocation = build_first_invocation(&config, &opts, &agent_ctx, &inspector)?;
-            println!("\n# Agent '{}'{}", inst.name, branch_tag);
+            let total_tag = match role.max_total {
+                Some(mt) => format!(", max_total: {mt}"),
+                None => String::new(),
+            };
+            println!(
+                "\n# Worker role '{}' (max_concurrent: {}{}, sample instance '{}'){}",
+                role.name, role.max_concurrent, total_tag, inst.name, branch_tag
+            );
             println!("{}", invocation.format_shell_command());
         }
         return Ok(());
@@ -639,21 +698,15 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
 
     let mut checked_images: BTreeSet<String> = BTreeSet::new();
     let mut checked_targets: BTreeSet<(String, bool)> = BTreeSet::new();
-    for inst in &instances {
-        if let Some(target) = resolve_docker_target(&config, &inst.command, &base_overrides)? {
-            if checked_targets.insert((target.image.clone(), target.block_local_network)) {
-                ensure_docker_image_ready_for(
-                    &target.image,
-                    target.block_local_network,
-                    true,
-                    Some(&config_path),
-                )?;
-                checked_images.insert(target.image);
-            }
-        }
+    let mut commands_to_check: Vec<&str> = vec![spec.coordinator.command.as_str()];
+    for role in &spec.roles {
+        commands_to_check.push(role.command.as_str());
     }
     if target_branch.is_some() {
-        if let Some(target) = resolve_docker_target(&config, merge_command, &base_overrides)? {
+        commands_to_check.push(merge_command);
+    }
+    for cmd in commands_to_check {
+        if let Some(target) = resolve_docker_target(&config, cmd, &base_overrides)? {
             if checked_targets.insert((target.image.clone(), target.block_local_network)) {
                 ensure_docker_image_ready_for(
                     &target.image,
@@ -670,8 +723,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
-    let git_guard =
-        SwarmGitGuard::create_with_target(repo.clone(), &instances, target_branch.clone())?;
+    let mut git_guard = SwarmGitGuard::new_dynamic(repo.clone(), target_branch.clone());
     let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
     let comms_guard = start_comms_server_with_log(
         &config,
@@ -683,104 +735,15 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     )?;
     let comms_socket_dir = comms_guard.socket_dir().to_path_buf();
 
-    if instances.len() == 1 {
-        let inst = &instances[0];
-        let mut overrides = base_overrides.clone();
-        if inst.readonly {
-            overrides.workdir_access = Some(WorkdirAccess::ReadOnly);
-        }
-        overrides
-            .extra_mounts
-            .extend(git_guard.plan().extra_mounts_for(&inst.name));
-        let mut agent_ctx = ctx.clone();
-        if let Some(ws) = git_guard.plan().workspace_for(&inst.name) {
-            agent_ctx.cwd = ws.workdir.clone();
-        }
-        if let Some(ref tb) = target_branch {
-            let _ = writeln!(log_writer, "[ai swarm]   target branch: {tb}");
-        }
-        if repo.initially_dirty {
-            let _ = writeln!(
-                log_writer,
-                "[ai swarm]   note: host working tree has uncommitted changes; worktree branched from HEAD ({})",
-                repo.base_head_short
-            );
-        }
-        let opts = AgentOptions {
-            command: inst.command.clone(),
-            name: inst.name.clone(),
-            comms_socket_dir: Some(comms_socket_dir),
-            teammates: Vec::new(),
-            git_coord: Some(git_guard.plan().git_context_for(&inst.name)),
-            prompt: inst.prompt.clone(),
-            max_iterations: inst.max_iterations,
-            overrides,
-        };
-        let run_result = run_agent_loop_with_log(
-            &config,
-            &opts,
-            &agent_ctx,
-            &inspector,
-            &mut log_writer,
-            |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
-        );
-        drop(comms_guard);
-
-        match run_result {
-            Ok(result) => {
-                let fallbacks = [(inst.name.as_str(), Some(result.commit_message.as_str()))];
-                let branch_outcomes = git_guard.finalize(&fallbacks);
-
-                let iter_label = if result.iterations_run == 1 {
-                    "iteration"
-                } else {
-                    "iterations"
-                };
-                println!(
-                    "\n=== Agent Completed ({} {}) ===",
-                    result.iterations_run, iter_label
-                );
-
-                if !result.summary.is_empty() {
-                    println!("\nSummary:\n{}", result.summary);
-                }
-
-                return complete_swarm_git_outcome(
-                    &config,
-                    merge_command,
-                    args.max_iterations,
-                    &base_overrides,
-                    &ctx,
-                    &inspector,
-                    &repo,
-                    &commdir,
-                    target_branch.as_deref(),
-                    &branch_outcomes,
-                    args.log_file.as_deref(),
-                    &mut log_writer,
-                );
-            }
-            Err(err) => {
-                let fallbacks = [(inst.name.as_str(), None)];
-                let branch_outcomes = git_guard.finalize(&fallbacks);
-                if branch_outcomes.iter().any(|b| b.kept) {
-                    print_swarm_git_summary(
-                        &repo,
-                        &commdir,
-                        &branch_outcomes,
-                        args.log_file.as_deref(),
-                    );
-                }
-                return Err(err);
-            }
-        }
-    }
-
     let _ = writeln!(
         log_writer,
-        "[ai swarm] Starting swarm ({} agents: {})",
-        instances.len(),
-        all_names.join(", ")
+        "[ai swarm] Starting coordinator-managed swarm (coordinator: '{}')",
+        spec.coordinator.name
+    );
+    let _ = writeln!(
+        log_writer,
+        "[ai swarm]   limits: {}",
+        format_swarm_limits_summary(&spec)
     );
     let _ = writeln!(
         log_writer,
@@ -794,124 +757,261 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     if repo.initially_dirty {
         let _ = writeln!(
             log_writer,
-            "[ai swarm]   note: host working tree has uncommitted changes; agent worktrees branched from HEAD ({})",
+            "[ai swarm]   note: host working tree has uncommitted changes; agent worktrees branch from HEAD ({})",
             repo.base_head_short
         );
     }
-    for ws in &git_guard.plan().workspaces {
-        if let Some(branch) = &ws.branch {
-            let _ = writeln!(
-                log_writer,
-                "[ai swarm]   agent '{}' branch: {}",
-                ws.agent_name, branch
-            );
-        } else {
-            let _ = writeln!(
-                log_writer,
-                "[ai swarm]   agent '{}' [read-only]",
-                ws.agent_name
-            );
-        }
-    }
     let _ = writeln!(
         log_writer,
-        "[ai swarm]   comms log directory: {}",
-        commdir.display()
+        "[ai swarm]   comms log file: {}",
+        commdir.join(COMMS_LOG_FILENAME).display()
     );
     let _ = log_writer.flush();
 
-    let outcomes = run_agent_composition_with_log(
+    let coord_opts = CoordinatedSwarmOptions {
+        spec: spec.clone(),
+        comms_socket_dir,
+        base_overrides: base_overrides.clone(),
+    };
+    let usage_tracker = TokenUsageTracker::new();
+
+    let run_result = run_coordinated_swarm_with_log_and_tracker(
         &config,
-        &instances,
-        &comms_socket_dir,
-        Some(git_guard.plan()),
-        &base_overrides,
+        &coord_opts,
         &ctx,
+        &mut git_guard,
         &inspector,
         &mut log_writer,
-        |_agent_name, inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+        &usage_tracker,
+        |_agent_name, inv, cancel, on_line| {
+            inv.run_capturing_stdout_cancellable_with_line_cb(cancel, |line| on_line(line))
+        },
     );
     drop(comms_guard);
 
-    let fallback_pairs: Vec<(&str, Option<&str>)> = outcomes
-        .iter()
-        .map(|o| {
-            let msg = o.result.as_ref().ok().map(|r| r.commit_message.as_str());
-            (o.instance.name.as_str(), msg)
-        })
-        .collect();
-    let branch_outcomes = git_guard.finalize(&fallback_pairs);
+    let outcome: Result<()> = match run_result {
+        Ok(swarm_result) => {
+            let fallback_pairs: Vec<(&str, Option<&str>)> = swarm_result
+                .agents
+                .iter()
+                .map(|a| {
+                    let msg = match &a.state {
+                        ManagedAgentState::Completed { commit_message, .. } => {
+                            Some(commit_message.as_str())
+                        }
+                        _ => None,
+                    };
+                    (a.name.as_str(), msg)
+                })
+                .collect();
+            let skip_auto_commit: BTreeSet<String> = swarm_result
+                .agents
+                .iter()
+                .filter(|a| !matches!(a.state, ManagedAgentState::Completed { .. }))
+                .map(|a| a.name.clone())
+                .collect();
+            let branch_outcomes =
+                git_guard.finalize_with_skip_auto_commit(&fallback_pairs, &skip_auto_commit);
 
-    let mut failures = Vec::new();
-
-    println!(
-        "\n=== Swarm Summary ({} agents) ===",
-        outcomes.len()
-    );
-    for outcome in &outcomes {
-        match &outcome.result {
-            Ok(res) => {
-                let iter_label = if res.iterations_run == 1 {
-                    "iteration"
-                } else {
-                    "iterations"
-                };
-                let access_tag = if outcome.instance.readonly {
-                    " [read-only]"
-                } else {
-                    ""
-                };
+            let turn_label = if swarm_result.coordinator_iterations == 1 {
+                "turn"
+            } else {
+                "turns"
+            };
+            let worker_label = if swarm_result.agents.len() == 1 {
+                "worker"
+            } else {
+                "workers"
+            };
+            println!(
+                "\n=== Swarm Summary (coordinator '{}', {} {}, {} {}) ===",
+                swarm_result.coordinator_name,
+                swarm_result.coordinator_iterations,
+                turn_label,
+                swarm_result.agents.len(),
+                worker_label,
+            );
+            if !swarm_result.coordinator_summary.is_empty() {
                 println!(
-                    "\n- '{}'{} completed in {} {}",
-                    outcome.instance.name, access_tag, res.iterations_run, iter_label
+                    "\nCoordinator summary:\n{}",
+                    indent_block(&swarm_result.coordinator_summary, "  ")
                 );
-                if !res.summary.is_empty() {
-                    println!("  Summary:\n{}", indent_block(&res.summary, "    "));
+            }
+
+            for agent in &swarm_result.agents {
+                let access_tag = if agent.readonly { " [read-only]" } else { "" };
+                match &agent.state {
+                    ManagedAgentState::Completed {
+                        iterations_run,
+                        summary,
+                        ..
+                    } => {
+                        let iter_label = if *iterations_run == 1 {
+                            "iteration"
+                        } else {
+                            "iterations"
+                        };
+                        println!(
+                            "\n- '{}' (role '{}'){} completed in {} {}",
+                            agent.name, agent.role, access_tag, iterations_run, iter_label
+                        );
+                        if !summary.is_empty() {
+                            println!("  Summary:\n{}", indent_block(summary, "    "));
+                        }
+                    }
+                    ManagedAgentState::Stopped {
+                        iterations_run,
+                        summary,
+                        reason,
+                    } => {
+                        let reason_tag = match reason {
+                            Some(r) => format!(" (reason: {r})"),
+                            None => String::new(),
+                        };
+                        println!(
+                            "\n- '{}' (role '{}'){} stopped after {} iteration(s){}",
+                            agent.name, agent.role, access_tag, iterations_run, reason_tag
+                        );
+                        if !summary.is_empty() {
+                            println!("  Last summary:\n{}", indent_block(summary, "    "));
+                        }
+                    }
+                    ManagedAgentState::Failed {
+                        iterations_run,
+                        error,
+                    } => {
+                        println!(
+                            "\n- '{}' (role '{}'){} FAILED after {} iteration(s): {}",
+                            agent.name, agent.role, access_tag, iterations_run, error
+                        );
+                    }
+                    ManagedAgentState::Running => {
+                        println!(
+                            "\n- '{}' (role '{}'){} still running",
+                            agent.name, agent.role, access_tag
+                        );
+                    }
                 }
             }
-            Err(err) => {
-                println!("\n- '{}' FAILED: {err}", outcome.instance.name);
-                failures.push(format!("{}: {err}", outcome.instance.name));
+
+            if !swarm_result.limit_rejections.is_empty() {
+                println!(
+                    "\nProgrammatically enforced limit rejections ({}):",
+                    swarm_result.limit_rejections.len()
+                );
+                for rej in &swarm_result.limit_rejections {
+                    println!("  - {rej}");
+                }
+            }
+
+            let completed_names: BTreeSet<&str> = swarm_result
+                .agents
+                .iter()
+                .filter(|a| matches!(a.state, ManagedAgentState::Completed { .. }))
+                .map(|a| a.name.as_str())
+                .collect();
+
+            if target_branch.is_some() {
+                let mergeable_outcomes: Vec<SwarmBranchOutcome> = branch_outcomes
+                    .iter()
+                    .filter(|b| completed_names.contains(b.agent_name.as_str()))
+                    .cloned()
+                    .collect();
+                let excluded_kept: Vec<&SwarmBranchOutcome> = branch_outcomes
+                    .iter()
+                    .filter(|b| b.kept && !completed_names.contains(b.agent_name.as_str()))
+                    .collect();
+
+                let merge_res = complete_swarm_git_outcome(
+                    &config,
+                    merge_command,
+                    args.max_iterations,
+                    &base_overrides,
+                    &ctx,
+                    &inspector,
+                    &repo,
+                    &commdir,
+                    target_branch.as_deref(),
+                    &mergeable_outcomes,
+                    args.log_file.as_deref(),
+                    &mut log_writer,
+                    &usage_tracker,
+                );
+
+                if merge_res.is_ok() && !excluded_kept.is_empty() {
+                    println!("\nNon-completed worker branches excluded from target merge (preserved for inspection):");
+                    for b in excluded_kept {
+                        println!(
+                            "  - '{}': branch '{}' ({} commit(s))",
+                            b.agent_name, b.branch, b.commit_count
+                        );
+                    }
+                }
+                merge_res
+            } else {
+                complete_swarm_git_outcome(
+                    &config,
+                    merge_command,
+                    args.max_iterations,
+                    &base_overrides,
+                    &ctx,
+                    &inspector,
+                    &repo,
+                    &commdir,
+                    None,
+                    &branch_outcomes,
+                    args.log_file.as_deref(),
+                    &mut log_writer,
+                    &usage_tracker,
+                )
             }
         }
-    }
+        Err(err) => {
+            let all_agents: BTreeSet<String> = git_guard
+                .plan()
+                .workspaces
+                .iter()
+                .map(|w| w.agent_name.clone())
+                .collect();
+            let branch_outcomes = git_guard.finalize_with_skip_auto_commit(&[], &all_agents);
+            if branch_outcomes.iter().any(|b| b.kept) {
+                print_swarm_git_summary(
+                    &repo,
+                    &commdir,
+                    &branch_outcomes,
+                    args.log_file.as_deref(),
+                );
+            }
+            Err(err)
+        }
+    };
 
-    if !failures.is_empty() {
-        print_swarm_git_summary(
-            &repo,
-            &commdir,
-            &branch_outcomes,
-            args.log_file.as_deref(),
-        );
-        let merge_note = match &target_branch {
-            Some(tb) => format!(" Skipping automatic merge into '{tb}'."),
-            None => String::new(),
-        };
-        bail!(
-            "{} of {} agents failed ({}).{} Any committed agent branches remain in '{}'; comms logs are in '{}'.",
-            failures.len(),
-            outcomes.len(),
-            failures.join("; "),
-            merge_note,
-            repo.repo_root.display(),
-            commdir.display()
-        );
+    let token_report = usage_tracker.build_report();
+    match outcome {
+        Ok(()) => {
+            emit_swarm_token_report(&token_report, args.token_report.as_deref())?;
+            Ok(())
+        }
+        Err(err) => {
+            if let Err(report_err) =
+                emit_swarm_token_report(&token_report, args.token_report.as_deref())
+            {
+                eprintln!("Warning: failed to emit swarm token usage report: {report_err:#}");
+            }
+            Err(err)
+        }
     }
+}
 
-    complete_swarm_git_outcome(
-        &config,
-        merge_command,
-        args.max_iterations,
-        &base_overrides,
-        &ctx,
-        &inspector,
-        &repo,
-        &commdir,
-        target_branch.as_deref(),
-        &branch_outcomes,
-        args.log_file.as_deref(),
-        &mut log_writer,
-    )
+fn emit_swarm_token_report(report: &SwarmTokenReport, report_file: Option<&Path>) -> Result<()> {
+    let json = report.to_json_pretty()?;
+    println!("\n=== Swarm Token Usage Report ===");
+    println!("{json}");
+    if let Some(path) = report_file {
+        report.write_to_file(path)?;
+        println!("Saved token usage report to: {}", path.display());
+    }
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -928,6 +1028,7 @@ fn complete_swarm_git_outcome(
     branch_outcomes: &[SwarmBranchOutcome],
     log_file: Option<&Path>,
     log_writer: &mut SharedDualWriter,
+    usage_tracker: &TokenUsageTracker,
 ) -> Result<()> {
     let Some(target) = target_branch else {
         print_swarm_git_summary(repo, commdir, branch_outcomes, log_file);
@@ -941,7 +1042,7 @@ fn complete_swarm_git_outcome(
         for b in branch_outcomes.iter().filter(|b| !b.kept) {
             println!("\n- '{}': no commits (temporary branch removed)", b.agent_name);
         }
-        println!("\nComms log directory: {}", commdir.display());
+        println!("\nComms log file: {}", commdir.join(COMMS_LOG_FILENAME).display());
         if let Some(log_path) = log_file {
             println!("Saved activity log to: {}", log_path.display());
         }
@@ -973,12 +1074,13 @@ fn complete_swarm_git_outcome(
             max_iterations,
             overrides: base_overrides.clone(),
         };
-        run_merge_agent_loop_with_log(
+        run_merge_agent_loop_with_log_and_tracker(
             config,
             &merge_opts,
             ctx,
             inspector,
             log_writer,
+            Some(usage_tracker),
             |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
         )
     });
@@ -1096,7 +1198,7 @@ fn print_swarm_merge_summary(
         "\nReview: git -C {repo_esc} diff {}..{target_esc}",
         merge_outcome.previous_head_short
     );
-    println!("\nComms log directory: {}", commdir.display());
+    println!("\nComms log file: {}", commdir.join(COMMS_LOG_FILENAME).display());
     if let Some(log_path) = log_file {
         println!("Saved activity log to: {}", log_path.display());
     }
@@ -1149,7 +1251,7 @@ fn print_swarm_git_summary(
         println!("\n- '{}': no commits (temporary branch removed)", b.agent_name);
     }
 
-    println!("\nComms log directory: {}", commdir.display());
+    println!("\nComms log file: {}", commdir.join(COMMS_LOG_FILENAME).display());
     if let Some(log_path) = log_file {
         println!("Saved activity log to: {}", log_path.display());
     }
@@ -1275,6 +1377,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
     let base_overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
+        docker_container_name: None,
         workdir_access: Some(WorkdirAccess::ReadOnly),
         comms_socket_dir: None,
         extra_mounts: Vec::new(),
@@ -1711,7 +1814,9 @@ mod tests {
         assert!(swarm.prompt.is_empty());
         assert!(swarm.name.is_none());
         assert!(swarm.branch.is_none());
+        assert!(swarm.token_report.is_none());
         assert_eq!(swarm.max_iterations, DEFAULT_MAX_ITERATIONS);
+        assert!(swarm.coordinator_max_iterations.is_none());
         assert!(!swarm.dry_run);
         assert!(!swarm.no_prompt);
 
@@ -1731,9 +1836,13 @@ mod tests {
             "bwrap",
             "--max-iterations",
             "4",
+            "--coordinator-max-iterations",
+            "12",
             "--no-prompt",
             "--log-file",
             "/tmp/swarm.log",
+            "--token-report",
+            "/tmp/tokens.json",
             "--name",
             "worker_a",
             "--branch",
@@ -1751,8 +1860,10 @@ mod tests {
         assert!(swarm.dry_run);
         assert!(swarm.no_prompt);
         assert_eq!(swarm.log_file, Some(PathBuf::from("/tmp/swarm.log")));
+        assert_eq!(swarm.token_report, Some(PathBuf::from("/tmp/tokens.json")));
         assert_eq!(swarm.backend, Some(BackendKind::Bwrap));
         assert_eq!(swarm.max_iterations, 4);
+        assert_eq!(swarm.coordinator_max_iterations, Some(12));
         assert_eq!(swarm.name.as_deref(), Some("worker_a"));
         assert_eq!(swarm.branch.as_deref(), Some("feature/swarm-out"));
         assert_eq!(swarm.project, PathBuf::from("my-proj.yaml"));

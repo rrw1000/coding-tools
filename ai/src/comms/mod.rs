@@ -20,6 +20,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// Filename of the Unix domain socket inside `/run/isolate-comms`.
 pub const COMMS_SOCKET_FILENAME: &str = "comms.sock";
 
+/// Filename of the progressive JSON communications log inside `commdir` (`/comms/comms.json`).
+pub const COMMS_LOG_FILENAME: &str = "comms.json";
+
 const HEALTH_WAIT_TIMEOUT: Duration = Duration::from_secs(10);
 const HEALTH_POLL_INTERVAL: Duration = Duration::from_millis(50);
 

@@ -1,6 +1,7 @@
 use ai::project::{
     create_project_file, derive_agent_name, load_project, NewProjectOptions,
-    DEFAULT_PROJECT_FILENAME, DEFAULT_PROJECT_PROMPT,
+    DEFAULT_COORDINATOR_MAX_ITERATIONS, DEFAULT_COORDINATOR_NAME, DEFAULT_COORDINATOR_PROMPT,
+    DEFAULT_PROJECT_BRANCH, DEFAULT_PROJECT_FILENAME, DEFAULT_PROJECT_PROMPT,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -57,8 +58,31 @@ fn create_and_load_project_yaml_with_relative_and_tilde_paths() {
     assert_eq!(loaded.name, "my-app");
     assert_eq!(loaded.cwd, work_dir.join("."));
     assert_eq!(loaded.commdir, work_dir.join("./comms"));
-    assert_eq!(loaded.branch, None);
+    assert_eq!(loaded.branch.as_deref(), Some(DEFAULT_PROJECT_BRANCH));
     assert_eq!(loaded.prompt.as_deref(), Some(DEFAULT_PROJECT_PROMPT));
+    assert_eq!(loaded.limits.max_concurrent_agents, Some(2));
+    assert_eq!(loaded.limits.max_total_agents, Some(6));
+    assert_eq!(
+        loaded.coordinator.name.as_deref(),
+        Some(DEFAULT_COORDINATOR_NAME)
+    );
+    assert_eq!(loaded.coordinator.command.as_deref(), Some("agy"));
+    assert_eq!(
+        loaded.coordinator.max_iterations,
+        Some(DEFAULT_COORDINATOR_MAX_ITERATIONS)
+    );
+    assert_eq!(
+        loaded.coordinator.prompt.as_deref().map(str::trim),
+        Some(DEFAULT_COORDINATOR_PROMPT)
+    );
+    let default_spec = loaded
+        .resolve_swarm_spec(None, None, None, 10, None)
+        .unwrap();
+    assert_eq!(default_spec.coordinator.name, DEFAULT_COORDINATOR_NAME);
+    assert_eq!(
+        default_spec.coordinator.prompt.as_deref(),
+        Some(DEFAULT_COORDINATOR_PROMPT)
+    );
     assert_eq!(loaded.agents.len(), 2);
     assert_eq!(loaded.agents[0].name, "coder");
     assert_eq!(loaded.agents[0].count, 1);
@@ -234,30 +258,49 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
         String::from_utf8_lossy(&swarm_dry.stderr)
     );
     let swarm_stdout = String::from_utf8_lossy(&swarm_dry.stdout);
-    let comms_section = swarm_stdout
-        .split("# Agent 'coder'")
-        .next()
-        .expect("expected comms server section before agents");
-    let agents_section = swarm_stdout
-        .split_once("# Agent 'coder'")
-        .map(|(_, rest)| rest)
-        .expect("expected # Agent 'coder' section");
+    let (comms_section, after_comms) = swarm_stdout
+        .split_once("# Coordinator 'coordinator' [read-only]")
+        .expect("expected comms server section before coordinator");
+    let (coord_section, agents_section) = after_comms
+        .split_once("# Worker role 'coder'")
+        .expect("expected # Worker role 'coder' section after coordinator");
     assert!(comms_section.contains("# Swarm git repo:"));
+    assert!(comms_section.contains("target branch: main"));
+    assert!(comms_section.contains("# Swarm limits: max_concurrent=2, max_total=6"));
     assert!(comms_section.contains("--network none"));
     assert!(comms_section.contains(&format!(
         "-v {}:/comms",
         canonical_repo.join("comms").display()
     )));
     assert!(comms_section.contains(":/run/isolate-comms"));
+
+    // Coordinator runs read-only with comms socket, role env var, target branch, and communicated limits.
+    assert!(!coord_section.contains(":/comms"));
+    assert!(coord_section.contains(":/run/isolate-comms"));
+    assert!(coord_section.contains("ISOLATE_AGENT_NAME=coordinator"));
+    assert!(coord_section.contains("ISOLATE_SWARM_ROLE=coordinator"));
+    assert!(coord_section.contains("ISOLATE_SWARM_TARGET_BRANCH=main"));
+    assert!(coord_section.contains(DEFAULT_COORDINATOR_PROMPT));
+    assert!(coord_section.contains(&format!(
+        "-v {}:{}:ro",
+        canonical_repo.display(),
+        canonical_repo.display()
+    )));
+    assert!(coord_section.contains("Project Limits & Available Worker Roles"));
+    assert!(coord_section.contains("programmatically enforced"));
+    assert!(coord_section.contains(DEFAULT_PROJECT_PROMPT));
+
+    // Worker role samples show writable coder worktree + read-only reviewer.
     assert!(!agents_section.contains(":/comms"));
     assert!(agents_section.contains(":/run/isolate-comms"));
     assert!(agents_section.contains("ISOLATE_COMMS_SOCKET=/run/isolate-comms/comms.sock"));
-    assert!(agents_section.contains("ISOLATE_AGENT_NAME=coder"));
-    assert!(agents_section.contains("ISOLATE_AGENT_NAME=reviewer"));
+    assert!(agents_section.contains("ISOLATE_AGENT_NAME=coder-1"));
+    assert!(agents_section.contains("ISOLATE_AGENT_NAME=reviewer-1"));
     assert!(agents_section.contains("ISOLATE_SWARM_BRANCH=swarm/"));
-    assert!(agents_section.contains("GIT_AUTHOR_NAME=coder"));
+    assert!(agents_section.contains("GIT_AUTHOR_NAME=coder-1"));
     assert!(agents_section.contains("## Git Coordination"));
-    assert!(agents_section.contains("# Agent 'reviewer' [read-only]"));
+    assert!(agents_section.contains("# Worker role 'reviewer'"));
+    assert!(agents_section.contains("[read-only]"));
     // Writable `coder` mounts the shared `.git` directory for its worktree.
     assert!(agents_section.contains(&format!(
         "-v {0}/.git:{0}/.git",
@@ -412,4 +455,157 @@ agents:
     assert_eq!(solo_expanded[0].command, "agy");
     assert_eq!(solo_expanded[0].prompt, "Ship it");
     assert_eq!(solo_expanded[0].max_iterations, 7);
+}
+
+#[test]
+fn resolves_swarm_spec_limits_and_coordinator_config_and_validates_errors() {
+    let tmp = TempDir::new("swarm-spec-limits");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&repo).unwrap();
+
+    // 1. Explicit limits, per-role max_concurrent alias & max_total, and custom coordinator config.
+    let spec_yaml = tmp.path().join("full-swarm.yaml");
+    fs::write(
+        &spec_yaml,
+        r#"
+cwd: ./repo
+commdir: ./comms
+prompt: Ship feature Z
+limits:
+  max_concurrent_agents: 2
+  max_total_agents: 5
+coordinator:
+  name: lead
+  command: agy
+  max_iterations: 15
+  prompt: Prefer running coder before reviewer.
+agents:
+  - name: coder
+    max_concurrent: 2
+    max_total: 4
+    max_iterations: 6
+    prompt: Implement feature Z.
+  - name: reviewer
+    count: 1
+    max_total: 2
+    readonly: true
+    max_iterations: 3
+    prompt: Review feature Z.
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_project(&spec_yaml, &home).unwrap();
+    let spec = loaded.resolve_swarm_spec(None, None, None, 10, None).unwrap();
+    assert_eq!(spec.project_goal.as_deref(), Some("Ship feature Z"));
+    assert_eq!(spec.coordinator.name, "lead");
+    assert_eq!(spec.coordinator.command, "agy");
+    assert_eq!(spec.coordinator.max_iterations, 15);
+    assert_eq!(
+        spec.coordinator.prompt.as_deref(),
+        Some("Prefer running coder before reviewer.")
+    );
+    assert_eq!(spec.limits.max_concurrent_agents, 2);
+    assert_eq!(spec.limits.max_total_agents, Some(5));
+    assert_eq!(spec.roles.len(), 2);
+    assert_eq!(spec.roles[0].name, "coder");
+    assert_eq!(spec.roles[0].max_concurrent, 2);
+    assert_eq!(spec.roles[0].max_total, Some(4));
+    assert_eq!(spec.roles[0].max_iterations, 6);
+    assert!(!spec.roles[0].readonly);
+    assert_eq!(spec.roles[1].name, "reviewer");
+    assert_eq!(spec.roles[1].max_concurrent, 1);
+    assert_eq!(spec.roles[1].max_total, Some(2));
+    assert_eq!(spec.roles[1].max_iterations, 3);
+    assert!(spec.roles[1].readonly);
+
+    // CLI override for coordinator_max_iterations takes precedence over YAML.
+    let cli_override = loaded
+        .resolve_swarm_spec(None, None, None, 10, Some(8))
+        .unwrap();
+    assert_eq!(cli_override.coordinator.max_iterations, 8);
+
+    // 2. Omitting `limits:` defaults `max_concurrent_agents` to sum of role counts and `max_total_agents` to None.
+    let no_limits_yaml = tmp.path().join("no-limits.yaml");
+    fs::write(
+        &no_limits_yaml,
+        r#"
+cwd: ./repo
+commdir: ./comms
+agents:
+  - name: coder
+    count: 2
+    prompt: Code
+  - name: reviewer
+    count: 1
+    readonly: true
+    prompt: Review
+"#,
+    )
+    .unwrap();
+    let no_limits = load_project(&no_limits_yaml, &home).unwrap();
+    let no_limits_spec = no_limits
+        .resolve_swarm_spec(None, None, None, 10, None)
+        .unwrap();
+    assert_eq!(no_limits_spec.coordinator.name, "coordinator");
+    assert_eq!(no_limits_spec.limits.max_concurrent_agents, 3);
+    assert_eq!(no_limits_spec.limits.max_total_agents, None);
+
+    // 3. Invalid zero limits, duplicate role names, and coordinator name collisions are rejected.
+    let zero_concurrent = tmp.path().join("zero-conc.yaml");
+    fs::write(
+        &zero_concurrent,
+        "cwd: ./repo\ncommdir: ./comms\nlimits:\n  max_concurrent_agents: 0\nprompt: hi\n",
+    )
+    .unwrap();
+    assert!(load_project(&zero_concurrent, &home).is_err());
+
+    let zero_total = tmp.path().join("zero-total.yaml");
+    fs::write(
+        &zero_total,
+        "cwd: ./repo\ncommdir: ./comms\nlimits:\n  max_total_agents: 0\nprompt: hi\n",
+    )
+    .unwrap();
+    assert!(load_project(&zero_total, &home).is_err());
+
+    let zero_role_total = tmp.path().join("zero-role-total.yaml");
+    fs::write(
+        &zero_role_total,
+        "cwd: ./repo\ncommdir: ./comms\nagents:\n  - name: coder\n    max_total: 0\n    prompt: hi\n",
+    )
+    .unwrap();
+    let zrt_loaded = load_project(&zero_role_total, &home).unwrap();
+    assert!(zrt_loaded
+        .resolve_swarm_spec(None, None, None, 10, None)
+        .unwrap_err()
+        .to_string()
+        .contains("max_total >= 1"));
+
+    let coord_collision = tmp.path().join("coord-collision.yaml");
+    fs::write(
+        &coord_collision,
+        "cwd: ./repo\ncommdir: ./comms\nagents:\n  - name: coordinator\n    prompt: hi\n",
+    )
+    .unwrap();
+    let col_loaded = load_project(&coord_collision, &home).unwrap();
+    assert!(col_loaded
+        .resolve_swarm_spec(None, None, None, 10, None)
+        .unwrap_err()
+        .to_string()
+        .contains("collides with coordinator name"));
+
+    let dup_role = tmp.path().join("dup-role.yaml");
+    fs::write(
+        &dup_role,
+        "cwd: ./repo\ncommdir: ./comms\nagents:\n  - name: coder\n    prompt: a\n  - name: coder\n    prompt: b\n",
+    )
+    .unwrap();
+    let dup_role_loaded = load_project(&dup_role, &home).unwrap();
+    assert!(dup_role_loaded
+        .resolve_swarm_spec(None, None, None, 10, None)
+        .unwrap_err()
+        .to_string()
+        .contains("duplicate agent role name 'coder'"));
 }

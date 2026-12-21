@@ -1,3 +1,8 @@
+use ai::swarm::coordinator::{
+    parse_coordinator_status, parse_coordinator_status_detailed, run_coordinated_swarm_with_log,
+    CoordinatedSwarmOptions, CoordinatorAction, CoordinatorStatus, CoordinatorStatusParse,
+    CoordinatorWaitMode, LimitViolation, ManagedAgentState, StartAgentRequest, SwarmLimitEnforcer,
+};
 use ai::swarm::git::{
     ensure_git_repository, merge_swarm_branches, stage_and_commit, validate_branch_name,
     write_commit_message, BranchMergeMethod, GitWorktreeInspector, MergeResolutionResult,
@@ -17,15 +22,19 @@ use ai::isolate::runner::{
     build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
     COMMS_SOCKET_CONTAINER_DIR, COMMS_SOCKET_CONTAINER_PATH,
 };
-use ai::project::ResolvedAgentInstance;
+use ai::project::{
+    ResolvedAgentInstance, ResolvedCoordinator, ResolvedSwarmLimits, ResolvedSwarmRole,
+    ResolvedSwarmSpec,
+};
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 struct TempDir(PathBuf);
 
@@ -281,6 +290,8 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     assert!(rendered_prompt.contains("comms announce"));
     assert!(rendered_prompt.contains("comms send"));
     assert!(rendered_prompt.contains(COMMS_SOCKET_CONTAINER_PATH));
+    assert!(rendered_prompt.contains("Visual Web Verification Tools"));
+    assert!(rendered_prompt.contains("webcheck capture"));
     assert!(rendered_prompt.contains("<ai_agent_status>"));
 
     let expected_args = build_agent_command_args("agy", rendered_prompt).unwrap();
@@ -782,29 +793,38 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
         "{0}/.git:{0}/.git",
         canonical_target.display()
     );
-    let (comms_part, agent_part) = stdout
-        .split_once("# Agent 'coder-1'")
-        .expect("expected comms server + agent sections");
+    let (comms_part, after_comms) = stdout
+        .split_once("# Coordinator 'coordinator' [read-only]")
+        .expect("expected comms server + coordinator sections");
+    let (coord_part, agent_part) = after_comms
+        .split_once("# Worker role 'coder-1'")
+        .expect("expected worker role 'coder-1' section");
     assert!(comms_part.contains("# Swarm git repo:"));
+    assert!(comms_part.contains("# Swarm limits:"));
     assert!(comms_part.contains("--network none"));
     assert!(comms_part.contains(&format!("-v {}:/comms", canonical_comm.display())));
     assert!(comms_part.contains(":/run/isolate-comms"));
+    assert!(coord_part.contains("ISOLATE_AGENT_NAME=coordinator"));
+    assert!(coord_part.contains("ISOLATE_SWARM_ROLE=coordinator"));
+    assert!(coord_part.contains("Project Limits & Available Worker Roles"));
+    assert!(coord_part.contains("programmatically enforced"));
     assert!(agent_part.contains(&expected_git_mount));
     assert!(!agent_part.contains(":/comms"));
     assert!(agent_part.contains(":/run/isolate-comms"));
     assert!(!agent_part.contains("--add-dir /comms"));
     assert!(agent_part.contains("ISOLATE_SWARM_BRANCH=swarm/"));
-    assert!(agent_part.contains("GIT_AUTHOR_NAME=coder-1"));
+    assert!(agent_part.contains("GIT_AUTHOR_NAME=coder-1-1"));
     assert!(agent_part.contains("## Git Coordination"));
     assert!(agent_part.contains(&format!("--tmpfs '{}:rw,", home.display())));
     assert!(agent_part.contains(" isolate "));
+    assert!(coord_part.contains("--output-format stream-json"));
     assert!(agent_part.contains("/usr/local/bin/agy"));
     assert!(agent_part.contains("--dangerously-skip-permissions"));
-    assert!(agent_part.contains("--output-format text"));
+    assert!(agent_part.contains("--output-format stream-json"));
     assert!(agent_part.contains("--print"));
-    assert!(agent_part.contains("ISOLATE_AGENT_NAME=coder-1"));
+    assert!(agent_part.contains("ISOLATE_AGENT_NAME=coder-1-1"));
     assert!(agent_part.contains("ISOLATE_COMMS_SOCKET=/run/isolate-comms/comms.sock"));
-    assert!(agent_part.contains("coder-1"));
+    assert!(agent_part.contains("coder-1-1"));
     assert!(agent_part.contains("comms announce"));
     assert!(agent_part.contains("add a README file"));
 
@@ -845,11 +865,16 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
         String::from_utf8_lossy(&bwrap_out.stderr)
     );
     let bwrap_stdout = String::from_utf8_lossy(&bwrap_out.stdout);
-    let (bwrap_comms, bwrap_agent) = bwrap_stdout
-        .split_once("# Agent 'override-coder'")
-        .expect("expected bwrap comms + agent sections");
+    let (bwrap_comms, bwrap_after_comms) = bwrap_stdout
+        .split_once("# Coordinator 'coordinator' [read-only]")
+        .expect("expected bwrap comms + coordinator sections");
+    let (bwrap_coord, bwrap_agent) = bwrap_after_comms
+        .split_once("# Worker role 'override-coder'")
+        .expect("expected bwrap worker role section");
     assert!(bwrap_comms.contains("bwrap "));
     assert!(bwrap_comms.contains(&format!("--bind {} /comms", canonical_comm.display())));
+    assert!(bwrap_coord.contains("bwrap "));
+    assert!(bwrap_coord.contains("ISOLATE_SWARM_ROLE coordinator"));
     assert!(bwrap_agent.contains("bwrap "));
     assert!(bwrap_agent.contains(&format!(
         "--bind {0}/.git {0}/.git",
@@ -862,7 +887,7 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
     assert!(bwrap_agent.contains("override-coder"));
     assert!(bwrap_agent.contains("fix bug"));
 
-    // 4. Invalid `--max-iterations 0` and blank prompt fail cleanly.
+    // 4. Invalid `--max-iterations 0`, `--coordinator-max-iterations 0`, and blank prompt fail cleanly.
     let zero_iter = Command::new(bin)
         .env("HOME", &home)
         .args([
@@ -875,6 +900,19 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
         .output()
         .unwrap();
     assert!(!zero_iter.status.success());
+
+    let zero_coord_iter = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "swarm",
+            "--coordinator-max-iterations",
+            "0",
+            project_file.to_str().unwrap(),
+            "agy",
+        ])
+        .output()
+        .unwrap();
+    assert!(!zero_coord_iter.status.success());
 
     let empty_prompt = Command::new(bin)
         .env("HOME", &home)
@@ -928,6 +966,7 @@ fn cli_swarm_errors_when_isolate_image_is_missing_and_runs_when_present() {
     let comms_server_js = tmp.path().join("isolate-comms-server.js");
     fs::write(&comms_server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
 
+    let coord_turn_file = tmp.path().join("coord-turn");
     let fake_docker = fake_bin.join("docker");
     let script = format!(
         r#"#!/bin/sh
@@ -945,23 +984,57 @@ if [ "$1" = "stop" ]; then
     exit 0
 fi
 if [ "$1" = "run" ]; then
+    swarm_role=""
+    host_comms=""
+    host_sock=""
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "-v" ]; then
+            case "$arg" in
+                *:/comms) host_comms="${{arg%:/comms}}" ;;
+                *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
+            esac
+        elif [ "$prev" = "-e" ]; then
+            case "$arg" in
+                ISOLATE_SWARM_ROLE=*) swarm_role="${{arg#ISOLATE_SWARM_ROLE=}}" ;;
+            esac
+        fi
+        prev="$arg"
+    done
     case " $* " in
         *" /usr/local/sbin/isolate-comms-server "*)
-            host_comms=""
-            host_sock=""
-            prev=""
-            for arg in "$@"; do
-                if [ "$prev" = "-v" ]; then
-                    case "$arg" in
-                        *:/comms) host_comms="${{arg%:/comms}}" ;;
-                        *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
-                    esac
-                fi
-                prev="$arg"
-            done
             exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
             ;;
     esac
+    if [ "$swarm_role" = "coordinator" ]; then
+        if [ ! -f {coord_turn} ]; then
+            echo 1 > {coord_turn}
+            cat <<'EOF'
+Starting worker coder-1.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Started coder-1 worker</summary>
+<actions>
+- action: start
+  role: coder-1
+  name: coder-1
+</actions>
+<wait>all</wait>
+<next_steps>Verify completion</next_steps>
+</ai_coordinator_status>
+EOF
+        else
+            cat <<'EOF'
+All work finished.
+<ai_coordinator_status>
+<done>true</done>
+<summary>Coordinator verified coder-1 completed</summary>
+<actions>[]</actions>
+</ai_coordinator_status>
+EOF
+        fi
+        exit 0
+    fi
     cat <<'EOF'
 Finished the task.
 <ai_agent_status>
@@ -978,6 +1051,7 @@ exit 1
         log = docker_log.display(),
         state = state_file.display(),
         server_js = comms_server_js.display(),
+        coord_turn = coord_turn_file.display(),
     );
     fs::write(&fake_docker, script).unwrap();
     let mut perms = fs::metadata(&fake_docker).unwrap().permissions();
@@ -1031,7 +1105,7 @@ exit 1
     );
     assert!(comm_dir.is_dir(), "expected missing commdir to be created on execution");
     let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
-    assert!(ok_stdout.contains("Agent Completed (1 iteration)"));
+    assert!(ok_stdout.contains("=== Swarm Summary (coordinator 'coordinator', 2 turns, 1 worker) ==="));
     assert!(ok_stdout.contains("=== Swarm Git Branches"));
     let final_log = fs::read_to_string(&docker_log).unwrap();
     assert!(final_log.contains(" isolate "));
@@ -1417,9 +1491,10 @@ agents:
     )
     .unwrap();
 
-    // Fake `docker` that runs the real comms server container and has each agent container
-    // invoke the real `comms` CLI over the mounted Unix domain socket AND make real git commits
-    // inside its assigned worktree/branch!
+    // Fake `docker` that runs the real comms server container, runs the coordinator to start
+    // `coder-1`, `coder-2`, and `reviewer`, and has each agent container invoke the real `comms`
+    // CLI over the mounted Unix domain socket AND make real git commits inside its worktree/branch!
+    let coord_turn_file = tmp.path().join("coord-turn-comp");
     let fake_docker = fake_bin.join("docker");
     let script = format!(
         r#"#!/bin/sh
@@ -1435,6 +1510,7 @@ if [ "$1" = "run" ]; then
     host_comms=""
     host_sock=""
     agent_name=""
+    swarm_role=""
     swarm_branch=""
     author_name=""
     author_email=""
@@ -1451,6 +1527,7 @@ if [ "$1" = "run" ]; then
         elif [ "$prev" = "-e" ]; then
             case "$arg" in
                 ISOLATE_AGENT_NAME=*) agent_name="${{arg#ISOLATE_AGENT_NAME=}}" ;;
+                ISOLATE_SWARM_ROLE=*) swarm_role="${{arg#ISOLATE_SWARM_ROLE=}}" ;;
                 ISOLATE_SWARM_BRANCH=*) swarm_branch="${{arg#ISOLATE_SWARM_BRANCH=}}" ;;
                 GIT_AUTHOR_NAME=*) author_name="${{arg#GIT_AUTHOR_NAME=}}" ;;
                 GIT_AUTHOR_EMAIL=*) author_email="${{arg#GIT_AUTHOR_EMAIL=}}" ;;
@@ -1467,6 +1544,42 @@ if [ "$1" = "run" ]; then
     if [ -n "$host_comms" ]; then
         echo "ERROR: agent container unexpectedly received /comms mount" >&2
         exit 99
+    fi
+    if [ "$swarm_role" = "coordinator" ]; then
+        if [ ! -f {coord_turn} ]; then
+            echo 1 > {coord_turn}
+            ISOLATE_COMMS_SOCKET="$host_sock/comms.sock" ISOLATE_AGENT_NAME="$agent_name" node {cli_js} announce "coordinating swarm" >/dev/null
+            cat <<'EOF'
+Launching coder-1, coder-2, and reviewer.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Started coder-1, coder-2, and reviewer</summary>
+<actions>
+- action: start
+  role: coder
+  name: coder-1
+- action: start
+  role: coder
+  name: coder-2
+- action: start
+  role: reviewer
+  name: reviewer
+</actions>
+<wait>all</wait>
+<next_steps>Verify workers complete</next_steps>
+</ai_coordinator_status>
+EOF
+        else
+            cat <<'EOF'
+All workers completed cleanly.
+<ai_coordinator_status>
+<done>true</done>
+<summary>All 3 workers completed</summary>
+<actions>[]</actions>
+</ai_coordinator_status>
+EOF
+        fi
+        exit 0
     fi
     # Writable agents commit to their dedicated swarm branch in their isolated worktree.
     if [ -n "$swarm_branch" ]; then
@@ -1498,6 +1611,7 @@ exit 1
 "#,
         server_js = server_js.display(),
         cli_js = cli_js.display(),
+        coord_turn = coord_turn_file.display(),
     );
     fs::write(&fake_docker, script).unwrap();
     fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1522,11 +1636,11 @@ exit 1
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(out.status.success(), "stderr: {stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("=== Swarm Summary (3 agents) ==="));
+    assert!(stdout.contains("=== Swarm Summary (coordinator 'coordinator', 2 turns, 3 workers) ==="));
     assert!(stdout.contains("=== Swarm Git Branches"));
-    assert!(stdout.contains("'coder-1' completed"));
-    assert!(stdout.contains("'coder-2' completed"));
-    assert!(stdout.contains("'reviewer' [read-only] completed"));
+    assert!(stdout.contains("'coder-1' (role 'coder') completed"));
+    assert!(stdout.contains("'coder-2' (role 'coder') completed"));
+    assert!(stdout.contains("'reviewer' (role 'reviewer') [read-only] completed"));
     assert!(stdout.contains("feat(coder-1): add coder-1.txt"));
     assert!(stdout.contains("feat(coder-2): add coder-2.txt"));
     assert!(stdout.contains("Merge:  git -C "));
@@ -1589,18 +1703,29 @@ exit 1
         );
     }
 
-    // All 3 agents announced + sent a message => 6 logged `.txt` files in `comm_dir`!
+    // Coordinator announced + all 3 workers announced & sent a message => 7 entries in `comm_dir/comms.json` (no `.txt` files)!
     let entries: Vec<String> = fs::read_dir(&comm_dir)
         .unwrap()
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
-        .filter(|n| n.ends_with(".txt"))
         .collect();
-    assert_eq!(entries.len(), 6, "expected 6 comms log files, got: {entries:?}");
-    for expected_agent in ["coder-1", "coder-2", "reviewer"] {
+    assert_eq!(
+        entries,
+        vec!["comms.json".to_string()],
+        "expected only comms.json in comm_dir, got: {entries:?}"
+    );
+    let comms_doc: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(comm_dir.join("comms.json")).unwrap()).unwrap();
+    let messages = comms_doc["messages"].as_array().unwrap();
+    assert_eq!(
+        messages.len(),
+        7,
+        "expected 7 comms messages in comms.json, got: {comms_doc}"
+    );
+    for expected_agent in ["coordinator", "coder-1", "coder-2", "reviewer"] {
         assert!(
-            entries.iter().any(|f| f.ends_with(&format!("_{expected_agent}.txt"))),
-            "expected log file for {expected_agent} in {entries:?}"
+            messages.iter().any(|m| m["from"] == expected_agent),
+            "expected message from {expected_agent} in {comms_doc}"
         );
     }
 }
@@ -1831,7 +1956,7 @@ exit 1
     assert!(stdout.contains("=== Agent Completed (1 iteration) ==="));
     assert!(stdout.contains("Added unit tests cleanly"));
     assert!(stdout.contains("test: add unit tests"));
-    assert!(!stdout.contains("Comms log directory:"));
+    assert!(!stdout.contains("Comms log"));
 
     assert!(stderr.contains("[ai agent] Starting autonomous run"));
     assert!(stderr.contains("[ai agent]   [iter 1] Inspecting workspace..."));
@@ -2502,9 +2627,10 @@ agents:
     assert!(String::from_utf8_lossy(&dry_override.stdout)
         .contains("target branch: feature/cli-override"));
 
-    // Fake docker script supporting both normal swarm agents (disjoint or conflicting via
-    // TEST_CONFLICT_MODE=1) and the conflict-resolution merge agent!
+    // Fake docker script supporting coordinator, normal swarm workers (disjoint or conflicting via
+    // TEST_CONFLICT_MODE=1), and the conflict-resolution merge agent!
     let merge_agent_marker = tmp.path().join("merge-agent-ran.txt");
+    let coord_turn_file = tmp.path().join("coord-turn-merge");
     let fake_docker = fake_bin.join("docker");
     let script = format!(
         r#"#!/bin/sh
@@ -2520,6 +2646,7 @@ if [ "$1" = "run" ]; then
     host_comms=""
     host_sock=""
     agent_name=""
+    swarm_role=""
     swarm_branch=""
     merge_source=""
     target_branch=""
@@ -2538,6 +2665,7 @@ if [ "$1" = "run" ]; then
         elif [ "$prev" = "-e" ]; then
             case "$arg" in
                 ISOLATE_AGENT_NAME=*) agent_name="${{arg#ISOLATE_AGENT_NAME=}}" ;;
+                ISOLATE_SWARM_ROLE=*) swarm_role="${{arg#ISOLATE_SWARM_ROLE=}}" ;;
                 ISOLATE_SWARM_BRANCH=*) swarm_branch="${{arg#ISOLATE_SWARM_BRANCH=}}" ;;
                 ISOLATE_SWARM_MERGE_SOURCE=*) merge_source="${{arg#ISOLATE_SWARM_MERGE_SOURCE=}}" ;;
                 ISOLATE_SWARM_TARGET_BRANCH=*) target_branch="${{arg#ISOLATE_SWARM_TARGET_BRANCH=}}" ;;
@@ -2552,6 +2680,42 @@ if [ "$1" = "run" ]; then
             exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
             ;;
     esac
+    # Coordinator agent container!
+    if [ "$swarm_role" = "coordinator" ]; then
+        turn_file="{coord_turn}-${{TEST_RUN_TAG:-default}}"
+        if [ ! -f "$turn_file" ]; then
+            echo 1 > "$turn_file"
+            cat <<'EOF'
+Starting coders and reviewer.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Launched coder-1, coder-2, and reviewer</summary>
+<actions>
+- action: start
+  role: coder
+  name: coder-1
+- action: start
+  role: coder
+  name: coder-2
+- action: start
+  role: reviewer
+  name: reviewer
+</actions>
+<wait>all</wait>
+</ai_coordinator_status>
+EOF
+        else
+            cat <<'EOF'
+All workers finished cleanly.
+<ai_coordinator_status>
+<done>true</done>
+<summary>All workers completed for merge</summary>
+<actions>[]</actions>
+</ai_coordinator_status>
+EOF
+        fi
+        exit 0
+    fi
     # Merge-conflict resolution agent container!
     if [ -n "$merge_source" ]; then
         printf '%s -> %s\n' "$merge_source" "$target_branch" >> {marker}
@@ -2609,6 +2773,7 @@ exit 1
         server_js = server_js.display(),
         cli_js = cli_js.display(),
         marker = merge_agent_marker.display(),
+        coord_turn = coord_turn_file.display(),
     );
     fs::write(&fake_docker, script).unwrap();
     fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
@@ -2621,6 +2786,7 @@ exit 1
     let clean_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
+        .env("TEST_RUN_TAG", "clean")
         .args(["swarm", "--no-prompt", project_file.to_str().unwrap()])
         .output()
         .unwrap();
@@ -2649,6 +2815,7 @@ exit 1
     let conflict_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
+        .env("TEST_RUN_TAG", "conflict")
         .env("TEST_CONFLICT_MODE", "1")
         .args([
             "swarm",
@@ -2681,5 +2848,1060 @@ exit 1
             .matches("worktree ")
             .count(),
         1
+    );
+}
+
+#[test]
+fn limit_enforcer_programmatically_enforces_all_project_limits() {
+    let spec = ResolvedSwarmSpec {
+        project_goal: Some("Build feature".to_string()),
+        coordinator: ResolvedCoordinator {
+            name: "coordinator".to_string(),
+            command: "agy".to_string(),
+            prompt: None,
+            max_iterations: 10,
+        },
+        limits: ResolvedSwarmLimits {
+            max_concurrent_agents: 2,
+            max_total_agents: Some(3),
+        },
+        roles: vec![
+            ResolvedSwarmRole {
+                name: "coder".to_string(),
+                command: "agy".to_string(),
+                prompt: "Write code.".to_string(),
+                readonly: false,
+                max_concurrent: 2,
+                max_total: Some(2),
+                max_iterations: 4,
+            },
+            ResolvedSwarmRole {
+                name: "reviewer".to_string(),
+                command: "agy".to_string(),
+                prompt: "Review code.".to_string(),
+                readonly: true,
+                max_concurrent: 1,
+                max_total: Some(2),
+                max_iterations: 2,
+            },
+        ],
+    };
+
+    let mut enforcer = SwarmLimitEnforcer::new(&spec);
+
+    // 1. Unknown role rejected.
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "hacker".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LimitViolation::UnknownRole { .. }));
+
+    // 2. Reserved coordinator name rejected.
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: Some("coordinator".to_string()),
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LimitViolation::ReservedAgentName { .. }));
+
+    // 3. Invalid agent name rejected.
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: Some("../escape".to_string()),
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LimitViolation::InvalidAgentName { .. }));
+
+    // 4. Excessive or zero max_iterations rejected.
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "reviewer".to_string(),
+            name: None,
+            task: None,
+            max_iterations: Some(3),
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LimitViolation::MaxIterationsExceeded {
+            requested: 3,
+            limit: 2,
+            ..
+        }
+    ));
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "reviewer".to_string(),
+            name: None,
+            task: None,
+            max_iterations: Some(0),
+        })
+        .unwrap_err();
+    assert!(matches!(err, LimitViolation::InvalidMaxIterations { requested: 0 }));
+
+    // 5. Start reviewer-1 (readonly strictly preserved, active: 1/2 global, 1/1 reviewer).
+    let rev1 = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "reviewer".to_string(),
+            name: None,
+            task: Some("Focus on auth".to_string()),
+            max_iterations: Some(2),
+        })
+        .unwrap();
+    assert_eq!(rev1.name, "reviewer-1");
+    assert!(rev1.readonly);
+    assert_eq!(rev1.max_iterations, 2);
+    assert!(rev1.prompt.contains("Review code."));
+    assert!(rev1.prompt.contains("Focus on auth"));
+
+    // 6. Second concurrent reviewer rejected by per-role concurrent limit (1/1).
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "reviewer".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LimitViolation::RoleConcurrentLimitReached {
+            active: 1,
+            limit: 1,
+            ..
+        }
+    ));
+
+    // 7. Start coder-1 -> active: 2/2 global, 1/2 coder.
+    let c1 = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: Some("coder-alpha".to_string()),
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap();
+    assert_eq!(c1.name, "coder-alpha");
+    assert!(!c1.readonly);
+    assert_eq!(c1.max_iterations, 4);
+
+    // 8. Second coder rejected by GLOBAL concurrent limit (2/2) even though coder allows 2!
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LimitViolation::GlobalConcurrentLimitReached {
+            active: 2,
+            limit: 2
+        }
+    ));
+
+    // 9. Releasing coder-alpha frees concurrent slot, but reusing its name is rejected!
+    enforcer.release_active("coder");
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: Some("coder-alpha".to_string()),
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(err, LimitViolation::DuplicateAgentName { .. }));
+
+    // 10. Start coder-1 (auto-named) -> total_started = 3/3 global, coder started = 2/2.
+    let c2 = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap();
+    assert_eq!(c2.name, "coder-1");
+
+    // 11. Releasing both active workers still cannot bypass global total limit (3/3)!
+    enforcer.release_active("coder");
+    enforcer.release_active("reviewer");
+    assert_eq!(enforcer.active_total(), 0);
+    assert_eq!(enforcer.total_started(), 3);
+
+    let err = enforcer
+        .try_reserve_start(&StartAgentRequest {
+            role: "reviewer".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LimitViolation::GlobalTotalLimitReached {
+            started: 3,
+            limit: 3
+        }
+    ));
+
+    // 12. Verify per-role total limit independently when global total is higher.
+    let mut role_total_spec = spec;
+    role_total_spec.limits.max_total_agents = Some(10);
+    let mut enforcer2 = SwarmLimitEnforcer::new(&role_total_spec);
+    let _ = enforcer2
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap();
+    enforcer2.release_active("coder");
+    let _ = enforcer2
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap();
+    enforcer2.release_active("coder");
+    let err = enforcer2
+        .try_reserve_start(&StartAgentRequest {
+            role: "coder".to_string(),
+            name: None,
+            task: None,
+            max_iterations: None,
+        })
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LimitViolation::RoleTotalLimitReached {
+            started: 2,
+            limit: 2,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn parses_coordinator_status_xml_yaml_actions_and_wait_modes() {
+    let xml_output = r#"
+Inspecting project and starting workers.
+<ai_coordinator_status>
+<done>false</done>
+<summary>
+Started coder-1 and stopped stuck worker.
+</summary>
+<actions>
+- action: stop
+  agent: coder-old
+  reason: stuck in loop
+- action: start
+  role: coder
+  name: coder-1
+  task: Implement parser
+  max_iterations: 4
+</actions>
+<wait>step</wait>
+<next_steps>Monitor coder-1 after iteration 1</next_steps>
+</ai_coordinator_status>
+"#;
+
+    let parsed = parse_coordinator_status(xml_output).unwrap();
+    assert_eq!(
+        parsed,
+        CoordinatorStatus {
+            done: false,
+            summary: "Started coder-1 and stopped stuck worker.".to_string(),
+            actions: vec![
+                CoordinatorAction::Stop {
+                    agent: "coder-old".to_string(),
+                    reason: Some("stuck in loop".to_string()),
+                },
+                CoordinatorAction::Start(StartAgentRequest {
+                    role: "coder".to_string(),
+                    name: Some("coder-1".to_string()),
+                    task: Some("Implement parser".to_string()),
+                    max_iterations: Some(4),
+                }),
+            ],
+            wait: Some(CoordinatorWaitMode::Step),
+            next_steps: Some("Monitor coder-1 after iteration 1".to_string()),
+        }
+    );
+
+    // Pure YAML fallback inside <ai_coordinator_status>.
+    let yaml_output = r#"
+<ai_coordinator_status>
+```yaml
+done: true
+summary: Everything verified
+actions: []
+wait: all
+```
+</ai_coordinator_status>
+"#;
+    let parsed_yaml = parse_coordinator_status(yaml_output).unwrap();
+    assert!(parsed_yaml.done);
+    assert_eq!(parsed_yaml.summary, "Everything verified");
+    assert!(parsed_yaml.actions.is_empty());
+    assert_eq!(parsed_yaml.wait, Some(CoordinatorWaitMode::All));
+
+    // Detailed parse reports missing vs invalid actions.
+    assert_eq!(
+        parse_coordinator_status_detailed("no block"),
+        CoordinatorStatusParse::Missing
+    );
+    assert!(matches!(
+        parse_coordinator_status_detailed(
+            "<ai_coordinator_status><done>false</done><actions>- action: start\n</actions></ai_coordinator_status>"
+        ),
+        CoordinatorStatusParse::Invalid(msg) if msg.contains("missing required 'role'")
+    ));
+    assert!(matches!(
+        parse_coordinator_status_detailed(
+            "<ai_coordinator_status><done>false</done><wait>forever</wait></ai_coordinator_status>"
+        ),
+        CoordinatorStatusParse::Invalid(msg) if msg.contains("unsupported <wait>")
+    ));
+}
+
+#[test]
+fn coordinator_manages_worker_lifetimes_and_enforces_limits_independently() {
+    let tmp = TempDir::new("coord-limits-enforcement");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let repo_info = ensure_git_repository(&repo).unwrap();
+    let sock_dir = tmp.path().join("comms-sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+
+    let spec = ResolvedSwarmSpec {
+        project_goal: Some("Implement and review widget".to_string()),
+        coordinator: ResolvedCoordinator {
+            name: "coordinator".to_string(),
+            command: "agy".to_string(),
+            prompt: Some("Keep concurrency strict.".to_string()),
+            max_iterations: 6,
+        },
+        limits: ResolvedSwarmLimits {
+            max_concurrent_agents: 2,
+            max_total_agents: Some(2),
+        },
+        roles: vec![
+            ResolvedSwarmRole {
+                name: "coder".to_string(),
+                command: "agy".to_string(),
+                prompt: "Implement widget.".to_string(),
+                readonly: false,
+                max_concurrent: 1,
+                max_total: Some(1),
+                max_iterations: 3,
+            },
+            ResolvedSwarmRole {
+                name: "reviewer".to_string(),
+                command: "agy".to_string(),
+                prompt: "Review widget.".to_string(),
+                readonly: true,
+                max_concurrent: 1,
+                max_total: Some(1),
+                max_iterations: 2,
+            },
+        ],
+    };
+
+    let opts = CoordinatedSwarmOptions {
+        spec,
+        comms_socket_dir: sock_dir,
+        base_overrides: InvocationOverrides::default(),
+    };
+    let mut git_guard = SwarmGitGuard::new_dynamic(repo_info, None);
+    let inspector = GitWorktreeInspector;
+    let mut log_buf: Vec<u8> = Vec::new();
+
+    let coord_turns = AtomicUsize::new(0);
+    let coord_prompts: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let spawned_workers: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    let result = run_coordinated_swarm_with_log(
+        &cfg,
+        &opts,
+        &ctx,
+        &mut git_guard,
+        &inspector,
+        &mut log_buf,
+        |agent_name, inv, _cancel, _on_line| {
+            let print_idx = inv.args.iter().position(|a| a == "--print").unwrap();
+            let prompt = inv.args[print_idx + 1].clone();
+
+            if agent_name == "coordinator" {
+                coord_prompts.lock().unwrap().push(prompt);
+                let turn = coord_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                let stdout = match turn {
+                    1 => r#"
+Trying to start more workers than allowed!
+<ai_coordinator_status>
+<done>false</done>
+<summary>Attempted multiple starts</summary>
+<actions>
+- action: start
+  role: coder
+  name: coder-1
+  task: Implement widget core
+- action: start
+  role: coder
+  name: coder-excess
+  task: Should be rejected by per-role limit
+- action: start
+  role: hacker
+  task: Should be rejected as unknown role
+- action: start
+  role: reviewer
+  max_iterations: 99
+  task: Should be rejected for exceeding max_iterations
+</actions>
+<wait>all</wait>
+</ai_coordinator_status>
+"#,
+                    2 => r#"
+Now starting reviewer within limits, plus trying a second coder beyond total limit.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Started reviewer after coder-1 completed</summary>
+<actions>
+- action: start
+  role: reviewer
+  name: reviewer-1
+  max_iterations: 2
+- action: start
+  role: coder
+  name: coder-2
+</actions>
+<wait>all</wait>
+</ai_coordinator_status>
+"#,
+                    3 => r#"
+Trying one more start beyond global max_total_agents=2, then finishing on next turn.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Testing global total cap</summary>
+<actions>
+- action: start
+  role: reviewer
+  name: reviewer-2
+</actions>
+</ai_coordinator_status>
+"#,
+                    4 => r#"
+All work complete within project limits.
+<ai_coordinator_status>
+<done>true</done>
+<summary>Widget implemented by coder-1 and reviewed by reviewer-1</summary>
+<actions>[]</actions>
+</ai_coordinator_status>
+"#,
+                    _ => panic!("unexpected coordinator turn {turn}"),
+                };
+                return Ok(RunOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: stdout.to_string(),
+                });
+            }
+
+            spawned_workers.lock().unwrap().push(agent_name.to_string());
+            Ok(RunOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: format!(
+                    "<ai_agent_status>\n\
+                     <done>true</done>\n\
+                     <summary>{agent_name} finished</summary>\n\
+                     <commit_message>feat: {agent_name}</commit_message>\n\
+                     </ai_agent_status>\n"
+                ),
+            })
+        },
+    )
+    .unwrap();
+
+    // Only the 2 legal workers ever actually ran!
+    let workers = spawned_workers.lock().unwrap().clone();
+    assert_eq!(workers, vec!["coder-1".to_string(), "reviewer-1".to_string()]);
+    assert_eq!(result.coordinator_iterations, 4);
+    assert_eq!(result.agents.len(), 2);
+    assert_eq!(result.limit_rejections.len(), 5);
+
+    // Verify Turn 1 prompt communicated limits, and Turn 2/4 prompts fed back rejections!
+    let prompts = coord_prompts.lock().unwrap();
+    assert!(prompts[0].contains("Global concurrent worker limit: `0/2`"));
+    assert!(prompts[0].contains("Global total worker starts limit: `0/2`"));
+    assert!(prompts[0].contains("Role `coder`:"));
+    assert!(prompts[0].contains("concurrent limit: `0/1`"));
+    assert!(prompts[0].contains("Role `reviewer`:"));
+    assert!(prompts[0].contains("max_iterations per instance: `2`"));
+    assert!(prompts[0].contains("Keep concurrency strict."));
+
+    assert!(prompts[1].contains("REJECTED start(role=coder)"));
+    assert!(prompts[1].contains("REJECTED start(role=hacker)"));
+    assert!(prompts[1].contains("REJECTED start(role=reviewer)"));
+    assert!(prompts[1].contains("exceeds project limit 2"));
+    assert!(prompts[1].contains("`coder-1` (role `coder`): COMPLETED"));
+
+    assert!(prompts[3].contains("global total agent limit reached (2/2"));
+
+    let _ = git_guard.finalize(&[]);
+}
+
+#[test]
+fn coordinator_stops_running_worker_frees_slot_and_excludes_stopped_branch_from_merge() {
+    let tmp = TempDir::new("coord-stop-and-replace");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let repo_info = ensure_git_repository(&repo).unwrap();
+    let sock_dir = tmp.path().join("comms-sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+
+    // Strict concurrency limit = 1, max_total = 2.
+    let spec = ResolvedSwarmSpec {
+        project_goal: Some("Implement clean solution".to_string()),
+        coordinator: ResolvedCoordinator {
+            name: "coordinator".to_string(),
+            command: "agy".to_string(),
+            prompt: None,
+            max_iterations: 6,
+        },
+        limits: ResolvedSwarmLimits {
+            max_concurrent_agents: 1,
+            max_total_agents: Some(2),
+        },
+        roles: vec![ResolvedSwarmRole {
+            name: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "Write code.".to_string(),
+            readonly: false,
+            max_concurrent: 1,
+            max_total: Some(2),
+            max_iterations: 4,
+        }],
+    };
+
+    let opts = CoordinatedSwarmOptions {
+        spec,
+        comms_socket_dir: sock_dir,
+        base_overrides: InvocationOverrides::default(),
+    };
+    let mut git_guard =
+        SwarmGitGuard::new_dynamic(repo_info.clone(), Some("feature/clean".to_string()));
+    let inspector = GitWorktreeInspector;
+    let mut log_buf: Vec<u8> = Vec::new();
+
+    let coord_turns = AtomicUsize::new(0);
+    let bad_iters = AtomicUsize::new(0);
+    let coord_prompts: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    let result = run_coordinated_swarm_with_log(
+        &cfg,
+        &opts,
+        &ctx,
+        &mut git_guard,
+        &inspector,
+        &mut log_buf,
+        |agent_name, inv, cancel, _on_line| {
+            let print_idx = inv.args.iter().position(|a| a == "--print").unwrap();
+            let prompt = inv.args[print_idx + 1].clone();
+            let w_idx = inv.args.iter().position(|a| a == "-w").unwrap();
+            let workdir = PathBuf::from(&inv.args[w_idx + 1]);
+
+            if agent_name == "coordinator" {
+                coord_prompts.lock().unwrap().push(prompt);
+                let turn = coord_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                let stdout = match turn {
+                    1 => r#"
+Starting coder-bad and waiting one iteration step to inspect progress.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Started coder-bad</summary>
+<actions>
+- action: start
+  role: coder
+  name: coder-bad
+</actions>
+<wait>step</wait>
+</ai_coordinator_status>
+"#,
+                    2 => r#"
+Prematurely claiming done while coder-bad is still running (orchestrator must reject!).
+<ai_coordinator_status>
+<done>true</done>
+<summary>Premature done</summary>
+<actions>[]</actions>
+</ai_coordinator_status>
+"#,
+                    3 => r#"
+Stopping coder-bad and starting replacement coder-good in the same turn (within count=1!).
+<ai_coordinator_status>
+<done>false</done>
+<summary>Stopped coder-bad and started coder-good</summary>
+<actions>
+- action: stop
+  agent: coder-bad
+  reason: off track
+- action: start
+  role: coder
+  name: coder-good
+  task: Write clean solution
+</actions>
+<wait>all</wait>
+</ai_coordinator_status>
+"#,
+                    4 => r#"
+coder-good finished cleanly.
+<ai_coordinator_status>
+<done>true</done>
+<summary>Swarm completed with coder-good</summary>
+<actions>[]</actions>
+</ai_coordinator_status>
+"#,
+                    _ => panic!("unexpected coordinator turn {turn}"),
+                };
+                return Ok(RunOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: stdout.to_string(),
+                });
+            }
+
+            if agent_name == "coder-bad" {
+                let iter = bad_iters.fetch_add(1, Ordering::SeqCst) + 1;
+                if iter == 1 {
+                    // Commits unwanted file in iteration 1 and continues to iteration 2.
+                    fs::write(workdir.join("bad.txt"), "wrong approach\n").unwrap();
+                    git_in(&workdir, &["add", "bad.txt"]);
+                    git_in(
+                        &workdir,
+                        &["-c", "commit.gpgsign=false", "commit", "-m", "bad wip"],
+                    );
+                    return Ok(RunOutput {
+                        exit_code: Some(0),
+                        success: true,
+                        stdout: "<ai_agent_status><done>false</done><summary>Working on bad approach</summary><next_steps>Keep going</next_steps></ai_agent_status>".to_string(),
+                    });
+                }
+                // Iteration 2 blocks until coordinator cancels this worker!
+                let cancelled = cancel
+                    .expect("worker must have CancelToken")
+                    .wait_cancelled_timeout(Duration::from_secs(5));
+                assert!(cancelled, "expected coder-bad to be cancelled by coordinator");
+                return Ok(RunOutput {
+                    exit_code: None,
+                    success: false,
+                    stdout: String::new(),
+                });
+            }
+
+            if agent_name == "coder-good" {
+                fs::write(workdir.join("good.txt"), "clean solution\n").unwrap();
+                git_in(&workdir, &["add", "good.txt"]);
+                git_in(
+                    &workdir,
+                    &["-c", "commit.gpgsign=false", "commit", "-m", "feat: clean solution"],
+                );
+                return Ok(RunOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: "<ai_agent_status><done>true</done><summary>Wrote clean solution</summary><commit_message>feat: clean solution</commit_message></ai_agent_status>".to_string(),
+                });
+            }
+
+            panic!("unexpected agent {agent_name}");
+        },
+    )
+    .unwrap();
+
+    assert_eq!(result.coordinator_iterations, 4);
+    assert!(result.limit_rejections.is_empty());
+
+    // Turn 3 prompt must show orchestrator rejecting premature `<done>true</done>`.
+    let prompts = coord_prompts.lock().unwrap();
+    assert!(prompts[2].contains("still running"));
+    assert!(prompts[3].contains("`coder-bad` (role `coder`): STOPPED"));
+    assert!(prompts[3].contains("`coder-good` (role `coder`): COMPLETED"));
+
+    let bad_agent = result.agents.iter().find(|a| a.name == "coder-bad").unwrap();
+    assert!(matches!(
+        &bad_agent.state,
+        ManagedAgentState::Stopped {
+            reason: Some(r),
+            ..
+        } if r == "off track"
+    ));
+    let good_agent = result
+        .agents
+        .iter()
+        .find(|a| a.name == "coder-good")
+        .unwrap();
+    assert!(matches!(
+        good_agent.state,
+        ManagedAgentState::Completed { .. }
+    ));
+
+    // Finalize worktrees and merge ONLY completed branches into `feature/clean`.
+    let skip_auto: BTreeSet<String> = result
+        .agents
+        .iter()
+        .filter(|a| !matches!(a.state, ManagedAgentState::Completed { .. }))
+        .map(|a| a.name.clone())
+        .collect();
+    let branch_outcomes = git_guard.finalize_with_skip_auto_commit(&[], &skip_auto);
+    let mergeable: Vec<_> = branch_outcomes
+        .iter()
+        .filter(|b| b.kept && !skip_auto.contains(&b.agent_name))
+        .cloned()
+        .collect();
+    assert_eq!(mergeable.len(), 1);
+    assert_eq!(mergeable[0].agent_name, "coder-good");
+
+    let merge_res =
+        merge_swarm_branches(&repo_info, "feature/clean", &mergeable, |_| unreachable!()).unwrap();
+    assert!(merge_res.branch_created);
+    assert_eq!(
+        git_in(&repo, &["show", "feature/clean:good.txt"]).trim(),
+        "clean solution"
+    );
+    // Stopped agent's `bad.txt` was NOT merged into `feature/clean`!
+    let bad_show = Command::new("git")
+        .arg("-C")
+        .arg(&repo)
+        .args(["show", "feature/clean:bad.txt"])
+        .output()
+        .unwrap();
+    assert!(!bad_show.status.success());
+}
+
+#[test]
+fn coordinator_recovers_from_worker_failure_and_completes_swarm() {
+    let tmp = TempDir::new("coord-worker-recovery");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(&repo).unwrap();
+    init_git_repo(&repo);
+    let repo_info = ensure_git_repository(&repo).unwrap();
+    let sock_dir = tmp.path().join("comms-sock");
+    fs::create_dir_all(&sock_dir).unwrap();
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+
+    let spec = ResolvedSwarmSpec {
+        project_goal: Some("Recover from crash".to_string()),
+        coordinator: ResolvedCoordinator {
+            name: "coordinator".to_string(),
+            command: "agy".to_string(),
+            prompt: None,
+            max_iterations: 5,
+        },
+        limits: ResolvedSwarmLimits {
+            max_concurrent_agents: 1,
+            max_total_agents: Some(3),
+        },
+        roles: vec![ResolvedSwarmRole {
+            name: "coder".to_string(),
+            command: "agy".to_string(),
+            prompt: "Do work.".to_string(),
+            readonly: false,
+            max_concurrent: 1,
+            max_total: Some(3),
+            max_iterations: 2,
+        }],
+    };
+    let opts = CoordinatedSwarmOptions {
+        spec,
+        comms_socket_dir: sock_dir,
+        base_overrides: InvocationOverrides::default(),
+    };
+    let mut git_guard = SwarmGitGuard::new_dynamic(repo_info, None);
+    let inspector = GitWorktreeInspector;
+    let mut log_buf: Vec<u8> = Vec::new();
+    let coord_turns = AtomicUsize::new(0);
+
+    let result = run_coordinated_swarm_with_log(
+        &cfg,
+        &opts,
+        &ctx,
+        &mut git_guard,
+        &inspector,
+        &mut log_buf,
+        |agent_name, _inv, _cancel, _on_line| {
+            if agent_name == "coordinator" {
+                let turn = coord_turns.fetch_add(1, Ordering::SeqCst) + 1;
+                let stdout = match turn {
+                    1 => "<ai_coordinator_status><done>false</done><summary>Start coder-1</summary><actions>- action: start\n  role: coder\n</actions><wait>any</wait></ai_coordinator_status>",
+                    2 => "<ai_coordinator_status><done>false</done><summary>coder-1 failed; start coder-2</summary><actions>- action: start\n  role: coder\n</actions><wait>any</wait></ai_coordinator_status>",
+                    3 => "<ai_coordinator_status><done>true</done><summary>Recovered with coder-2</summary><actions>[]</actions></ai_coordinator_status>",
+                    _ => panic!("unexpected turn"),
+                };
+                return Ok(RunOutput {
+                    exit_code: Some(0),
+                    success: true,
+                    stdout: stdout.to_string(),
+                });
+            }
+            if agent_name == "coder-1" {
+                return Ok(RunOutput {
+                    exit_code: Some(1),
+                    success: false,
+                    stdout: "simulated crash".to_string(),
+                });
+            }
+            Ok(RunOutput {
+                exit_code: Some(0),
+                success: true,
+                stdout: "<ai_agent_status><done>true</done><summary>coder-2 succeeded</summary><commit_message>fix: recovered</commit_message></ai_agent_status>".to_string(),
+            })
+        },
+    )
+    .unwrap();
+
+    assert_eq!(result.agents.len(), 2);
+    assert!(matches!(
+        result.agents[0].state,
+        ManagedAgentState::Failed { .. }
+    ));
+    assert!(matches!(
+        result.agents[1].state,
+        ManagedAgentState::Completed { .. }
+    ));
+    let _ = git_guard.finalize(&[]);
+}
+
+#[test]
+fn cli_swarm_e2e_coordinator_enforces_limits_and_stops_running_container() {
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let tmp = TempDir::new("cli-coord-stop-limits");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    let comm_dir = tmp.path().join("comms");
+    let project_file = tmp.path().join("limited.yaml");
+    let local_bin = home.join(".local/bin");
+    let fake_bin = tmp.path().join("fake-bin");
+    let server_js = tmp.path().join("server.js");
+    let stop_log = tmp.path().join("docker-stop.log");
+    let coord_turn = tmp.path().join("coord-turn");
+
+    fs::create_dir_all(&target_dir).unwrap();
+    init_git_repo(&target_dir);
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+    fs::write(&server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
+
+    fs::write(
+        &project_file,
+        format!(
+            r#"cwd: {}
+commdir: {}
+branch: feature/coord-verified
+prompt: Build widget cleanly
+limits:
+  max_concurrent_agents: 1
+  max_total_agents: 2
+coordinator:
+  name: lead
+  max_iterations: 8
+agents:
+  - name: coder
+    count: 1
+    max_total: 2
+    prompt: Implement widget.
+"#,
+            target_dir.display(),
+            comm_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let fake_docker = fake_bin.join("docker");
+    let script = format!(
+        r#"#!/bin/sh
+set -e
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    echo '[{{"Id":"sha256:iso","Config":{{"Labels":{{"ai.isolate.net_init":"1","ai.isolate.comms":"1"}}}}}}]'
+    exit 0
+fi
+if [ "$1" = "stop" ]; then
+    printf '%s\n' "$*" >> {stop_log}
+    exit 0
+fi
+if [ "$1" = "run" ]; then
+    host_comms=""
+    host_sock=""
+    agent_name=""
+    swarm_role=""
+    author_name=""
+    author_email=""
+    workdir=""
+    prev=""
+    for arg in "$@"; do
+        if [ "$prev" = "-v" ]; then
+            case "$arg" in
+                *:/comms) host_comms="${{arg%:/comms}}" ;;
+                *:/run/isolate-comms) host_sock="${{arg%:/run/isolate-comms}}" ;;
+            esac
+        elif [ "$prev" = "-w" ]; then
+            workdir="$arg"
+        elif [ "$prev" = "-e" ]; then
+            case "$arg" in
+                ISOLATE_AGENT_NAME=*) agent_name="${{arg#ISOLATE_AGENT_NAME=}}" ;;
+                ISOLATE_SWARM_ROLE=*) swarm_role="${{arg#ISOLATE_SWARM_ROLE=}}" ;;
+                GIT_AUTHOR_NAME=*) author_name="${{arg#GIT_AUTHOR_NAME=}}" ;;
+                GIT_AUTHOR_EMAIL=*) author_email="${{arg#GIT_AUTHOR_EMAIL=}}" ;;
+            esac
+        fi
+        prev="$arg"
+    done
+    case " $* " in
+        *" /usr/local/sbin/isolate-comms-server "*)
+            exec node {server_js} --socket "$host_sock/comms.sock" --log-dir "$host_comms"
+            ;;
+    esac
+    if [ "$swarm_role" = "coordinator" ]; then
+        turn=1
+        if [ -f {coord_turn} ]; then
+            turn=$(( $(cat {coord_turn}) + 1 ))
+        fi
+        echo "$turn" > {coord_turn}
+        if [ "$turn" -eq 1 ]; then
+            # Attempt to start 2 coders despite max_concurrent=1; host must reject coder-excess!
+            cat <<'EOF'
+Starting slow-coder and attempting excess start.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Attempted two starts</summary>
+<actions>
+- action: start
+  role: coder
+  name: slow-coder
+- action: start
+  role: coder
+  name: excess-coder
+</actions>
+<wait>none</wait>
+</ai_coordinator_status>
+EOF
+        elif [ "$turn" -eq 2 ]; then
+            # Stop running slow-coder container and replace with fast-coder!
+            cat <<'EOF'
+Stopping slow-coder and starting fast-coder.
+<ai_coordinator_status>
+<done>false</done>
+<summary>Replaced slow-coder with fast-coder</summary>
+<actions>
+- action: stop
+  agent: slow-coder
+  reason: too slow
+- action: start
+  role: coder
+  name: fast-coder
+</actions>
+<wait>all</wait>
+</ai_coordinator_status>
+EOF
+        else
+            cat <<'EOF'
+Done!
+<ai_coordinator_status>
+<done>true</done>
+<summary>fast-coder delivered the widget</summary>
+<actions>[]</actions>
+</ai_coordinator_status>
+EOF
+        fi
+        exit 0
+    fi
+
+    if [ "$agent_name" = "slow-coder" ]; then
+        sleep 30
+        exit 0
+    fi
+
+    if [ "$agent_name" = "fast-coder" ]; then
+        printf 'fast widget\n' > "$workdir/widget.txt"
+        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+        GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+            git -C "$workdir" add widget.txt
+        GIT_AUTHOR_NAME="$author_name" GIT_AUTHOR_EMAIL="$author_email" \
+        GIT_COMMITTER_NAME="$author_name" GIT_COMMITTER_EMAIL="$author_email" \
+            git -C "$workdir" -c commit.gpgsign=false commit -m "feat: add widget" >/dev/null
+        cat <<'EOF'
+<ai_agent_status>
+<done>true</done>
+<summary>Implemented widget</summary>
+<commit_message>feat: add widget</commit_message>
+</ai_agent_status>
+EOF
+        exit 0
+    fi
+    exit 1
+fi
+exit 1
+"#,
+        stop_log = stop_log.display(),
+        server_js = server_js.display(),
+        coord_turn = coord_turn.display(),
+    );
+    fs::write(&fake_docker, script).unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{}", fake_bin.display(), existing_path);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    let out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["swarm", "--no-prompt", project_file.to_str().unwrap()])
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "stderr: {stderr}");
+
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("=== Swarm Summary (coordinator 'lead', 3 turns, 2 workers) ==="));
+    assert!(stdout.contains("'slow-coder' (role 'coder') stopped"));
+    assert!(stdout.contains("'fast-coder' (role 'coder') completed"));
+    assert!(stdout.contains("Programmatically enforced limit rejections (1):"));
+    assert!(stdout.contains("global concurrent agent limit reached (1/1 active"));
+    assert!(stdout.contains("=== Swarm Git Merge (target: feature/coord-verified, created) ==="));
+
+    // Verify `docker stop` was actually called for the stopped worker's named container!
+    let stops = fs::read_to_string(&stop_log).unwrap();
+    assert!(
+        stops.contains("ai-swarm-slow-coder-"),
+        "expected docker stop on named slow-coder container, got:\n{stops}"
+    );
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/coord-verified:widget.txt"]).trim(),
+        "fast widget"
     );
 }

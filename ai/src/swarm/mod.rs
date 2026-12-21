@@ -1,3 +1,4 @@
+pub mod coordinator;
 pub mod git;
 
 use crate::swarm::git::{
@@ -6,10 +7,11 @@ use crate::swarm::git::{
 };
 use crate::isolate::config::{Config, WorkdirAccess};
 use crate::isolate::runner::{
-    build_invocation, ExtraMount, HostContext, Invocation, InvocationOverrides, RunOutput,
-    COMMS_SOCKET_CONTAINER_PATH,
+    build_invocation, CancelToken, ExtraMount, HostContext, Invocation, InvocationOverrides,
+    RunOutput, COMMS_SOCKET_CONTAINER_PATH,
 };
 use crate::project::ResolvedAgentInstance;
+use crate::usage::{AgyStreamParser, InvocationOutcomeStatus, TokenUsage, TokenUsageTracker};
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::io::{self, Write};
@@ -40,7 +42,7 @@ pub fn validate_agent_command(cmd_name: &str) -> Result<()> {
     }
 }
 
-/// Validates that an agent name is safe for use in `/comms` filenames (`<date>_<time>_<name>.txt`).
+/// Validates that an agent name is safe for use in comms identities and git branch names.
 pub fn validate_agent_name(name: &str) -> Result<()> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
@@ -94,14 +96,27 @@ pub fn render_comms_prompt_section(agent_name: &str, teammates: &[String]) -> St
     }
     out.push_str(&format!(
         "- Inter-agent communication is handled by a dedicated communication server reachable via the `comms` CLI (connected over `{COMMS_SOCKET_CONTAINER_PATH}` with `ISOLATE_AGENT_NAME={agent_name}`).\n\
-         - Do NOT attempt to write directly to a `/comms` filesystem directory; all messages sent through `comms` are automatically logged by the server into the host comms directory as `<date>_<time>_<agent_name>.txt`.\n\
+         - Do NOT attempt to write directly to a `/comms` filesystem directory; all messages sent through `comms` are automatically logged progressively by the server into `comms.json` in the host comms directory.\n\
          - Use `comms` to announce your existence, coordinate work, and talk to other agents:\n\
            - `comms announce \"<status>\"` — announce yourself and what you are working on\n\
-           - `comms send [--to <agent>] [--reply-to <id|filename>] \"<message>\"` — send a message to all agents or a specific teammate\n\
+           - `comms send [--to <agent>] [--reply-to <id>] \"<message>\"` — send a message to all agents or a specific teammate\n\
            - `comms list [--since <id>] [--from <agent>] [--to <agent>]` — read logged messages from other agents\n\
            - `comms who` — list agents that have checked in\n\n"
     ));
     out
+}
+
+/// Renders the shared prompt section explaining the captive Chromium, Playwright, and visual
+/// web-application verification tools pre-installed inside the `isolate` container.
+pub fn render_visual_verification_prompt_section() -> &'static str {
+    "## Visual Web Verification Tools\n\
+     When modifying or reviewing a web application, you can verify rendered UI visually inside this container (loopback `127.0.0.1`/`localhost` is allowed):\n\
+     - Captive Chromium (`chromium` / `google-chrome`, `CHROME_BIN=/usr/local/bin/chromium`) and Playwright (`playwright`, `@playwright/test`, `NODE_PATH=/usr/local/lib/node_modules`, `PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright`) are pre-installed and configured to run headless without extra sandbox flags.\n\
+     - Use `webcheck` to capture screenshots and inspect console/page/network errors, broken images, and horizontal overflow:\n\
+       - `webcheck capture --serve-dir ./dist / --viewport 1280x800 --viewport 390x844 --out /tmp/preview.png --fail-on-error`\n\
+       - `webcheck capture --serve \"npm run dev -- --host 127.0.0.1 --port 4173\" http://127.0.0.1:4173 --out /tmp/app.png --fail-on-error`\n\
+       - `webcheck diff /tmp/before.png /tmp/after.png --out /tmp/diff.png` (uses ImageMagick `compare` / `identify`)\n\
+     - Visually inspect captured PNG screenshots directly using your file/image viewing tool, and save temporary screenshots under `/tmp` so they do not pollute the repository working tree.\n\n"
 }
 
 /// Renders the git coordination prompt section for agents participating in an `ai swarm`.
@@ -164,12 +179,15 @@ pub fn render_git_coordination_prompt_section(gc: &SwarmGitContext) -> String {
 }
 
 /// Builds the command-specific non-interactive CLI arguments for an agent iteration.
+///
+/// Uses `--output-format stream-json` for `agy` so each invocation streams progress and emits
+/// structured token usage metrics.
 pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<String>> {
     validate_agent_command(cmd_name)?;
     Ok(vec![
         "--dangerously-skip-permissions".to_string(),
         "--output-format".to_string(),
-        "text".to_string(),
+        "stream-json".to_string(),
         "--print".to_string(),
         prompt.to_string(),
     ])
@@ -386,6 +404,8 @@ pub struct IterationRecord {
     pub iteration: usize,
     pub status: Option<IterationStatus>,
     pub raw_stdout: String,
+    pub usage: Option<TokenUsage>,
+    pub conversation_id: Option<String>,
 }
 
 /// Final outcome of a completed autonomous `ai swarm` agent run.
@@ -398,6 +418,18 @@ pub struct AgentRunResult {
     pub head_moved: bool,
     pub final_worktree: WorktreeSnapshot,
     pub history: Vec<IterationRecord>,
+    pub token_usage: TokenUsage,
+}
+
+/// Outcome of a cancellable autonomous agent loop managed by the swarm coordinator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentLoopOutcome {
+    Completed(AgentRunResult),
+    Stopped {
+        iterations_run: usize,
+        summary: String,
+        token_usage: TokenUsage,
+    },
 }
 
 /// Context used to render the prompt for a single iteration.
@@ -449,6 +481,8 @@ pub fn build_iteration_prompt(pctx: &IterationPromptContext<'_>) -> String {
     if let Some(gc) = pctx.git_coord {
         out.push_str(&render_git_coordination_prompt_section(gc));
     }
+
+    out.push_str(render_visual_verification_prompt_section());
 
     out.push_str("## Task\n");
     out.push_str(pctx.user_prompt.trim());
@@ -745,6 +779,71 @@ pub fn run_agent_loop_with_log<F>(
 where
     F: FnMut(&Invocation, &mut dyn FnMut(&str)) -> Result<RunOutput>,
 {
+    match run_agent_loop_managed_with_log(
+        config,
+        opts,
+        ctx,
+        inspector,
+        log,
+        None,
+        &mut |_iter, _status| {},
+        |inv, _cancel, on_line| runner(inv, on_line),
+    )? {
+        AgentLoopOutcome::Completed(res) => Ok(res),
+        AgentLoopOutcome::Stopped { .. } => {
+            unreachable!("uncancellable agent loop cannot stop via cancellation")
+        }
+    }
+}
+
+/// Runs the autonomous agent loop with optional cooperative/OS-level cancellation (`cancel`) and
+/// per-iteration progress callbacks (`on_iteration`), used by the swarm coordinator supervisor.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent_loop_managed_with_log<F, H>(
+    config: &Config,
+    opts: &AgentOptions,
+    ctx: &HostContext,
+    inspector: &dyn WorktreeInspector,
+    log: &mut dyn Write,
+    cancel: Option<&CancelToken>,
+    on_iteration: &mut H,
+    runner: F,
+) -> Result<AgentLoopOutcome>
+where
+    F: FnMut(&Invocation, Option<&CancelToken>, &mut dyn FnMut(&str)) -> Result<RunOutput>,
+    H: FnMut(usize, Option<&IterationStatus>),
+{
+    run_agent_loop_managed_with_log_and_tracker(
+        config,
+        opts,
+        ctx,
+        inspector,
+        log,
+        cancel,
+        None,
+        on_iteration,
+        runner,
+    )
+}
+
+/// Like [`run_agent_loop_managed_with_log`], also recording per-invocation token usage into
+/// `usage_tracker` (paired with the worker's `role` label) when provided.
+#[allow(clippy::too_many_arguments)]
+pub fn run_agent_loop_managed_with_log_and_tracker<F, H>(
+    config: &Config,
+    opts: &AgentOptions,
+    ctx: &HostContext,
+    inspector: &dyn WorktreeInspector,
+    log: &mut dyn Write,
+    cancel: Option<&CancelToken>,
+    usage_tracker: Option<(&TokenUsageTracker, &str)>,
+    on_iteration: &mut H,
+    mut runner: F,
+) -> Result<AgentLoopOutcome>
+where
+    F: FnMut(&Invocation, Option<&CancelToken>, &mut dyn FnMut(&str)) -> Result<RunOutput>,
+    H: FnMut(usize, Option<&IterationStatus>),
+{
     validate_agent_options(opts)?;
 
     let mut container_ctx = ctx.clone();
@@ -753,7 +852,7 @@ where
     let mut current_worktree = inspector.snapshot(&container_ctx.cwd);
     let initial_head = current_worktree.head.clone();
     let initially_dirty = current_worktree.has_changes();
-    let overrides = effective_agent_overrides(opts);
+    let base_overrides = effective_agent_overrides(opts);
     let comms_enabled = opts.comms_socket_dir.is_some();
     let log_prefix = if !comms_enabled {
         "[ai agent]".to_string()
@@ -799,8 +898,20 @@ where
     let mut previous_summary: Option<String> = None;
     let mut previous_next_steps: Option<String> = None;
     let mut feedback_note: Option<String> = None;
+    let mut iterations_completed = 0usize;
+    let mut total_token_usage = TokenUsage::default();
 
     for iteration in 1..=opts.max_iterations {
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            let _ = writeln!(log, "{log_prefix} Stopped by coordinator before iteration {iteration}.");
+            let _ = log.flush();
+            return Ok(AgentLoopOutcome::Stopped {
+                iterations_run: iterations_completed,
+                summary: previous_summary.unwrap_or_default(),
+                token_usage: total_token_usage,
+            });
+        }
+
         let iter_prompt = build_iteration_prompt(&IterationPromptContext {
             agent_name: &opts.name,
             comms_enabled,
@@ -815,12 +926,17 @@ where
             worktree: &current_worktree,
         });
 
+        let mut iter_overrides = base_overrides.clone();
+        if cancel.is_some() && iter_overrides.docker_container_name.is_none() {
+            iter_overrides.docker_container_name = Some(unique_worker_container_name(&opts.name));
+        }
+
         let cmd_args = build_agent_command_args(&opts.command, &iter_prompt)?;
         let invocation = build_invocation(
             config,
             &opts.command,
             &cmd_args,
-            &overrides,
+            &iter_overrides,
             &container_ctx,
         )?;
 
@@ -843,21 +959,88 @@ where
         let _ = log.flush();
 
         let started_at = Instant::now();
-        let mut streamed_any_line = false;
+        let mut parser = AgyStreamParser::new();
         let mut status_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
-        let run_out = {
+        let run_out_res = {
             let mut on_line = |line: &str| {
-                streamed_any_line = true;
-                if let Some(visible) = status_filter.filter_line(line) {
-                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
-                    let _ = log.flush();
-                }
+                parser.push_line(line, |text_line| {
+                    if let Some(visible) = status_filter.filter_line(text_line) {
+                        let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                        let _ = log.flush();
+                    }
+                });
             };
-            runner(&invocation, &mut on_line)?
+            runner(&invocation, cancel, &mut on_line)
         };
         let elapsed_secs = started_at.elapsed().as_secs_f64();
 
+        let run_out = match run_out_res {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some((tracker, role)) = usage_tracker {
+                    tracker.record(
+                        &opts.name,
+                        role,
+                        &opts.command,
+                        iteration,
+                        InvocationOutcomeStatus::Failed,
+                        elapsed_secs,
+                        None,
+                        None,
+                    );
+                }
+                return Err(err);
+            }
+        };
+
+        if cancel.is_some_and(|c| c.is_cancelled()) {
+            let agy_out = parser.finish(&run_out.stdout, |_| {});
+            if let Some(usage) = agy_out.usage {
+                total_token_usage.add_assign(&usage);
+                let _ = writeln!(log, "{log_prefix}   tokens: {usage}");
+            }
+            if let Some((tracker, role)) = usage_tracker {
+                tracker.record(
+                    &opts.name,
+                    role,
+                    &opts.command,
+                    iteration,
+                    InvocationOutcomeStatus::Stopped,
+                    elapsed_secs,
+                    agy_out.conversation_id,
+                    agy_out.usage,
+                );
+            }
+            let _ = writeln!(
+                log,
+                "{log_prefix}   status: stopped by coordinator after {elapsed_secs:.1}s"
+            );
+            let _ = log.flush();
+            return Ok(AgentLoopOutcome::Stopped {
+                iterations_run: iteration,
+                summary: previous_summary.unwrap_or_default(),
+                token_usage: total_token_usage,
+            });
+        }
+
         if !run_out.success {
+            let agy_out = parser.finish(&run_out.stdout, |_| {});
+            if let Some(usage) = agy_out.usage {
+                total_token_usage.add_assign(&usage);
+                let _ = writeln!(log, "{log_prefix}   tokens: {usage}");
+            }
+            if let Some((tracker, role)) = usage_tracker {
+                tracker.record(
+                    &opts.name,
+                    role,
+                    &opts.command,
+                    iteration,
+                    InvocationOutcomeStatus::Failed,
+                    elapsed_secs,
+                    agy_out.conversation_id,
+                    agy_out.usage,
+                );
+            }
             let code_desc = match run_out.exit_code {
                 Some(code) => format!("exit code {code}"),
                 None => "terminated by signal".to_string(),
@@ -868,7 +1051,13 @@ where
             );
             let _ = log.flush();
 
-            let snippet = truncate_utf8(run_out.stdout.trim(), 512);
+            let err_source = agy_out
+                .error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!agy_out.text.trim().is_empty()).then_some(agy_out.text.as_str()))
+                .unwrap_or(run_out.stdout.as_str());
+            let snippet = truncate_utf8(err_source.trim(), 512);
             if snippet.is_empty() {
                 bail!(
                     "agent '{}' ('{}') failed on iteration {} ({})",
@@ -889,41 +1078,59 @@ where
             }
         }
 
-        // If the runner did not invoke the live line callback (e.g. buffered runner in tests),
-        // log any visible agent narrative lines outside <ai_agent_status> now.
-        if !streamed_any_line {
-            let mut replay_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
-            for line in run_out.stdout.lines() {
-                if let Some(visible) = replay_filter.filter_line(line) {
-                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
-                }
+        let agy_out = parser.finish(&run_out.stdout, |text_line| {
+            if let Some(visible) = status_filter.filter_line(text_line) {
+                let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                let _ = log.flush();
             }
+        });
+        if let Some(usage) = agy_out.usage {
+            total_token_usage.add_assign(&usage);
+        }
+        if let Some((tracker, role)) = usage_tracker {
+            tracker.record(
+                &opts.name,
+                role,
+                &opts.command,
+                iteration,
+                InvocationOutcomeStatus::Success,
+                elapsed_secs,
+                agy_out.conversation_id.clone(),
+                agy_out.usage,
+            );
         }
 
         let after_worktree = inspector.snapshot(&container_ctx.cwd);
-        let parsed = parse_iteration_status(&run_out.stdout);
+        let parsed = parse_iteration_status(&agy_out.text);
+        iterations_completed = iteration;
         history.push(IterationRecord {
             iteration,
             status: parsed.clone(),
             raw_stdout: run_out.stdout.clone(),
+            usage: agy_out.usage,
+            conversation_id: agy_out.conversation_id.clone(),
         });
 
         let _ = writeln!(log, "{log_prefix}   duration: {elapsed_secs:.1}s");
+        if let Some(usage) = agy_out.usage {
+            let _ = writeln!(log, "{log_prefix}   tokens: {usage}");
+        }
 
         match parsed {
             Some(status) if status.done => {
                 log_multiline_field_with_prefix(log, &log_prefix, "what the agent did", &status.summary);
                 log_worktree_progress_with_prefix(log, &log_prefix, &current_worktree, &after_worktree);
 
-                if let Some(commit_message) = status.commit_message {
+                if let Some(commit_message) = status.commit_message.clone() {
                     let subject = commit_message.lines().next().unwrap_or("");
                     let _ = writeln!(log, "{log_prefix}   status: complete");
                     let _ = writeln!(log, "{log_prefix}   commit subject: {subject}");
                     let _ = log.flush();
+                    on_iteration(iteration, Some(&status));
 
                     let head_moved =
                         initial_head.is_some() && after_worktree.head != initial_head;
-                    return Ok(AgentRunResult {
+                    return Ok(AgentLoopOutcome::Completed(AgentRunResult {
                         iterations_run: iteration,
                         summary: status.summary,
                         commit_message,
@@ -931,7 +1138,8 @@ where
                         head_moved,
                         final_worktree: after_worktree,
                         history,
-                    });
+                        token_usage: total_token_usage,
+                    }));
                 }
 
                 let _ = writeln!(
@@ -945,6 +1153,7 @@ where
                 feedback_note = Some(
                     "You set <done>true</done>, but <commit_message> was empty. Review the working tree changes and return <done>true</done> with a complete git commit message inside <commit_message>.".to_string(),
                 );
+                on_iteration(iteration, Some(&status));
             }
             Some(status) => {
                 log_multiline_field_with_prefix(log, &log_prefix, "what the agent did", &status.summary);
@@ -956,8 +1165,9 @@ where
                 let _ = log.flush();
 
                 previous_summary = non_empty_multiline(&status.summary);
-                previous_next_steps = status.next_steps;
+                previous_next_steps = status.next_steps.clone();
                 feedback_note = None;
+                on_iteration(iteration, Some(&status));
             }
             None => {
                 log_worktree_progress_with_prefix(log, &log_prefix, &current_worktree, &after_worktree);
@@ -968,13 +1178,14 @@ where
                 let _ = log.flush();
 
                 previous_summary = non_empty_multiline(&truncate_utf8(
-                    run_out.stdout.trim(),
+                    agy_out.text.trim(),
                     MAX_CONTEXT_SECTION_BYTES,
                 ));
                 previous_next_steps = None;
                 feedback_note = Some(
                     "Your previous response did not end with a valid <ai_agent_status> block. Check the current working tree, finish any remaining work, and end your response with the required <ai_agent_status>...</ai_agent_status> block.".to_string(),
                 );
+                on_iteration(iteration, None);
             }
         }
 
@@ -994,6 +1205,36 @@ where
         "agent did not complete the task within {} iterations (last status: {}). Any partial changes remain in the working tree.",
         opts.max_iterations,
         last_detail
+    )
+}
+
+fn unique_worker_container_name(agent_name: &str) -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+
+    let sanitized: String = agent_name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(32)
+        .collect();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| (d.as_nanos() & 0xffff_ffff) as u32)
+        .unwrap_or(0);
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "ai-swarm-{}-{}-{:x}-{}",
+        sanitized,
+        std::process::id(),
+        nanos,
+        seq
     )
 }
 
@@ -1318,6 +1559,23 @@ pub fn run_merge_agent_loop_with_log<F>(
     ctx: &HostContext,
     inspector: &dyn WorktreeInspector,
     log: &mut dyn Write,
+    runner: F,
+) -> Result<MergeResolutionResult>
+where
+    F: FnMut(&Invocation, &mut dyn FnMut(&str)) -> Result<RunOutput>,
+{
+    run_merge_agent_loop_with_log_and_tracker(config, opts, ctx, inspector, log, None, runner)
+}
+
+/// Like [`run_merge_agent_loop_with_log`], also recording per-invocation token usage into
+/// `usage_tracker` when provided.
+pub fn run_merge_agent_loop_with_log_and_tracker<F>(
+    config: &Config,
+    opts: &MergeAgentOptions,
+    ctx: &HostContext,
+    inspector: &dyn WorktreeInspector,
+    log: &mut dyn Write,
+    usage_tracker: Option<&TokenUsageTracker>,
     mut runner: F,
 ) -> Result<MergeResolutionResult>
 where
@@ -1333,7 +1591,8 @@ where
     container_ctx.is_tty = false;
 
     let overrides = effective_merge_agent_overrides(opts);
-    let log_prefix = format!("[ai swarm:merge:{}]", opts.conflict.agent_name);
+    let merge_agent_label = format!("merge:{}", opts.conflict.agent_name);
+    let log_prefix = format!("[ai swarm:{merge_agent_label}]");
 
     let _ = writeln!(
         log,
@@ -1396,21 +1655,57 @@ where
         let _ = log.flush();
 
         let started_at = Instant::now();
-        let mut streamed_any_line = false;
+        let mut parser = AgyStreamParser::new();
         let mut status_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
-        let run_out = {
+        let run_out_res = {
             let mut on_line = |line: &str| {
-                streamed_any_line = true;
-                if let Some(visible) = status_filter.filter_line(line) {
-                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
-                    let _ = log.flush();
-                }
+                parser.push_line(line, |text_line| {
+                    if let Some(visible) = status_filter.filter_line(text_line) {
+                        let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                        let _ = log.flush();
+                    }
+                });
             };
-            runner(&invocation, &mut on_line)?
+            runner(&invocation, &mut on_line)
         };
         let elapsed_secs = started_at.elapsed().as_secs_f64();
 
+        let run_out = match run_out_res {
+            Ok(out) => out,
+            Err(err) => {
+                if let Some(tracker) = usage_tracker {
+                    tracker.record(
+                        &merge_agent_label,
+                        "merger",
+                        &opts.command,
+                        iteration,
+                        InvocationOutcomeStatus::Failed,
+                        elapsed_secs,
+                        None,
+                        None,
+                    );
+                }
+                return Err(err);
+            }
+        };
+
         if !run_out.success {
+            let agy_out = parser.finish(&run_out.stdout, |_| {});
+            if let Some(usage) = agy_out.usage {
+                let _ = writeln!(log, "{log_prefix}   tokens: {usage}");
+            }
+            if let Some(tracker) = usage_tracker {
+                tracker.record(
+                    &merge_agent_label,
+                    "merger",
+                    &opts.command,
+                    iteration,
+                    InvocationOutcomeStatus::Failed,
+                    elapsed_secs,
+                    agy_out.conversation_id,
+                    agy_out.usage,
+                );
+            }
             let code_desc = match run_out.exit_code {
                 Some(code) => format!("exit code {code}"),
                 None => "terminated by signal".to_string(),
@@ -1420,7 +1715,13 @@ where
                 "{log_prefix}   status: failed ({code_desc}) after {elapsed_secs:.1}s"
             );
             let _ = log.flush();
-            let snippet = truncate_utf8(run_out.stdout.trim(), 512);
+            let err_source = agy_out
+                .error
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| (!agy_out.text.trim().is_empty()).then_some(agy_out.text.as_str()))
+                .unwrap_or(run_out.stdout.as_str());
+            let snippet = truncate_utf8(err_source.trim(), 512);
             if snippet.is_empty() {
                 bail!(
                     "merge agent ('{}') failed on iteration {} ({})",
@@ -1439,18 +1740,31 @@ where
             }
         }
 
-        if !streamed_any_line {
-            let mut replay_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
-            for line in run_out.stdout.lines() {
-                if let Some(visible) = replay_filter.filter_line(line) {
-                    let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
-                }
+        let agy_out = parser.finish(&run_out.stdout, |text_line| {
+            if let Some(visible) = status_filter.filter_line(text_line) {
+                let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                let _ = log.flush();
             }
+        });
+        if let Some(tracker) = usage_tracker {
+            tracker.record(
+                &merge_agent_label,
+                "merger",
+                &opts.command,
+                iteration,
+                InvocationOutcomeStatus::Success,
+                elapsed_secs,
+                agy_out.conversation_id.clone(),
+                agy_out.usage,
+            );
         }
 
         let after_worktree = inspector.snapshot(&container_ctx.cwd);
-        let parsed = parse_iteration_status(&run_out.stdout);
+        let parsed = parse_iteration_status(&agy_out.text);
         let _ = writeln!(log, "{log_prefix}   duration: {elapsed_secs:.1}s");
+        if let Some(usage) = agy_out.usage {
+            let _ = writeln!(log, "{log_prefix}   tokens: {usage}");
+        }
 
         match parsed {
             Some(status) if status.done => {
@@ -1560,7 +1874,7 @@ where
                 );
                 let _ = log.flush();
                 previous_summary = non_empty_multiline(&truncate_utf8(
-                    run_out.stdout.trim(),
+                    agy_out.text.trim(),
                     MAX_CONTEXT_SECTION_BYTES,
                 ));
                 previous_next_steps = None;

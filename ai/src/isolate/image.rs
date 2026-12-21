@@ -20,6 +20,18 @@ pub const ISOLATE_COMMS_CLI_PATH: &str = "/usr/local/bin/comms";
 /// Docker image label set on `isolate` images that include the communication server and CLI.
 pub const ISOLATE_COMMS_LABEL: &str = "ai.isolate.comms";
 
+/// Docker image label set on `isolate` images that include captive Chromium, Playwright, and visual verification tools.
+pub const ISOLATE_BROWSER_LABEL: &str = "ai.isolate.browser";
+
+/// Shared world-readable directory inside the `isolate` image where Playwright installs its captive browsers.
+pub const PLAYWRIGHT_BROWSERS_PATH: &str = "/usr/local/share/ms-playwright";
+
+/// Path inside the `isolate` Docker image where the captive Chromium wrapper is installed.
+pub const ISOLATE_CHROME_WRAPPER_PATH: &str = "/usr/local/bin/chromium";
+
+/// Path inside the `isolate` Docker image where the visual web-app verification CLI is installed.
+pub const ISOLATE_WEBCHECK_CLI_PATH: &str = "/usr/local/bin/webcheck";
+
 /// POSIX shell init script baked into the `isolate` Docker image.
 ///
 /// Configures outbound firewall rules inside the container's network namespace to block
@@ -183,9 +195,11 @@ exec setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups --inh-ca
 /// Node.js HTTP-over-Unix-socket inter-agent communication server baked into the `isolate` image.
 ///
 /// Receives announcements and messages from agent containers over a shared Unix domain socket,
-/// logs every message as `<date>_<time>_<agent_name>.txt` (with a collision suffix if needed)
-/// inside `--log-dir` (`/comms`) as well as to the console (`stdout`), and serves message/agent
-/// queries so agents can communicate without direct filesystem access to the log directory.
+/// progressively persists all communications into a single JSON file (`comms.json` inside
+/// `--log-dir`, or an explicit `--log-file`) using atomic temp-file + `fsync` + `rename` on every
+/// accepted entry so an interrupted run preserves every message shared before termination, logs
+/// every message to the console (`stdout`), and serves message/agent queries so agents can
+/// communicate without direct filesystem access to the log directory.
 pub const ISOLATE_COMMS_SERVER_SCRIPT: &str = r#"#!/usr/bin/env node
 'use strict';
 
@@ -198,6 +212,7 @@ const AGENT_NAME_RE = /^[A-Za-z0-9._-]{1,64}$/;
 
 let socketPath = '/run/isolate-comms/comms.sock';
 let logDir = '/comms';
+let logFile = null;
 
 for (let i = 2; i < process.argv.length; i++) {
   const arg = process.argv[i];
@@ -205,11 +220,16 @@ for (let i = 2; i < process.argv.length; i++) {
     socketPath = process.argv[++i];
   } else if (arg === '--log-dir' && i + 1 < process.argv.length) {
     logDir = process.argv[++i];
+  } else if (arg === '--log-file' && i + 1 < process.argv.length) {
+    logFile = process.argv[++i];
   } else {
     process.stderr.write(`isolate-comms-server: unexpected argument: ${arg}\n`);
     process.exit(1);
   }
 }
+
+const resolvedLogFile = logFile ? path.resolve(logFile) : path.join(logDir, 'comms.json');
+const resolvedLogDir = path.dirname(resolvedLogFile);
 
 function validAgentName(name) {
   return (
@@ -227,14 +247,7 @@ function validRecipient(to) {
   return validAgentName(to);
 }
 
-function formatUtcStamp(date) {
-  const pad = (n) => String(n).padStart(2, '0');
-  const d = `${date.getUTCFullYear()}-${pad(date.getUTCMonth() + 1)}-${pad(date.getUTCDate())}`;
-  const t = `${pad(date.getUTCHours())}-${pad(date.getUTCMinutes())}-${pad(date.getUTCSeconds())}`;
-  return `${d}_${t}`;
-}
-
-fs.mkdirSync(logDir, { recursive: true });
+fs.mkdirSync(resolvedLogDir, { recursive: true });
 fs.mkdirSync(path.dirname(socketPath), { recursive: true });
 try {
   fs.unlinkSync(socketPath);
@@ -245,56 +258,91 @@ try {
 const messages = [];
 const agents = new Map();
 let nextId = 1;
+let writeSeq = 0;
 
-function parseExistingLogFile(filename, content) {
-  const sep = content.indexOf('\n\n');
-  if (sep < 0) return null;
-  const headerText = content.slice(0, sep);
-  const body = content.slice(sep + 2).replace(/\n$/, '');
-  const headers = {};
-  for (const line of headerText.split('\n')) {
-    const colon = line.indexOf(':');
-    if (colon > 0) {
-      headers[line.slice(0, colon).trim().toLowerCase()] = line.slice(colon + 1).trim();
-    }
-  }
-  if (!headers.from) return null;
-  const parsedId = Number.parseInt(headers.id || '', 10);
-  const id = Number.isFinite(parsedId) && parsedId > 0 ? parsedId : nextId;
-  if (id >= nextId) nextId = id + 1;
-  return {
-    id,
-    timestamp: headers.timestamp || '',
-    kind: headers.kind || 'message',
-    from: headers.from,
-    to: headers.to || 'all',
-    reply_to: headers.reply_to || null,
-    filename,
-    body,
-  };
+function sortedAgents() {
+  return Array.from(agents.values()).sort((a, b) => a.name.localeCompare(b.name));
 }
 
-try {
-  const existing = fs.readdirSync(logDir).filter((f) => f.endsWith('.txt')).sort();
-  for (const file of existing) {
+function persistLogFile(updatedAt) {
+  const payload = JSON.stringify(
+    {
+      updated_at: updatedAt || new Date().toISOString(),
+      agents: sortedAgents(),
+      messages,
+    },
+    null,
+    2
+  ) + '\n';
+  const tmpPath = `${resolvedLogFile}.tmp.${process.pid}.${++writeSeq}`;
+  let fd = null;
+  try {
+    fd = fs.openSync(tmpPath, 'w', 0o644);
+    const buf = Buffer.from(payload, 'utf8');
+    let offset = 0;
+    while (offset < buf.length) {
+      offset += fs.writeSync(fd, buf, offset, buf.length - offset);
+    }
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fd = null;
+    fs.renameSync(tmpPath, resolvedLogFile);
+  } catch (err) {
+    if (fd !== null) {
+      try {
+        fs.closeSync(fd);
+      } catch (_) {}
+    }
     try {
-      const text = fs.readFileSync(path.join(logDir, file), 'utf8');
-      const msg = parseExistingLogFile(file, text);
-      if (msg) {
-        messages.push(msg);
-        agents.set(msg.from, {
-          name: msg.from,
-          last_seen: msg.timestamp,
-          status: msg.kind === 'announce' ? msg.body : (agents.get(msg.from)?.status || ''),
-        });
-      }
-    } catch (_) {
-      // Ignore unreadable or non-matching files in log directory.
-    }
+      fs.unlinkSync(tmpPath);
+    } catch (_) {}
+    throw err;
   }
-} catch (_) {
-  // Ignore startup scan errors.
 }
+
+function loadExistingLogFile() {
+  if (!fs.existsSync(resolvedLogFile)) {
+    persistLogFile(new Date().toISOString());
+    return;
+  }
+  try {
+    const raw = fs.readFileSync(resolvedLogFile, 'utf8').trim();
+    if (!raw) return;
+    const parsed = JSON.parse(raw);
+    const loadedMessages = Array.isArray(parsed)
+      ? parsed
+      : (parsed && Array.isArray(parsed.messages) ? parsed.messages : []);
+
+    for (const item of loadedMessages) {
+      if (!item || typeof item !== 'object' || typeof item.from !== 'string' || !item.from) {
+        continue;
+      }
+      const parsedId = Number.parseInt(String(item.id ?? ''), 10);
+      const id = Number.isFinite(parsedId) && parsedId > 0 ? parsedId : nextId;
+      if (id >= nextId) nextId = id + 1;
+      const record = {
+        id,
+        timestamp: typeof item.timestamp === 'string' ? item.timestamp : '',
+        kind: typeof item.kind === 'string' ? item.kind : 'message',
+        from: item.from,
+        to: typeof item.to === 'string' && item.to ? item.to : 'all',
+        reply_to: item.reply_to !== undefined && item.reply_to !== null ? String(item.reply_to) : null,
+        body: typeof item.body === 'string' ? item.body : '',
+      };
+      messages.push(record);
+      const prev = agents.get(record.from);
+      agents.set(record.from, {
+        name: record.from,
+        last_seen: record.timestamp,
+        status: record.kind === 'announce' ? record.body : (prev ? prev.status : ''),
+      });
+    }
+  } catch (_) {
+    // Ignore malformed pre-existing log file on startup and start fresh.
+  }
+}
+
+loadExistingLogFile();
 
 let stdoutErrorHandled = false;
 
@@ -337,42 +385,8 @@ function logToConsole(record) {
 }
 
 function writeLogEntry(kind, from, to, replyTo, body) {
-  const now = new Date();
-  const timestamp = now.toISOString();
-  const stamp = formatUtcStamp(now);
+  const timestamp = new Date().toISOString();
   const id = nextId++;
-
-  const headerLines = [
-    `id: ${id}`,
-    `timestamp: ${timestamp}`,
-    `kind: ${kind}`,
-    `from: ${from}`,
-    `to: ${to}`,
-  ];
-  if (replyTo) {
-    headerLines.push(`reply_to: ${replyTo}`);
-  }
-  const fileText = `${headerLines.join('\n')}\n\n${body}\n`;
-
-  let filename = `${stamp}_${from}.txt`;
-  let attempt = 0;
-  while (true) {
-    const fullPath = path.join(logDir, filename);
-    try {
-      fs.writeFileSync(fullPath, fileText, { encoding: 'utf8', mode: 0o644, flag: 'wx' });
-      break;
-    } catch (err) {
-      if (err && err.code === 'EEXIST') {
-        attempt++;
-        const suffix = String(id).padStart(4, '0');
-        filename = attempt === 1
-          ? `${stamp}_${suffix}_${from}.txt`
-          : `${stamp}_${suffix}_${attempt}_${from}.txt`;
-      } else {
-        throw err;
-      }
-    }
-  }
 
   const record = {
     id,
@@ -381,16 +395,27 @@ function writeLogEntry(kind, from, to, replyTo, body) {
     from,
     to,
     reply_to: replyTo || null,
-    filename,
     body,
   };
+
+  const prevAgent = agents.get(from);
   messages.push(record);
-  const prev = agents.get(from);
   agents.set(from, {
     name: from,
     last_seen: timestamp,
-    status: kind === 'announce' ? body : (prev ? prev.status : ''),
+    status: kind === 'announce' ? body : (prevAgent ? prevAgent.status : ''),
   });
+
+  try {
+    persistLogFile(timestamp);
+  } catch (err) {
+    messages.pop();
+    if (prevAgent) agents.set(from, prevAgent);
+    else agents.delete(from);
+    nextId--;
+    throw err;
+  }
+
   logToConsole(record);
   return record;
 }
@@ -447,8 +472,7 @@ const server = http.createServer((req, res) => {
   }
 
   if (req.method === 'GET' && url.pathname === '/agents') {
-    const list = Array.from(agents.values()).sort((a, b) => a.name.localeCompare(b.name));
-    return sendJson(res, 200, { agents: list });
+    return sendJson(res, 200, { agents: sortedAgents() });
   }
 
   if (req.method === 'GET' && url.pathname === '/messages') {
@@ -547,7 +571,7 @@ function usage() {
   process.stderr.write(
     'Usage:\n' +
     '  comms announce [--from <name>] [message...]\n' +
-    '  comms send [--from <name>] [--to <agent>] [--reply-to <id|filename>] <message...>\n' +
+    '  comms send [--from <name>] [--to <agent>] [--reply-to <id>] <message...>\n' +
     '  comms list [--since <id>] [--from <agent>] [--to <agent>] [--json]\n' +
     '  comms who [--json]\n' +
     '  comms health\n'
@@ -648,7 +672,7 @@ async function main() {
     }
     for (const m of list) {
       const reply = m.reply_to ? ` reply_to=${m.reply_to}` : '';
-      process.stdout.write(`[#${m.id} ${m.timestamp}] ${m.from} -> ${m.to} (${m.kind}${reply}, file=${m.filename}):\n${m.body}\n\n`);
+      process.stdout.write(`[#${m.id} ${m.timestamp}] ${m.from} -> ${m.to} (${m.kind}${reply}):\n${m.body}\n\n`);
     }
     return;
   }
@@ -669,7 +693,7 @@ async function main() {
       process.stderr.write(`comms: announce failed (${res.status}): ${res.body.error || JSON.stringify(res.body)}\n`);
       process.exit(1);
     }
-    process.stdout.write(`Logged announce #${res.body.id} (${res.body.filename})\n`);
+    process.stdout.write(`Logged announce #${res.body.id} (${res.body.from})\n`);
     return;
   }
 
@@ -701,7 +725,7 @@ async function main() {
       process.stderr.write(`comms: send failed (${res.status}): ${res.body.error || JSON.stringify(res.body)}\n`);
       process.exit(1);
     }
-    process.stdout.write(`Sent message #${res.body.id} (${res.body.filename})\n`);
+    process.stdout.write(`Sent message #${res.body.id} (${res.body.from} -> ${res.body.to})\n`);
     return;
   }
 
@@ -710,6 +734,720 @@ async function main() {
 
 main().catch((err) => {
   process.stderr.write(`comms: connection failed (${socketPath}): ${err.message}\n`);
+  process.exit(1);
+});
+"#;
+
+/// POSIX shell wrapper (`/usr/local/bin/chromium`, symlinked to `google-chrome`, `chrome`, and
+/// `chromium-browser`) baked into the `isolate` image so agents and test runners can invoke
+/// Playwright's captive Chromium cleanly inside `--cap-drop=ALL --security-opt=no-new-privileges`.
+pub const ISOLATE_CHROME_WRAPPER_SCRIPT: &str = r#"#!/bin/sh
+set -eu
+
+browsers_dir="${PLAYWRIGHT_BROWSERS_PATH:-/usr/local/share/ms-playwright}"
+chrome_bin=""
+
+if command -v node >/dev/null 2>&1; then
+    chrome_bin="$(NODE_PATH="${NODE_PATH:-/usr/local/lib/node_modules}" node -e "try { const p = require('playwright').chromium.executablePath(); if (p) process.stdout.write(p); } catch (_) {}" 2>/dev/null || true)"
+fi
+
+if [ -z "$chrome_bin" ] || [ ! -x "$chrome_bin" ]; then
+    for candidate in \
+        "$browsers_dir"/chromium-*/chrome-linux*/chrome \
+        "$browsers_dir"/chromium_headless_shell-*/chrome-linux*/headless_shell \
+        "$browsers_dir"/chromium_headless_shell-*/chrome-linux*/chrome-headless-shell; do
+        if [ -x "$candidate" ]; then
+            chrome_bin="$candidate"
+            break
+        fi
+    done
+fi
+
+if [ -z "$chrome_bin" ] || [ ! -x "$chrome_bin" ]; then
+    echo "isolate chromium wrapper: captive Chromium binary not found under '$browsers_dir'" >&2
+    exit 127
+fi
+
+exec "$chrome_bin" \
+    --no-sandbox \
+    --disable-setuid-sandbox \
+    --disable-dev-shm-usage \
+    --disable-gpu \
+    "$@"
+"#;
+
+/// Node.js visual web-application verification CLI (`/usr/local/bin/webcheck`) baked into the
+/// `isolate` image. Powered by Playwright + captive Chromium (plus ImageMagick for visual diffs).
+pub const ISOLATE_WEBCHECK_CLI_SCRIPT: &str = r#"#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const http = require('http');
+const https = require('https');
+const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+
+const MIME_TYPES = {
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'text/javascript; charset=utf-8',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.cjs': 'text/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+};
+
+function usage(exitCode) {
+  process.stderr.write(
+    'Usage:\n' +
+    '  webcheck capture [url] [options]\n' +
+    '  webcheck diff <before.png> <after.png> [--out <diff.png>] [--fuzz <pct>] [--json]\n' +
+    '  webcheck doctor [--json]\n\n' +
+    'Capture options:\n' +
+    '  -o, --out <path>              Screenshot PNG path (default: /tmp/webcheck.png)\n' +
+    '  --viewport <WxH>              Viewport size, repeatable or comma-separated (default: 1280x800)\n' +
+    '  --full-page / --no-full-page  Capture full scrollable page (default: true)\n' +
+    '  --wait-until <event>          load | domcontentloaded | networkidle (default: networkidle)\n' +
+    '  --wait-for <selector>         Wait for CSS selector to become visible before capture\n' +
+    '  --wait-ms <ms>                Extra settle delay in ms after load (default: 0)\n' +
+    '  --click <selector>            Click element before capture (repeatable)\n' +
+    '  --fill <selector>=<value>     Fill form input before capture (repeatable)\n' +
+    '  --color-scheme <light|dark>   Emulate prefers-color-scheme\n' +
+    '  --device-scale-factor <N>     Device pixel ratio (default: 1)\n' +
+    '  --timeout <ms>                Navigation & action timeout in ms (default: 30000)\n' +
+    '  --serve <cmd>                 Start a local dev server, wait for URL, and stop it after capture\n' +
+    '  --serve-timeout <ms>          Max time to wait for --serve URL readiness (default: 30000)\n' +
+    '  --serve-dir <dir>             Serve a static directory on an ephemeral 127.0.0.1 port\n' +
+    '  --dump-dom <path>             Write rendered HTML DOM to file\n' +
+    '  --dump-text                   Include visible text preview in output\n' +
+    '  --fail-on-error               Exit non-zero on console/page/HTTP/broken-image errors\n' +
+    '  --json                        Output structured JSON report\n'
+  );
+  process.exit(exitCode);
+}
+
+function loadPlaywright() {
+  const candidates = [
+    'playwright',
+    '/usr/local/lib/node_modules/playwright',
+    '/usr/lib/node_modules/playwright',
+  ];
+  for (const mod of candidates) {
+    try {
+      return require(mod);
+    } catch (_) {}
+  }
+  throw new Error(
+    'playwright module not found (ensure NODE_PATH=/usr/local/lib/node_modules or run `ai rebuild`)'
+  );
+}
+
+function parseViewportSpec(raw) {
+  const parts = String(raw || '').split(',').map((s) => s.trim()).filter(Boolean);
+  const out = [];
+  for (const p of parts) {
+    const m = /^(\d+)x(\d+)$/i.exec(p);
+    if (!m) {
+      throw new Error(`invalid --viewport '${p}' (expected WxH, e.g. 1280x800)`);
+    }
+    const width = Number.parseInt(m[1], 10);
+    const height = Number.parseInt(m[2], 10);
+    if (width <= 0 || height <= 0) {
+      throw new Error(`viewport dimensions must be positive: '${p}'`);
+    }
+    out.push({ width, height, label: `${width}x${height}` });
+  }
+  return out;
+}
+
+function screenshotPathForViewport(basePath, vp, totalViewports) {
+  if (totalViewports <= 1) return basePath;
+  const parsed = path.parse(basePath);
+  const ext = parsed.ext || '.png';
+  return path.join(parsed.dir, `${parsed.name}-${vp.label}${ext}`);
+}
+
+function startStaticServer(rootDir) {
+  const resolvedRoot = path.resolve(rootDir);
+  if (!fs.existsSync(resolvedRoot) || !fs.statSync(resolvedRoot).isDirectory()) {
+    throw new Error(`--serve-dir '${rootDir}' does not exist or is not a directory`);
+  }
+
+  return new Promise((resolve, reject) => {
+    const server = http.createServer((req, res) => {
+      try {
+        const reqUrl = new URL(req.url || '/', 'http://127.0.0.1');
+        let rel = decodeURIComponent(reqUrl.pathname).replace(/^\/+/, '');
+        let target = path.resolve(resolvedRoot, rel);
+        if (target !== resolvedRoot && !target.startsWith(resolvedRoot + path.sep)) {
+          res.writeHead(403, { 'Content-Type': 'text/plain' });
+          res.end('Forbidden');
+          return;
+        }
+        if (fs.existsSync(target) && fs.statSync(target).isDirectory()) {
+          target = path.join(target, 'index.html');
+        }
+        if (!fs.existsSync(target) || !fs.statSync(target).isFile()) {
+          res.writeHead(404, { 'Content-Type': 'text/plain' });
+          res.end('Not Found');
+          return;
+        }
+        const ext = path.extname(target).toLowerCase();
+        const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+        const data = fs.readFileSync(target);
+        res.writeHead(200, {
+          'Content-Type': contentType,
+          'Content-Length': data.length,
+        });
+        res.end(data);
+      } catch (err) {
+        res.writeHead(500, { 'Content-Type': 'text/plain' });
+        res.end(String(err.message || err));
+      }
+    });
+    server.on('error', reject);
+    server.listen(0, '127.0.0.1', () => {
+      const addr = server.address();
+      resolve({
+        baseUrl: `http://127.0.0.1:${addr.port}`,
+        close: () => new Promise((r) => server.close(() => r())),
+      });
+    });
+  });
+}
+
+function probeHttpUrl(targetUrl, timeoutMs) {
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (ok) => {
+      if (!settled) {
+        settled = true;
+        resolve(ok);
+      }
+    };
+    try {
+      const u = new URL(targetUrl);
+      const client = u.protocol === 'https:' ? https : http;
+      const req = client.request(
+        {
+          hostname: u.hostname,
+          port: u.port || (u.protocol === 'https:' ? 443 : 80),
+          path: (u.pathname || '/') + (u.search || ''),
+          method: 'GET',
+          rejectUnauthorized: false,
+          timeout: timeoutMs,
+        },
+        (res) => {
+          res.resume();
+          finish((res.statusCode || 0) > 0 && (res.statusCode || 500) < 500);
+        }
+      );
+      req.on('error', () => finish(false));
+      req.on('timeout', () => {
+        req.destroy();
+        finish(false);
+      });
+      req.end();
+    } catch (_) {
+      finish(false);
+    }
+  });
+}
+
+async function startManagedServer(cmd, targetUrl, timeoutMs) {
+  const child = spawn('/bin/sh', ['-c', cmd], {
+    stdio: ['ignore', 'pipe', 'pipe'],
+    detached: true,
+  });
+  let stderrTail = '';
+  let exited = false;
+  let exitCode = null;
+  child.stderr.on('data', (chunk) => {
+    stderrTail = (stderrTail + chunk.toString('utf8')).slice(-2048);
+  });
+  child.stdout.on('data', () => {});
+  child.on('exit', (code) => {
+    exited = true;
+    exitCode = code;
+  });
+
+  const stop = () => {
+    if (!exited && child.pid) {
+      try {
+        process.kill(-child.pid, 'SIGTERM');
+      } catch (_) {
+        try {
+          child.kill('SIGTERM');
+        } catch (_) {}
+      }
+      setTimeout(() => {
+        if (!exited && child.pid) {
+          try {
+            process.kill(-child.pid, 'SIGKILL');
+          } catch (_) {
+            try {
+              child.kill('SIGKILL');
+            } catch (_) {}
+          }
+        }
+      }, 1500).unref();
+    }
+  };
+
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (exited) {
+      stop();
+      throw new Error(
+        `--serve command exited early (code ${exitCode}) before '${targetUrl}' became ready` +
+        (stderrTail.trim() ? `:\n${stderrTail.trim()}` : '')
+      );
+    }
+    if (await probeHttpUrl(targetUrl, 1000)) {
+      return { stop };
+    }
+    await new Promise((r) => setTimeout(r, 200));
+  }
+
+  stop();
+  throw new Error(
+    `timed out after ${timeoutMs}ms waiting for --serve URL '${targetUrl}' to respond` +
+    (stderrTail.trim() ? `:\n${stderrTail.trim()}` : '')
+  );
+}
+
+async function runCapture(args) {
+  let targetUrl = null;
+  let outPath = '/tmp/webcheck.png';
+  let viewports = [];
+  let fullPage = true;
+  let waitUntil = 'networkidle';
+  let waitFor = null;
+  let waitMs = 0;
+  const clicks = [];
+  const fills = [];
+  let colorScheme = null;
+  let deviceScaleFactor = 1;
+  let timeoutMs = 30000;
+  let serveCmd = null;
+  let serveTimeoutMs = 30000;
+  let serveDir = null;
+  let dumpDomPath = null;
+  let dumpText = false;
+  let failOnError = false;
+  let asJson = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if ((a === '-o' || a === '--out') && i + 1 < args.length) outPath = args[++i];
+    else if (a === '--viewport' && i + 1 < args.length) viewports.push(...parseViewportSpec(args[++i]));
+    else if (a === '--full-page') fullPage = true;
+    else if (a === '--no-full-page') fullPage = false;
+    else if (a === '--wait-until' && i + 1 < args.length) waitUntil = args[++i];
+    else if (a === '--wait-for' && i + 1 < args.length) waitFor = args[++i];
+    else if (a === '--wait-ms' && i + 1 < args.length) waitMs = Number.parseInt(args[++i], 10);
+    else if (a === '--click' && i + 1 < args.length) clicks.push(args[++i]);
+    else if (a === '--fill' && i + 1 < args.length) {
+      const raw = args[++i];
+      const eq = raw.indexOf('=');
+      if (eq <= 0) throw new Error(`invalid --fill '${raw}' (expected selector=value)`);
+      fills.push({ selector: raw.slice(0, eq), value: raw.slice(eq + 1) });
+    }
+    else if (a === '--color-scheme' && i + 1 < args.length) colorScheme = args[++i];
+    else if (a === '--device-scale-factor' && i + 1 < args.length) {
+      deviceScaleFactor = Number.parseFloat(args[++i]);
+    }
+    else if (a === '--timeout' && i + 1 < args.length) timeoutMs = Number.parseInt(args[++i], 10);
+    else if (a === '--serve' && i + 1 < args.length) serveCmd = args[++i];
+    else if (a === '--serve-timeout' && i + 1 < args.length) {
+      serveTimeoutMs = Number.parseInt(args[++i], 10);
+    }
+    else if (a === '--serve-dir' && i + 1 < args.length) serveDir = args[++i];
+    else if (a === '--dump-dom' && i + 1 < args.length) dumpDomPath = args[++i];
+    else if (a === '--dump-text') dumpText = true;
+    else if (a === '--fail-on-error') failOnError = true;
+    else if (a === '--json') asJson = true;
+    else if (!a.startsWith('-') && targetUrl === null) targetUrl = a;
+    else throw new Error(`unknown or incomplete option: '${a}'`);
+  }
+
+  if (viewports.length === 0) {
+    viewports = [{ width: 1280, height: 800, label: '1280x800' }];
+  }
+  if (!['load', 'domcontentloaded', 'networkidle', 'commit'].includes(waitUntil)) {
+    throw new Error(`invalid --wait-until '${waitUntil}'`);
+  }
+  if (colorScheme && !['light', 'dark', 'no-preference'].includes(colorScheme)) {
+    throw new Error(`invalid --color-scheme '${colorScheme}' (expected light or dark)`);
+  }
+  if (serveCmd && serveDir) {
+    throw new Error('--serve and --serve-dir cannot be combined');
+  }
+  if (!targetUrl && !serveDir) {
+    throw new Error('missing target URL (or pass --serve-dir <dir>)');
+  }
+
+  let staticSrv = null;
+  let managedSrv = null;
+  let browser = null;
+
+  try {
+    let resolvedUrl = targetUrl || '/';
+    if (serveDir) {
+      staticSrv = await startStaticServer(serveDir);
+      if (/^https?:\/\//i.test(resolvedUrl)) {
+        // Explicit URL provided alongside --serve-dir; honor it.
+      } else {
+        const suffix = resolvedUrl.startsWith('/') ? resolvedUrl : `/${resolvedUrl}`;
+        resolvedUrl = `${staticSrv.baseUrl}${suffix}`;
+      }
+    } else if (serveCmd) {
+      managedSrv = await startManagedServer(serveCmd, resolvedUrl, serveTimeoutMs);
+    }
+
+    const { chromium } = loadPlaywright();
+    browser = await chromium.launch({
+      headless: true,
+      args: [
+        '--no-sandbox',
+        '--disable-setuid-sandbox',
+        '--disable-dev-shm-usage',
+        '--disable-gpu',
+      ],
+    });
+
+    const captures = [];
+    for (let idx = 0; idx < viewports.length; idx++) {
+      const vp = viewports[idx];
+      const context = await browser.newContext({
+        viewport: { width: vp.width, height: vp.height },
+        deviceScaleFactor,
+        colorScheme: colorScheme || undefined,
+      });
+      const page = await context.newPage();
+      page.setDefaultTimeout(timeoutMs);
+
+      const consoleErrors = [];
+      const consoleWarnings = [];
+      const pageErrors = [];
+      const failedRequests = [];
+
+      page.on('console', (msg) => {
+        const type = msg.type();
+        if (type === 'error') consoleErrors.push(msg.text());
+        else if (type === 'warning') consoleWarnings.push(msg.text());
+      });
+      page.on('pageerror', (err) => {
+        pageErrors.push(String(err && err.stack ? err.stack : err));
+      });
+      page.on('requestfailed', (req) => {
+        const failure = req.failure();
+        failedRequests.push({
+          url: req.url(),
+          method: req.method(),
+          error: failure ? failure.errorText : 'request failed',
+        });
+      });
+      page.on('response', (res) => {
+        if (res.status() >= 400) {
+          failedRequests.push({
+            url: res.url(),
+            method: res.request().method(),
+            status: res.status(),
+          });
+        }
+      });
+
+      const response = await page.goto(resolvedUrl, { waitUntil, timeout: timeoutMs });
+      if (waitFor) {
+        await page.waitForSelector(waitFor, { state: 'visible', timeout: timeoutMs });
+      }
+      for (const f of fills) {
+        await page.fill(f.selector, f.value, { timeout: timeoutMs });
+      }
+      for (const sel of clicks) {
+        await page.click(sel, { timeout: timeoutMs });
+      }
+      if (waitMs > 0) {
+        await page.waitForTimeout(waitMs);
+      }
+
+      const shotPath = screenshotPathForViewport(outPath, vp, viewports.length);
+      fs.mkdirSync(path.dirname(path.resolve(shotPath)), { recursive: true });
+      await page.screenshot({ path: shotPath, fullPage });
+
+      if (dumpDomPath && idx === 0) {
+        fs.mkdirSync(path.dirname(path.resolve(dumpDomPath)), { recursive: true });
+        fs.writeFileSync(dumpDomPath, await page.content(), 'utf8');
+      }
+
+      const metrics = await page.evaluate(() => {
+        const docEl = document.documentElement;
+        const body = document.body;
+        const imgs = Array.from(document.querySelectorAll('img'));
+        const brokenImages = imgs
+          .filter((img) => !img.complete || img.naturalWidth === 0)
+          .map((img) => img.getAttribute('src') || img.currentSrc || '(no src)');
+        const textPreview = body ? (body.innerText || '').trim().slice(0, 2000) : '';
+        return {
+          title: document.title || '',
+          innerWidth: window.innerWidth,
+          innerHeight: window.innerHeight,
+          scrollWidth: docEl ? docEl.scrollWidth : 0,
+          scrollHeight: docEl ? docEl.scrollHeight : 0,
+          horizontalOverflow: docEl ? docEl.scrollWidth > window.innerWidth : false,
+          imageCount: imgs.length,
+          brokenImages,
+          textPreview,
+        };
+      });
+
+      captures.push({
+        viewport: vp.label,
+        url: page.url(),
+        status: response ? response.status() : null,
+        title: metrics.title,
+        screenshot: path.resolve(shotPath),
+        fullPage,
+        dimensions: {
+          innerWidth: metrics.innerWidth,
+          innerHeight: metrics.innerHeight,
+          scrollWidth: metrics.scrollWidth,
+          scrollHeight: metrics.scrollHeight,
+        },
+        horizontalOverflow: metrics.horizontalOverflow,
+        imageCount: metrics.imageCount,
+        brokenImages: metrics.brokenImages,
+        consoleErrors,
+        consoleWarnings,
+        pageErrors,
+        failedRequests,
+        ...(dumpText ? { textPreview: metrics.textPreview } : {}),
+      });
+
+      await context.close();
+    }
+
+    const totalErrors = captures.reduce(
+      (acc, c) =>
+        acc +
+        c.consoleErrors.length +
+        c.pageErrors.length +
+        c.failedRequests.length +
+        c.brokenImages.length,
+      0
+    );
+    const report = {
+      ok: totalErrors === 0,
+      url: resolvedUrl,
+      ...(dumpDomPath ? { domPath: path.resolve(dumpDomPath) } : {}),
+      captures,
+    };
+
+    if (asJson) {
+      process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
+    } else {
+      for (const c of captures) {
+        process.stdout.write(
+          `Captured [${c.viewport}] ${c.url} (status=${c.status ?? 'n/a'}, title=${JSON.stringify(c.title)})\n` +
+          `  screenshot: ${c.screenshot}\n` +
+          `  layout: ${c.dimensions.scrollWidth}x${c.dimensions.scrollHeight}` +
+          (c.horizontalOverflow ? ' [WARNING: horizontal overflow detected]' : '') + '\n' +
+          `  errors: console=${c.consoleErrors.length}, page=${c.pageErrors.length}, network=${c.failedRequests.length}, broken_images=${c.brokenImages.length}\n`
+        );
+        for (const e of c.consoleErrors) process.stdout.write(`    console.error: ${e}\n`);
+        for (const e of c.pageErrors) process.stdout.write(`    pageerror: ${e}\n`);
+        for (const r of c.failedRequests) {
+          process.stdout.write(`    failed request: ${r.method} ${r.url} (${r.status || r.error})\n`);
+        }
+        for (const src of c.brokenImages) {
+          process.stdout.write(`    broken image: ${src}\n`);
+        }
+        if (dumpText && c.textPreview) {
+          process.stdout.write(`  text:\n${c.textPreview}\n`);
+        }
+      }
+    }
+
+    if (failOnError && totalErrors > 0) {
+      process.exitCode = 1;
+    }
+  } finally {
+    if (browser) {
+      try {
+        await browser.close();
+      } catch (_) {}
+    }
+    if (managedSrv) managedSrv.stop();
+    if (staticSrv) await staticSrv.close();
+  }
+}
+
+function runDiff(args) {
+  const positional = [];
+  let outPath = '/tmp/webcheck-diff.png';
+  let fuzz = null;
+  let asJson = false;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if ((a === '-o' || a === '--out') && i + 1 < args.length) outPath = args[++i];
+    else if (a === '--fuzz' && i + 1 < args.length) fuzz = args[++i];
+    else if (a === '--json') asJson = true;
+    else if (!a.startsWith('-')) positional.push(a);
+    else throw new Error(`unknown option: '${a}'`);
+  }
+
+  if (positional.length !== 2) {
+    throw new Error('diff requires exactly two image paths: webcheck diff <before.png> <after.png>');
+  }
+  const [beforeImg, afterImg] = positional;
+  for (const img of [beforeImg, afterImg]) {
+    if (!fs.existsSync(img)) {
+      throw new Error(`image not found: '${img}'`);
+    }
+  }
+
+  fs.mkdirSync(path.dirname(path.resolve(outPath)), { recursive: true });
+  const ident = (p) => {
+    const r = spawnSync('identify', ['-format', '%w %h', p], { encoding: 'utf8' });
+    if (r.status !== 0) return null;
+    const parts = r.stdout.trim().split(/\s+/).map((n) => Number.parseInt(n, 10));
+    return parts.length === 2 && parts.every(Number.isFinite) ? { width: parts[0], height: parts[1] } : null;
+  };
+  const beforeDim = ident(beforeImg);
+  const afterDim = ident(afterImg);
+
+  const cmpArgs = ['-metric', 'AE'];
+  if (fuzz) cmpArgs.push('-fuzz', fuzz);
+  cmpArgs.push(beforeImg, afterImg, outPath);
+  const cmp = spawnSync('compare', cmpArgs, { encoding: 'utf8' });
+  if (cmp.error) {
+    throw new Error(`failed to execute ImageMagick 'compare': ${cmp.error.message}`);
+  }
+  if (cmp.status !== 0 && cmp.status !== 1) {
+    throw new Error(`ImageMagick compare failed (exit ${cmp.status}): ${(cmp.stderr || '').trim()}`);
+  }
+
+  const metricText = (cmp.stderr || cmp.stdout || '').trim().split(/\s+/)[0] || '0';
+  const diffPixels = Number.parseFloat(metricText);
+  const totalPixels = beforeDim ? beforeDim.width * beforeDim.height : null;
+  const diffPercent = totalPixels && Number.isFinite(diffPixels)
+    ? Number(((diffPixels / totalPixels) * 100).toFixed(4))
+    : null;
+
+  const result = {
+    identical: cmp.status === 0 && diffPixels === 0,
+    before: path.resolve(beforeImg),
+    after: path.resolve(afterImg),
+    diffImage: path.resolve(outPath),
+    beforeDimensions: beforeDim,
+    afterDimensions: afterDim,
+    diffPixels: Number.isFinite(diffPixels) ? diffPixels : null,
+    diffPercent,
+  };
+
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    const pct = diffPercent !== null ? ` (${diffPercent}%)` : '';
+    process.stdout.write(
+      `Diff: ${result.identical ? 'IDENTICAL' : `${result.diffPixels} differing pixels${pct}`}\n` +
+      `  diff image: ${result.diffImage}\n`
+    );
+  }
+}
+
+function runDoctor(args) {
+  const asJson = args.includes('--json');
+  let playwrightOk = false;
+  let chromiumExecutable = null;
+  let playwrightError = null;
+  try {
+    const pw = loadPlaywright();
+    chromiumExecutable = pw.chromium.executablePath();
+    playwrightOk = Boolean(chromiumExecutable && fs.existsSync(chromiumExecutable));
+  } catch (err) {
+    playwrightError = String(err.message || err);
+  }
+
+  const hasBin = (name) => {
+    const r = spawnSync('sh', ['-c', `command -v ${name}`], { encoding: 'utf8' });
+    return r.status === 0 ? r.stdout.trim() : null;
+  };
+
+  const info = {
+    ok: playwrightOk,
+    playwright: playwrightOk,
+    playwrightBrowsersPath: process.env.PLAYWRIGHT_BROWSERS_PATH || null,
+    chromiumExecutable,
+    chromiumWrapper: hasBin('chromium'),
+    googleChromeWrapper: hasBin('google-chrome'),
+    imagemagickCompare: hasBin('compare'),
+    imagemagickIdentify: hasBin('identify'),
+    xvfbRun: hasBin('xvfb-run'),
+    jq: hasBin('jq'),
+    ...(playwrightError ? { error: playwrightError } : {}),
+  };
+
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(info, null, 2)}\n`);
+  } else {
+    process.stdout.write(
+      `webcheck doctor: ${info.ok ? 'OK' : 'NOT READY'}\n` +
+      `  playwright chromium: ${info.chromiumExecutable || info.error || 'missing'}\n` +
+      `  chromium wrapper:    ${info.chromiumWrapper || 'missing'}\n` +
+      `  imagemagick compare: ${info.imagemagickCompare || 'missing'}\n` +
+      `  xvfb-run:            ${info.xvfbRun || 'missing'}\n` +
+      `  jq:                  ${info.jq || 'missing'}\n`
+    );
+  }
+  if (!info.ok) process.exitCode = 1;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const sub = args[0];
+  if (!sub || sub === '-h' || sub === '--help') usage(0);
+  if (sub === 'capture') {
+    await runCapture(args.slice(1));
+    return;
+  }
+  if (sub === 'diff') {
+    runDiff(args.slice(1));
+    return;
+  }
+  if (sub === 'doctor') {
+    runDoctor(args.slice(1));
+    return;
+  }
+  // Allow shorthand: `webcheck <url> [options]`
+  if (/^https?:\/\//i.test(sub) || sub.startsWith('file://')) {
+    await runCapture(args);
+    return;
+  }
+  throw new Error(`unknown subcommand '${sub}' (expected capture, diff, or doctor)`);
+}
+
+main().catch((err) => {
+  process.stderr.write(`webcheck: ${err.message || err}\n`);
   process.exit(1);
 });
 "#;
@@ -810,8 +1548,9 @@ fn format_dockerfile_printf_script(script: &str, dest_path: &str) -> String {
 }
 
 /// Generates the Dockerfile for the `"isolate"` container image based on `ubuntu_base_image`,
-/// installing up-to-date Node.js, Bun, Rust toolchains, the local-network firewall init helper,
-/// and the inter-agent communication server and CLI.
+/// installing up-to-date Node.js, Bun, Rust toolchains, captive Chromium + Playwright + visual
+/// verification tools (`webcheck`, ImageMagick, Xvfb, fonts, `jq`), the local-network firewall
+/// init helper, and the inter-agent communication server and CLI.
 pub fn generate_dockerfile(ubuntu_base_image: &str) -> String {
     let net_init_install =
         format_dockerfile_printf_script(ISOLATE_NET_INIT_SCRIPT, ISOLATE_NET_INIT_PATH);
@@ -819,17 +1558,28 @@ pub fn generate_dockerfile(ubuntu_base_image: &str) -> String {
         format_dockerfile_printf_script(ISOLATE_COMMS_SERVER_SCRIPT, ISOLATE_COMMS_SERVER_PATH);
     let comms_cli_install =
         format_dockerfile_printf_script(ISOLATE_COMMS_CLI_SCRIPT, ISOLATE_COMMS_CLI_PATH);
+    let chrome_wrapper_install =
+        format_dockerfile_printf_script(ISOLATE_CHROME_WRAPPER_SCRIPT, ISOLATE_CHROME_WRAPPER_PATH);
+    let webcheck_cli_install =
+        format_dockerfile_printf_script(ISOLATE_WEBCHECK_CLI_SCRIPT, ISOLATE_WEBCHECK_CLI_PATH);
 
     format!(
         r#"FROM {ubuntu_base_image}
 
 LABEL {ISOLATE_NET_INIT_LABEL}="1" \
-      {ISOLATE_COMMS_LABEL}="1"
+      {ISOLATE_COMMS_LABEL}="1" \
+      {ISOLATE_BROWSER_LABEL}="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     BUN_INSTALL=/usr/local/bun \
+    NODE_PATH=/usr/local/lib/node_modules \
+    PLAYWRIGHT_BROWSERS_PATH={PLAYWRIGHT_BROWSERS_PATH} \
+    CHROME_BIN={ISOLATE_CHROME_WRAPPER_PATH} \
+    CHROMIUM_PATH={ISOLATE_CHROME_WRAPPER_PATH} \
+    PUPPETEER_EXECUTABLE_PATH={ISOLATE_CHROME_WRAPPER_PATH} \
+    PUPPETEER_SKIP_DOWNLOAD=true \
     PATH=/usr/local/cargo/bin:/usr/local/bun/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN apt-get update \
@@ -837,14 +1587,21 @@ RUN apt-get update \
         build-essential \
         ca-certificates \
         curl \
+        fontconfig \
+        fonts-dejavu-core \
+        fonts-liberation \
+        fonts-noto-color-emoji \
         git \
         gnupg \
+        imagemagick \
         iproute2 \
         iptables \
+        jq \
         libssl-dev \
         nftables \
         pkg-config \
         unzip \
+        xvfb \
         xz-utils \
     && rm -rf /var/lib/apt/lists/*
 
@@ -860,6 +1617,27 @@ RUN arch="$(dpkg --print-architecture)" \
     && curl -fsSL "https://nodejs.org/dist/latest/${{node_tarball}}" | tar -xJ --no-same-owner --strip-components=1 -C /usr/local \
     && node --version \
     && npm --version
+
+# Install Playwright, @playwright/test, and captive Chromium browser with OS dependencies.
+# Wrap installed Chromium binaries with container-safe flags so bare `chromium.launch()` works
+# cleanly under `--cap-drop=ALL --security-opt=no-new-privileges:true` as a non-root UID.
+RUN npm install -g playwright@latest @playwright/test@latest \
+    && mkdir -p "${{PLAYWRIGHT_BROWSERS_PATH}}" \
+    && (playwright install --with-deps chromium \
+        || PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24 playwright install --with-deps chromium) \
+    && for bin in \
+         "${{PLAYWRIGHT_BROWSERS_PATH}}"/chromium-*/chrome-linux*/chrome \
+         "${{PLAYWRIGHT_BROWSERS_PATH}}"/chromium_headless_shell-*/chrome-linux*/headless_shell \
+         "${{PLAYWRIGHT_BROWSERS_PATH}}"/chromium_headless_shell-*/chrome-linux*/chrome-headless-shell; do \
+         if [ -f "$bin" ] && [ -x "$bin" ] && [ ! -f "${{bin}}.real" ]; then \
+           mv "$bin" "${{bin}}.real" \
+           && printf '#!/bin/sh\nexec "%s.real" --no-sandbox --disable-setuid-sandbox --disable-dev-shm-usage "$@"\n' "$bin" > "$bin" \
+           && chmod 0755 "$bin"; \
+         fi; \
+       done \
+    && rm -rf /var/lib/apt/lists/* \
+    && chmod -R a+rX "${{PLAYWRIGHT_BROWSERS_PATH}}" /usr/local/lib/node_modules \
+    && playwright --version
 
 # Install latest Bun (bun, bunx)
 RUN curl -fsSL https://bun.sh/install | bash \
@@ -877,6 +1655,13 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no
 
 # Install network-isolation init helper (blocks local/private networks, then drops privileges via setpriv)
 {net_init_install}
+# Install captive Chromium wrapper and standard browser aliases
+{chrome_wrapper_install}RUN ln -sf {ISOLATE_CHROME_WRAPPER_PATH} /usr/local/bin/chromium-browser \
+    && ln -sf {ISOLATE_CHROME_WRAPPER_PATH} /usr/local/bin/google-chrome \
+    && ln -sf {ISOLATE_CHROME_WRAPPER_PATH} /usr/local/bin/chrome
+
+# Install visual web-application verification CLI (`webcheck`)
+{webcheck_cli_install}
 # Install inter-agent communication server and CLI helper
 {comms_server_install}
 {comms_cli_install}"#

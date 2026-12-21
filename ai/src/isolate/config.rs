@@ -29,6 +29,9 @@ pub enum WorkdirAccess {
 /// Default public DNS servers configured for Docker containers when local network access is blocked.
 pub const DEFAULT_DOCKER_DNS: &[&str] = &["1.1.1.1", "8.8.8.8"];
 
+/// Default `/dev/shm` size for Docker containers so headless Chromium renders complex pages reliably.
+pub const DEFAULT_DOCKER_SHM_SIZE: &str = "512m";
+
 /// Global defaults for the Docker backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -37,6 +40,8 @@ pub struct DockerConfig {
     pub network: Option<String>,
     /// DNS servers passed to `docker run --dns` when local network access is blocked.
     pub dns: Vec<String>,
+    /// Optional `/dev/shm` size passed to `docker run --shm-size` (default: `"512m"`).
+    pub shm_size: Option<String>,
     /// Block outbound access from the container to the host machine and local/private networks,
     /// allowing only public internet connections.
     pub block_local_network: bool,
@@ -74,6 +79,7 @@ impl Default for DockerConfig {
             image: DEFAULT_ISOLATE_IMAGE.to_string(),
             network: None,
             dns: DEFAULT_DOCKER_DNS.iter().map(|s| (*s).to_string()).collect(),
+            shm_size: Some(DEFAULT_DOCKER_SHM_SIZE.to_string()),
             block_local_network: true,
             cap_drop_all: true,
             no_new_privileges: true,
@@ -90,6 +96,7 @@ pub struct DockerOverrides {
     pub image: Option<String>,
     pub network: Option<String>,
     pub dns: Option<Vec<String>>,
+    pub shm_size: Option<String>,
     pub block_local_network: Option<bool>,
     pub cap_drop_all: Option<bool>,
     pub no_new_privileges: Option<bool>,
@@ -109,6 +116,7 @@ impl DockerConfig {
             image: ov.image.clone().unwrap_or_else(|| self.image.clone()),
             network: ov.network.clone().or_else(|| self.network.clone()),
             dns: ov.dns.clone().unwrap_or_else(|| self.dns.clone()),
+            shm_size: ov.shm_size.clone().or_else(|| self.shm_size.clone()),
             block_local_network: ov
                 .block_local_network
                 .unwrap_or(self.block_local_network),
@@ -233,6 +241,7 @@ pub const DEFAULT_CONFIG_YAML: &str = r#"backend: docker
 docker:
   image: isolate
   block_local_network: true
+  shm_size: 512m
   dns:
     - 1.1.1.1
     - 8.8.8.8

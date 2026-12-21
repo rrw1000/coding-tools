@@ -11,6 +11,12 @@ use std::path::{Path, PathBuf};
 /// Default agent command used when omitted in `project.yaml` or on the CLI.
 pub const DEFAULT_AGENT_COMMAND: &str = "agy";
 
+/// Default coordinator agent name when omitted in `project.yaml`.
+pub const DEFAULT_COORDINATOR_NAME: &str = "coordinator";
+
+/// Default maximum coordinator turns when omitted in `project.yaml` and on the CLI.
+pub const DEFAULT_COORDINATOR_MAX_ITERATIONS: usize = 20;
+
 fn default_instance_count() -> usize {
     1
 }
@@ -18,19 +24,28 @@ fn default_instance_count() -> usize {
 /// Default filename created by `ai project new` when no path is specified.
 pub const DEFAULT_PROJECT_FILENAME: &str = "project.yaml";
 
+/// Default target git branch written into newly created project YAML files.
+pub const DEFAULT_PROJECT_BRANCH: &str = "main";
+
 /// Default placeholder prompt written into newly created project YAML files.
 pub const DEFAULT_PROJECT_PROMPT: &str = "Describe the task for the agent here.";
+
+/// Default coordinator prompt written into newly created project YAML files.
+pub const DEFAULT_COORDINATOR_PROMPT: &str = "Break down the project goal, launch coder and reviewer workers within limits, track progress via comms and git, and finish once changes are verified.";
 
 /// A single role entry inside `project.yaml`'s `agents:` composition stanza.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCompositionEntry {
     /// Base name for this agent role (e.g. `coder`, `reviewer`).
     pub name: String,
-    /// Number of instances to launch for this role (default: 1).
-    /// When `count == 1`, the instance is named `<name>`; when `count > 1`, instances are
-    /// named `<name>-1`, `<name>-2`, ..., `<name>-<count>`.
-    #[serde(default = "default_instance_count")]
+    /// Maximum concurrent instances allowed for this role (default: 1; also accepts `max_concurrent`).
+    /// In static expansion (`expand_agent_instances`), `count == 1` names the instance `<name>`
+    /// and `count > 1` names instances `<name>-1`, ..., `<name>-<count>`.
+    #[serde(default = "default_instance_count", alias = "max_concurrent")]
     pub count: usize,
+    /// Optional maximum total instances of this role that may be started across an entire swarm run.
+    #[serde(default)]
+    pub max_total: Option<usize>,
     /// Agent command to execute (default: `"agy"`).
     #[serde(default)]
     pub command: Option<String>,
@@ -42,6 +57,78 @@ pub struct AgentCompositionEntry {
     /// Optional per-role override of `--max-iterations`.
     #[serde(default)]
     pub max_iterations: Option<usize>,
+}
+
+/// Global swarm limits configured in `project.yaml`'s `limits:` stanza.
+///
+/// These limits are communicated to the coordinator agent and programmatically enforced by
+/// the host orchestrator independent of the coordinator.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwarmLimitsConfig {
+    /// Maximum number of worker agents allowed to run concurrently across all roles.
+    /// Defaults to the sum of per-role `count` limits when omitted.
+    #[serde(default)]
+    pub max_concurrent_agents: Option<usize>,
+    /// Optional maximum total number of worker agent starts across the entire swarm run.
+    #[serde(default)]
+    pub max_total_agents: Option<usize>,
+}
+
+/// Optional coordinator agent settings configured in `project.yaml`'s `coordinator:` stanza.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoordinatorConfig {
+    /// Agent name for the coordinator (default: `"coordinator"`).
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Agent command to execute for the coordinator (default: `"agy"`).
+    #[serde(default)]
+    pub command: Option<String>,
+    /// Optional extra instructions appended to the coordinator's prompt.
+    #[serde(default)]
+    pub prompt: Option<String>,
+    /// Optional maximum number of coordinator iterations/turns (default: 20).
+    #[serde(default)]
+    pub max_iterations: Option<usize>,
+}
+
+/// Resolved worker role template and per-role limits for a coordinator-managed swarm.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSwarmRole {
+    pub name: String,
+    pub command: String,
+    pub prompt: String,
+    pub readonly: bool,
+    /// Maximum simultaneously active instances of this role.
+    pub max_concurrent: usize,
+    /// Optional maximum total starts of this role across the swarm run.
+    pub max_total: Option<usize>,
+    /// Maximum autonomous iterations allowed for each instance of this role.
+    pub max_iterations: usize,
+}
+
+/// Resolved global worker limits enforced programmatically by the swarm orchestrator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSwarmLimits {
+    pub max_concurrent_agents: usize,
+    pub max_total_agents: Option<usize>,
+}
+
+/// Resolved coordinator agent configuration for a swarm run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedCoordinator {
+    pub name: String,
+    pub command: String,
+    pub prompt: Option<String>,
+    pub max_iterations: usize,
+}
+
+/// Complete resolved specification for a coordinator-managed `ai swarm` run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSwarmSpec {
+    pub project_goal: Option<String>,
+    pub coordinator: ResolvedCoordinator,
+    pub limits: ResolvedSwarmLimits,
+    pub roles: Vec<ResolvedSwarmRole>,
 }
 
 /// Concrete expanded agent instance ready to run as part of a project composition.
@@ -77,6 +164,12 @@ pub struct ProjectConfig {
     /// many instances of each to launch.
     #[serde(default)]
     pub agents: Vec<AgentCompositionEntry>,
+    /// Optional global swarm concurrency and total-spawn limits.
+    #[serde(default)]
+    pub limits: SwarmLimitsConfig,
+    /// Optional coordinator agent overrides.
+    #[serde(default)]
+    pub coordinator: CoordinatorConfig,
 }
 
 /// Loaded and resolved project configuration ready for `ai swarm` or `ai review`.
@@ -89,6 +182,8 @@ pub struct ResolvedProject {
     pub branch: Option<String>,
     pub prompt: Option<String>,
     pub agents: Vec<AgentCompositionEntry>,
+    pub limits: SwarmLimitsConfig,
+    pub coordinator: CoordinatorConfig,
 }
 
 impl ResolvedProject {
@@ -232,6 +327,239 @@ impl ResolvedProject {
 
         Ok(instances)
     }
+
+    /// Resolves this project into a validated coordinator-managed swarm specification, including
+    /// coordinator settings, available worker roles, and programmatically enforced limits.
+    pub fn resolve_swarm_spec(
+        &self,
+        cli_command: Option<&str>,
+        cli_prompt: Option<&str>,
+        cli_name: Option<&str>,
+        default_max_iterations: usize,
+        cli_coordinator_max_iterations: Option<usize>,
+    ) -> Result<ResolvedSwarmSpec> {
+        if default_max_iterations == 0 {
+            bail!("--max-iterations must be at least 1");
+        }
+        if let Some(cmd) = cli_command {
+            validate_agent_command(cmd)?;
+        }
+        if let Some(0) = cli_coordinator_max_iterations {
+            bail!("--coordinator-max-iterations must be at least 1");
+        }
+        if let Some(0) = self.limits.max_concurrent_agents {
+            bail!(
+                "limits.max_concurrent_agents in '{}' must be at least 1",
+                self.path.display()
+            );
+        }
+        if let Some(0) = self.limits.max_total_agents {
+            bail!(
+                "limits.max_total_agents in '{}' must be at least 1",
+                self.path.display()
+            );
+        }
+
+        let coordinator_name = match self.coordinator.name.as_deref() {
+            Some(n) => {
+                validate_agent_name(n).with_context(|| {
+                    format!(
+                        "invalid coordinator.name '{}' in '{}'",
+                        n,
+                        self.path.display()
+                    )
+                })?;
+                n.to_string()
+            }
+            None => DEFAULT_COORDINATOR_NAME.to_string(),
+        };
+        let coordinator_command = cli_command
+            .or(self.coordinator.command.as_deref())
+            .unwrap_or(DEFAULT_AGENT_COMMAND);
+        validate_agent_command(coordinator_command).with_context(|| {
+            format!(
+                "invalid coordinator command '{}' in '{}'",
+                coordinator_command,
+                self.path.display()
+            )
+        })?;
+        let coordinator_max_iterations = cli_coordinator_max_iterations
+            .or(self.coordinator.max_iterations)
+            .unwrap_or(DEFAULT_COORDINATOR_MAX_ITERATIONS);
+        if coordinator_max_iterations == 0 {
+            bail!(
+                "coordinator.max_iterations in '{}' must be at least 1",
+                self.path.display()
+            );
+        }
+        let coordinator_prompt = self
+            .coordinator
+            .prompt
+            .as_deref()
+            .map(|p| p.replace("\r\n", "\n").trim().to_string())
+            .filter(|p| !p.is_empty());
+
+        let shared_prompt = cli_prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(self.prompt.as_deref())
+            .map(str::to_string);
+
+        let mut roles = Vec::new();
+        if self.agents.is_empty() {
+            let command = cli_command.unwrap_or(DEFAULT_AGENT_COMMAND);
+            validate_agent_command(command)?;
+            let name = match cli_name {
+                Some(n) => {
+                    validate_agent_name(n)?;
+                    n.to_string()
+                }
+                None => self.name.clone(),
+            };
+            if name == coordinator_name {
+                bail!(
+                    "worker agent name '{}' collides with coordinator name '{}' in '{}' (set coordinator.name or --name to disambiguate)",
+                    name,
+                    coordinator_name,
+                    self.path.display()
+                );
+            }
+            let Some(prompt) = shared_prompt.clone() else {
+                bail!(
+                    "PROMPT is required: set 'prompt' (or an 'agents' stanza) in '{}' or pass PROMPT on the command line",
+                    self.path.display()
+                );
+            };
+            roles.push(ResolvedSwarmRole {
+                name,
+                command: command.to_string(),
+                prompt,
+                readonly: false,
+                max_concurrent: 1,
+                max_total: None,
+                max_iterations: default_max_iterations,
+            });
+        } else {
+            if let Some(n) = cli_name {
+                validate_agent_name(n)?;
+                if self.agents.len() > 1 || self.agents.first().is_some_and(|e| e.count != 1) {
+                    bail!(
+                        "--name cannot be used with a multi-agent 'agents' stanza in '{}'",
+                        self.path.display()
+                    );
+                }
+            }
+
+            let mut seen_roles = BTreeSet::new();
+            for entry in &self.agents {
+                let role_name = match cli_name {
+                    Some(override_name) => override_name.to_string(),
+                    None => entry.name.clone(),
+                };
+                validate_agent_name(&role_name).with_context(|| {
+                    format!(
+                        "invalid agent role name '{}' in '{}'",
+                        role_name,
+                        self.path.display()
+                    )
+                })?;
+                if role_name == coordinator_name {
+                    bail!(
+                        "agent role name '{}' collides with coordinator name '{}' in '{}' (rename the role or set coordinator.name)",
+                        role_name,
+                        coordinator_name,
+                        self.path.display()
+                    );
+                }
+                if !seen_roles.insert(role_name.clone()) {
+                    bail!(
+                        "duplicate agent role name '{}' in '{}' (check agents stanza)",
+                        role_name,
+                        self.path.display()
+                    );
+                }
+                if entry.count == 0 {
+                    bail!(
+                        "agent '{}' in '{}' must have count >= 1",
+                        entry.name,
+                        self.path.display()
+                    );
+                }
+                if let Some(0) = entry.max_total {
+                    bail!(
+                        "agent '{}' in '{}' must have max_total >= 1",
+                        entry.name,
+                        self.path.display()
+                    );
+                }
+                let role_prompt = entry.prompt.replace("\r\n", "\n").trim().to_string();
+                if role_prompt.is_empty() {
+                    bail!(
+                        "agent '{}' in '{}' must have a non-empty prompt",
+                        entry.name,
+                        self.path.display()
+                    );
+                }
+                let command = cli_command
+                    .or(entry.command.as_deref())
+                    .unwrap_or(DEFAULT_AGENT_COMMAND);
+                validate_agent_command(command).with_context(|| {
+                    format!(
+                        "invalid command '{}' for agent '{}' in '{}'",
+                        command,
+                        entry.name,
+                        self.path.display()
+                    )
+                })?;
+                let max_iterations = entry.max_iterations.unwrap_or(default_max_iterations);
+                if max_iterations == 0 {
+                    bail!(
+                        "agent '{}' in '{}' must have max_iterations >= 1",
+                        entry.name,
+                        self.path.display()
+                    );
+                }
+
+                let combined_prompt = match shared_prompt.as_deref() {
+                    Some(shared) if shared != role_prompt => format!(
+                        "Project goal:\n{shared}\n\nRole instructions ({role_name}):\n{role_prompt}"
+                    ),
+                    _ => role_prompt,
+                };
+
+                roles.push(ResolvedSwarmRole {
+                    name: role_name,
+                    command: command.to_string(),
+                    prompt: combined_prompt,
+                    readonly: entry.readonly,
+                    max_concurrent: entry.count,
+                    max_total: entry.max_total,
+                    max_iterations,
+                });
+            }
+        }
+
+        let sum_role_concurrent: usize = roles.iter().map(|r| r.max_concurrent).sum();
+        let max_concurrent_agents = self
+            .limits
+            .max_concurrent_agents
+            .unwrap_or(sum_role_concurrent);
+
+        Ok(ResolvedSwarmSpec {
+            project_goal: shared_prompt,
+            coordinator: ResolvedCoordinator {
+                name: coordinator_name,
+                command: coordinator_command.to_string(),
+                prompt: coordinator_prompt,
+                max_iterations: coordinator_max_iterations,
+            },
+            limits: ResolvedSwarmLimits {
+                max_concurrent_agents,
+                max_total_agents: self.limits.max_total_agents,
+            },
+            roles,
+        })
+    }
 }
 
 /// Options for `ai project new`.
@@ -364,6 +692,33 @@ pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
         .map(|p| p.replace("\r\n", "\n").trim().to_string())
         .filter(|p| !p.is_empty());
 
+    if let Some(0) = cfg.limits.max_concurrent_agents {
+        bail!(
+            "invalid 'limits.max_concurrent_agents' in project file '{}': must be at least 1",
+            path.display()
+        );
+    }
+    if let Some(0) = cfg.limits.max_total_agents {
+        bail!(
+            "invalid 'limits.max_total_agents' in project file '{}': must be at least 1",
+            path.display()
+        );
+    }
+    if let Some(ref coord_name) = cfg.coordinator.name {
+        validate_agent_name(coord_name).with_context(|| {
+            format!(
+                "invalid 'coordinator.name' in project file '{}'",
+                path.display()
+            )
+        })?;
+    }
+    if let Some(0) = cfg.coordinator.max_iterations {
+        bail!(
+            "invalid 'coordinator.max_iterations' in project file '{}': must be at least 1",
+            path.display()
+        );
+    }
+
     Ok(ResolvedProject {
         path: path.to_path_buf(),
         name,
@@ -372,6 +727,8 @@ pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
         branch,
         prompt,
         agents: cfg.agents,
+        limits: cfg.limits,
+        coordinator: cfg.coordinator,
     })
 }
 
@@ -391,10 +748,9 @@ pub fn render_default_project_yaml(
     let name_yaml = yaml_scalar(name);
     let cwd_yaml = yaml_scalar(cwd);
     let commdir_yaml = yaml_scalar(commdir);
-    let branch_line = match branch {
-        Some(b) => format!("branch: {}\n", yaml_scalar(b)),
-        None => "# branch: swarm/output  # Optional: git branch to merge completed swarm work into (created if missing)\n".to_string(),
-    };
+    let branch_yaml = yaml_scalar(branch.unwrap_or(DEFAULT_PROJECT_BRANCH));
+    let coord_name_yaml = yaml_scalar(DEFAULT_COORDINATOR_NAME);
+    let coord_cmd_yaml = yaml_scalar(DEFAULT_AGENT_COMMAND);
 
     let normalized_prompt = prompt.replace("\r\n", "\n");
     let mut prompt_block = String::new();
@@ -415,20 +771,36 @@ pub fn render_default_project_yaml(
             "name: {name_yaml}\n",
             "cwd: {cwd_yaml}\n",
             "commdir: {commdir_yaml}\n",
-            "{branch_line}",
+            "branch: {branch_yaml}\n",
             "prompt: |\n",
             "{prompt_block}",
             "\n",
-            "# Agent composition: define the mix of agents and instance counts to run.\n",
-            "# Remove or leave empty to run a single agent using the top-level name and prompt.\n",
+            "# Swarm limits (communicated to the coordinator and enforced programmatically):\n",
+            "limits:\n",
+            "  max_concurrent_agents: 2\n",
+            "  max_total_agents: 6\n",
+            "\n",
+            "# Coordinator agent responsible for orchestrating worker roles:\n",
+            "coordinator:\n",
+            "  name: {coord_name_yaml}\n",
+            "  command: {coord_cmd_yaml}\n",
+            "  max_iterations: {coord_max_iterations}\n",
+            "  prompt: |\n",
+            "    {coord_prompt}\n",
+            "\n",
+            "# Agent composition: define worker roles and per-role limits managed by the coordinator.\n",
+            "# `count` caps concurrent instances of each role; optional `max_total` caps total starts.\n",
+            "# Remove or leave empty to run a single worker role using the top-level name and prompt.\n",
             "agents:\n",
             "  - name: coder\n",
             "    count: 1\n",
+            "    # max_total: 4\n",
             "    command: agy\n",
             "    prompt: |\n",
             "      Implement the requested changes cleanly with tests, and coordinate with teammates via the comms server.\n",
             "  - name: reviewer\n",
             "    count: 1\n",
+            "    # max_total: 2\n",
             "    command: agy\n",
             "    readonly: true\n",
             "    prompt: |\n",
@@ -437,8 +809,12 @@ pub fn render_default_project_yaml(
         name_yaml = name_yaml,
         cwd_yaml = cwd_yaml,
         commdir_yaml = commdir_yaml,
-        branch_line = branch_line,
+        branch_yaml = branch_yaml,
         prompt_block = prompt_block,
+        coord_name_yaml = coord_name_yaml,
+        coord_cmd_yaml = coord_cmd_yaml,
+        coord_max_iterations = DEFAULT_COORDINATOR_MAX_ITERATIONS,
+        coord_prompt = DEFAULT_COORDINATOR_PROMPT,
     )
 }
 

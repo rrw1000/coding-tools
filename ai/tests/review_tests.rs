@@ -239,6 +239,8 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     assert!(prompt.contains("`reviewer-1`"));
     assert!(prompt.contains("comms announce"));
     assert!(prompt.contains(COMMS_SOCKET_CONTAINER_PATH));
+    assert!(prompt.contains("Visual Web Verification Tools"));
+    assert!(prompt.contains("webcheck capture"));
     assert!(prompt.contains("check edge cases"));
     assert!(prompt.contains("uncommitted working tree changes"));
     assert!(prompt.contains("+new"));
