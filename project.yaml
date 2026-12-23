@@ -1,0 +1,58 @@
+# AI project configuration
+# Run with: ai swarm <this-file>   or   ai review <this-file>
+
+name: coding-tools
+cwd: .
+commdir: ./comms
+branch: main
+prompt: |
+  In the vdiff directory, create a rust backend, browser based diff viewer. Invoked in a git repository with a commit or branch id, this should show in the browser the changes in that commit or branch, with files collapsible. It should run a user-supplied coding agent (agy or pi) to provide insights about the diff.  The program should provide views of the raw diff by file and directory tree, a dependencies view dividing it into disjoint sections (which bits of the diff depend on each other), and a summary view which shows a heirarchical, LLM-generated summary of the diff with "functionality" and "implementation strategy" sections generated via the OpenAI-compatible API, with links to the detailed file changes. Include an "ask a question" facility which feeds the question and context to the OpenAI-compatible API to answer questions about the diff.
+
+# Swarm limits (communicated to the coordinator and enforced programmatically):
+limits:
+  max_concurrent_agents: 2
+  max_total_agents: 6
+
+# Coordinator agent responsible for orchestrating worker roles:
+coordinator:
+  name: coordinator
+  command: agy
+  max_iterations: 20
+  prompt: |
+    Break down the project goal, launch coder and reviewer workers within limits, track progress via comms and git, and finish once changes are verified.
+
+# Agent composition: define worker roles and per-role limits managed by the coordinator.
+# `count` caps concurrent instances of each role; optional `max_total` caps total starts.
+# Remove or leave empty to run a single worker role using the top-level name and prompt.
+agents:
+  - name: coder
+    count: 1
+    max_total: 4
+    command: agy
+    prompt: |
+      Implement the requested changes cleanly with tests, and coordinate with teammates via the comms server.
+  - name: reviewer
+    count: 1
+    max_total: 2
+    command: agy
+    readonly: true
+    prompt: |
+      Review teammate changes for style, logic, and security issues and share feedback via the comms server.
+  - name: auditor
+    count: 1
+    max_total: 2
+    command: agy
+    readonly: true
+    prompt: |
+      Review the changes for security and for compliance. Ensure the other agents act properly and produce well-structured code which reflects the intentions of the prompt.
+
+# Optional MCP servers forwarded to all agents (including the coordinator).
+# Each server's API key is read from the named host environment variable on `ai swarm`
+# invocation and mechanically injected into container MCP config (never via the AI prompt).
+# mcp_servers:
+#   - name: remote-ssh
+#     url: http://127.0.0.1:8765/mcp
+#     api_key_env: AI_MCP_SSH_API_KEY
+#     # auth_header: Authorization   # default: Authorization
+#     # auth_prefix: "Bearer "       # default: "Bearer " for Authorization, "" otherwise
+#     # description: Execute commands on the remote test host via SSH
