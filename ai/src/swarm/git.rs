@@ -12,8 +12,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 /// Filename inside `.git/` where the agent's prepared commit message is saved.
 pub const COMMIT_MSG_FILENAME: &str = "AI_AGENT_COMMIT_MSG";
 
-/// Relative path inside a git repository where `ai swarm` commits each run's `project.yaml`.
-pub const SWARM_PROJECT_REL_PATH: &str = ".swarm/project.yaml";
+/// Relative path inside a git repository where `ai swarm` commits each run's `swarm.yaml`.
+pub const SWARM_PROJECT_REL_PATH: &str = ".swarm/swarm.yaml";
 
 /// Snapshot of git working tree state for the target working directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -420,7 +420,7 @@ pub struct GitRepoInfo {
 
 impl GitRepoInfo {
     /// Returns a copy of this repository metadata with `base_head` / `base_head_short` updated
-    /// (for example after committing `.swarm/project.yaml` onto the target branch).
+    /// (for example after committing `.swarm/swarm.yaml` onto the target branch).
     pub fn with_base_head(&self, base_head: String, base_head_short: String) -> Self {
         let mut next = self.clone();
         next.base_head = base_head;
@@ -1778,13 +1778,13 @@ where
     })
 }
 
-/// Outcome of committing `project.yaml` to `.swarm/project.yaml` on a swarm target branch.
+/// Outcome of committing `swarm.yaml` to `.swarm/swarm.yaml` on a swarm target branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwarmProjectCommitOutcome {
     pub branch: String,
     /// `true` if `branch` did not exist before this call and was created from `repo.base_head`.
     pub branch_created: bool,
-    /// `true` if a new git commit was created; `false` if `.swarm/project.yaml` was already identical.
+    /// `true` if a new git commit was created; `false` if `.swarm/swarm.yaml` was already identical.
     pub committed: bool,
     /// Resulting commit SHA of `branch` (to be used as the base commit for swarm worktrees).
     pub commit_sha: String,
@@ -1794,13 +1794,13 @@ pub struct SwarmProjectCommitOutcome {
     pub previous_head_short: String,
 }
 
-/// Copies `raw_project_yaml` verbatim to `.swarm/project.yaml` and commits it onto `target_branch`
+/// Copies `raw_project_yaml` verbatim to `.swarm/swarm.yaml` and commits it onto `target_branch`
 /// inside an isolated temporary worktree.
 ///
 /// - If `target_branch` does not exist yet, it is created from `repo.base_head`.
 /// - If `target_branch` already exists, the commit is placed on top of `target_branch`'s current tip.
 /// - If `target_branch` is currently checked out in a worktree, that worktree must have no
-///   uncommitted tracked changes (and no untracked `.swarm/project.yaml`), and is fast-forwarded
+///   uncommitted tracked changes (and no untracked `.swarm/swarm.yaml`), and is fast-forwarded
 ///   cleanly once the commit succeeds.
 pub fn commit_swarm_project_yaml(
     repo: &GitRepoInfo,
@@ -1905,7 +1905,7 @@ pub fn commit_swarm_project_yaml(
         .arg(&wt_workdir)
         .args(["add", "-f", "--", SWARM_PROJECT_REL_PATH])
         .output()
-        .context("failed to run 'git add' for .swarm/project.yaml")?;
+        .context("failed to run 'git add' for .swarm/swarm.yaml")?;
     if !add_out.status.success() {
         let stderr = String::from_utf8_lossy(&add_out.stderr);
         bail!(
@@ -1920,7 +1920,7 @@ pub fn commit_swarm_project_yaml(
         .arg(&wt_workdir)
         .args(["diff", "--cached", "--quiet", "--", SWARM_PROJECT_REL_PATH])
         .status()
-        .context("failed to check staged changes for .swarm/project.yaml")?;
+        .context("failed to check staged changes for .swarm/swarm.yaml")?;
 
     let (commit_sha, commit_short, committed) = if diff_status.success() {
         if !existed {
@@ -1956,7 +1956,7 @@ pub fn commit_swarm_project_yaml(
             .env("GIT_COMMITTER_NAME", "ai-swarm")
             .env("GIT_COMMITTER_EMAIL", "swarm@swarm.local")
             .output()
-            .context("failed to commit .swarm/project.yaml")?;
+            .context("failed to commit .swarm/swarm.yaml")?;
         if !commit_out.status.success() {
             let stderr = String::from_utf8_lossy(&commit_out.stderr);
             let stdout = String::from_utf8_lossy(&commit_out.stdout);
@@ -1971,7 +1971,7 @@ pub fn commit_swarm_project_yaml(
         let new_head = run_git_stdout(&wt_workdir, &["rev-parse", "HEAD"])
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty())
-            .context("failed to read new HEAD after committing .swarm/project.yaml")?;
+            .context("failed to read new HEAD after committing .swarm/swarm.yaml")?;
         let new_head_short =
             run_git_stdout(&repo.repo_root, &["rev-parse", "--short", &new_head])
                 .map(|s| s.trim().to_string())
@@ -2035,7 +2035,7 @@ pub fn commit_swarm_project_yaml(
     })
 }
 
-/// A single historical `.swarm/project.yaml` commit read from git history for `ai reswarm`.
+/// A single historical `.swarm/swarm.yaml` commit read from git history for `ai reswarm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwarmProjectHistoryEntry {
     pub commit_sha: String,
@@ -2044,15 +2044,15 @@ pub struct SwarmProjectHistoryEntry {
     pub yaml_content: String,
 }
 
-/// Chronological history of `.swarm/project.yaml` on a git ref, ready to replay via `ai reswarm`.
+/// Chronological history of `.swarm/swarm.yaml` on a git ref, ready to replay via `ai reswarm`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SwarmProjectHistory {
     pub source_ref: String,
     pub source_head: String,
-    /// First parent of the earliest `.swarm/project.yaml` commit, if not a root commit.
+    /// First parent of the earliest `.swarm/swarm.yaml` commit, if not a root commit.
     pub default_base_commit: Option<String>,
     pub default_base_commit_short: Option<String>,
-    /// Chronological list (oldest to newest) of historical `.swarm/project.yaml` snapshots.
+    /// Chronological list (oldest to newest) of historical `.swarm/swarm.yaml` snapshots.
     pub entries: Vec<SwarmProjectHistoryEntry>,
 }
 
@@ -2080,10 +2080,10 @@ pub fn resolve_git_commit(repo_root: &Path, git_ref: &str) -> Result<(String, St
     Ok((full, short))
 }
 
-/// Reads the chronological history of `.swarm/project.yaml` reachable from `source_ref`.
+/// Reads the chronological history of `.swarm/swarm.yaml` reachable from `source_ref`.
 ///
 /// Works cleanly across merge commits, squash merges, and rebase merges, skipping commits
-/// that deleted `.swarm/project.yaml`.
+/// that deleted `.swarm/swarm.yaml`.
 pub fn collect_swarm_project_history(
     repo_root: &Path,
     source_ref: &str,

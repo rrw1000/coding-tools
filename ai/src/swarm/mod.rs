@@ -164,7 +164,7 @@ pub fn render_git_coordination_prompt_section(gc: &SwarmGitContext) -> String {
         ));
         if let Some(target) = &gc.target_branch {
             out.push_str(&format!(
-                "- The project specification for this swarm run is recorded at `.swarm/project.yaml`; do NOT modify or delete `.swarm/project.yaml`.\n\
+                "- The project specification for this swarm run is recorded at `.swarm/swarm.yaml`; do NOT modify or delete `.swarm/swarm.yaml`.\n\
                  - When the swarm finishes, completed branches will be merged into `{target}` automatically; keep committing directly onto `{branch}`.\n"
             ));
         }

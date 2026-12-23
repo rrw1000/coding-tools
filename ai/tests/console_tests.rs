@@ -424,7 +424,7 @@ postComms(agentName, `${{agentName}} working`, () => {{
             "--no-prompt",
             "--log-file",
             log_file.to_str().unwrap(),
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
             "feature/console-color",
         ])
         .output()
@@ -519,7 +519,7 @@ postComms(agentName, `${{agentName}} working`, () => {{
         .env("PATH", &test_path)
         .env("NO_COLOR", "1")
         .env("CLICOLOR_FORCE", "1")
-        .args(["swarm", "--no-prompt", project_file.to_str().unwrap(), "feature/console-nocolor"])
+        .args(["swarm", "--no-prompt", tmp.path().to_str().unwrap(), "feature/console-nocolor"])
         .output()
         .unwrap();
     let no_color_stderr = String::from_utf8_lossy(&no_color_out.stderr);

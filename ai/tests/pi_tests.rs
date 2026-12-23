@@ -784,7 +784,7 @@ fn cli_swarm_and_review_e2e_run_pi_with_project_mcp_passthrough_and_token_report
     })
     .unwrap();
 
-    let project_yaml = repo.join("project.yaml");
+    let project_yaml = repo.join("swarm.yaml");
     fs::write(
         &project_yaml,
         format!(
@@ -1014,7 +1014,7 @@ req.end();
             "--no-prompt",
             "--token-report",
             token_report_file.to_str().unwrap(),
-            project_yaml.to_str().unwrap(),
+            repo.to_str().unwrap(),
             "feature/pi-mcp",
         ])
         .output()
@@ -1050,7 +1050,7 @@ req.end();
             "review",
             "--command",
             "pi",
-            project_yaml.to_str().unwrap(),
+            repo.to_str().unwrap(),
         ])
         .output()
         .unwrap();

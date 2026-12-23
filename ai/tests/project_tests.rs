@@ -43,9 +43,10 @@ fn create_and_load_project_yaml_with_relative_and_tilde_paths() {
     fs::create_dir_all(&home).unwrap();
     fs::create_dir_all(&work_dir).unwrap();
 
-    // 1. Creating a default project file in `my-app/project.yaml` derives name `my-app`
+    // 1. Creating a default project file in `my-app/swarm.yaml` derives name `my-app`
     //    and round-trips through `load_project` with relative paths resolved against `my-app`.
     let default_file = work_dir.join(DEFAULT_PROJECT_FILENAME);
+    assert_eq!(DEFAULT_PROJECT_FILENAME, "swarm.yaml");
     let created = create_project_file(&NewProjectOptions {
         path: default_file.clone(),
         ..NewProjectOptions::default()
@@ -171,19 +172,20 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
 
     let bin = env!("CARGO_BIN_EXE_ai");
 
-    // 1. `ai project new` requires a filename, and `ai project new project.yaml` creates it in `repo`.
-    let missing_file = Command::new(bin)
+    // 1. `ai project new` requires a directory, and `ai project new .` creates `swarm.yaml` in `repo`
+    //    with `name` derived from `demo-repo` (not `swarm`).
+    let missing_dir = Command::new(bin)
         .env("HOME", &home)
         .current_dir(&repo)
         .args(["project", "new"])
         .output()
         .unwrap();
-    assert!(!missing_file.status.success());
+    assert!(!missing_dir.status.success());
 
     let new_out = Command::new(bin)
         .env("HOME", &home)
         .current_dir(&repo)
-        .args(["project", "new", DEFAULT_PROJECT_FILENAME])
+        .args(["project", "new", "."])
         .output()
         .unwrap();
     assert!(
@@ -194,12 +196,41 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     let project_yaml = repo.join(DEFAULT_PROJECT_FILENAME);
     assert!(project_yaml.is_file());
     assert!(String::from_utf8_lossy(&new_out.stdout).contains("Created project configuration"));
+    assert_eq!(load_project(&project_yaml, &home).unwrap().name, "demo-repo");
+
+    // Passing a regular file instead of a directory to `ai project new`, `ai swarm`, or `ai review` fails cleanly.
+    let file_arg_new = Command::new(bin)
+        .env("HOME", &home)
+        .current_dir(&repo)
+        .args(["project", "new", project_yaml.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!file_arg_new.status.success());
+    assert!(String::from_utf8_lossy(&file_arg_new.stderr).contains("not a directory"));
+
+    let file_arg_swarm = Command::new(bin)
+        .env("HOME", &home)
+        .current_dir(tmp.path())
+        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/demo"])
+        .output()
+        .unwrap();
+    assert!(!file_arg_swarm.status.success());
+    assert!(String::from_utf8_lossy(&file_arg_swarm.stderr).contains("not a directory"));
+
+    let file_arg_review = Command::new(bin)
+        .env("HOME", &home)
+        .current_dir(tmp.path())
+        .args(["review", "--dry-run", project_yaml.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(!file_arg_review.status.success());
+    assert!(String::from_utf8_lossy(&file_arg_review.stderr).contains("not a directory"));
 
     // Re-running without `--force` fails cleanly.
     let dup_out = Command::new(bin)
         .env("HOME", &home)
         .current_dir(&repo)
-        .args(["project", "new", DEFAULT_PROJECT_FILENAME])
+        .args(["project", "new", "."])
         .output()
         .unwrap();
     assert!(!dup_out.status.success());
@@ -209,7 +240,7 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     let non_git_swarm = Command::new(bin)
         .env("HOME", &home)
         .current_dir(tmp.path())
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/demo"])
+        .args(["swarm", "--dry-run", repo.to_str().unwrap(), "feature/demo"])
         .output()
         .unwrap();
     assert!(!non_git_swarm.status.success());
@@ -249,7 +280,7 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     let swarm_dry = Command::new(bin)
         .env("HOME", &home)
         .current_dir(tmp.path())
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/demo"])
+        .args(["swarm", "--dry-run", repo.to_str().unwrap(), "feature/demo"])
         .output()
         .unwrap();
     assert!(
@@ -266,7 +297,7 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
         .expect("expected # Worker role 'coder' section after coordinator");
     assert!(comms_section.contains("# Swarm git repo:"));
     assert!(comms_section.contains("target branch: feature/demo"));
-    assert!(comms_section.contains(".swarm/project.yaml on branch 'feature/demo'"));
+    assert!(comms_section.contains(".swarm/swarm.yaml on branch 'feature/demo'"));
     assert!(comms_section.contains("# Swarm limits: max_concurrent=2, max_total=6"));
     assert!(comms_section.contains("--network none"));
     assert!(comms_section.contains(&format!(
@@ -315,12 +346,12 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     )));
     assert!(agents_section.contains(DEFAULT_PROJECT_PROMPT));
 
-    // 3. Running `ai review --dry-run <project.yaml>` prints the comms server and mounts `repo`
+    // 3. Running `ai review --dry-run <dir>` prints the comms server and mounts `repo`
     //    read-only with `/run/isolate-comms` (never mounting `/comms` directly into the reviewer).
     let review_dry = Command::new(bin)
         .env("HOME", &home)
         .current_dir(tmp.path())
-        .args(["review", "--dry-run", project_yaml.to_str().unwrap()])
+        .args(["review", "--dry-run", repo.to_str().unwrap()])
         .output()
         .unwrap();
     assert!(

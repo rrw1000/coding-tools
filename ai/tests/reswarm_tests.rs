@@ -86,7 +86,7 @@ fn commit_swarm_project_yaml_creates_updates_deduplicates_and_guards_checked_out
     let repo = ensure_git_repository(&repo_dir).unwrap();
     let yaml_v1 = "# preserved comment v1\ncwd: .\ncommdir: ./comms\nprompt: build v1\n";
 
-    // 1. Creates a new branch from HEAD and commits verbatim YAML to `.swarm/project.yaml`
+    // 1. Creates a new branch from HEAD and commits verbatim YAML to `.swarm/swarm.yaml`
     //    without touching host working tree on `main`.
     let c1 = commit_swarm_project_yaml(&repo, "feature/pr-1", yaml_v1, None).unwrap();
     assert!(c1.branch_created);
@@ -94,7 +94,7 @@ fn commit_swarm_project_yaml_creates_updates_deduplicates_and_guards_checked_out
     assert_eq!(c1.previous_head, repo.base_head);
     assert_ne!(c1.commit_sha, repo.base_head);
     assert_eq!(
-        git_in(&repo_dir, &["show", "feature/pr-1:.swarm/project.yaml"]),
+        git_in(&repo_dir, &["show", "feature/pr-1:.swarm/swarm.yaml"]),
         yaml_v1
     );
     assert!(!repo_dir.join(SWARM_PROJECT_REL_PATH).exists());
@@ -112,7 +112,7 @@ fn commit_swarm_project_yaml_creates_updates_deduplicates_and_guards_checked_out
     assert!(c2.committed);
     assert_eq!(c2.previous_head, c1.commit_sha);
     assert_eq!(
-        git_in(&repo_dir, &["show", "feature/pr-1:.swarm/project.yaml"]),
+        git_in(&repo_dir, &["show", "feature/pr-1:.swarm/swarm.yaml"]),
         yaml_v2
     );
 
@@ -275,7 +275,9 @@ fn cli_swarm_and_reswarm_e2e_commits_project_yaml_and_replays_in_repo_and_fresh_
     fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
     fs::write(&server_js, ISOLATE_COMMS_SERVER_SCRIPT).unwrap();
 
-    let proj_v1 = tmp.path().join("v1.yaml");
+    let proj_v1_dir = tmp.path().join("proj-v1");
+    fs::create_dir_all(&proj_v1_dir).unwrap();
+    let proj_v1 = proj_v1_dir.join("swarm.yaml");
     let proj_v1_content = format!(
         r#"# Project spec version 1
 cwd: {}
@@ -297,7 +299,9 @@ agents:
     );
     fs::write(&proj_v1, &proj_v1_content).unwrap();
 
-    let proj_v2 = tmp.path().join("v2.yaml");
+    let proj_v2_dir = tmp.path().join("proj-v2");
+    fs::create_dir_all(&proj_v2_dir).unwrap();
+    let proj_v2 = proj_v2_dir.join("swarm.yaml");
     let proj_v2_content = format!(
         r#"# Project spec version 2
 cwd: {}
@@ -378,7 +382,7 @@ if [ "$1" = "run" ]; then
     esac
 
     has_proj="no"
-    [ -f "$workdir/.swarm/project.yaml" ] && has_proj="yes"
+    [ -f "$workdir/.swarm/swarm.yaml" ] && has_proj="yes"
     has_core="no"
     [ -f "$workdir/core.txt" ] && has_core="yes"
     has_ext="no"
@@ -459,12 +463,12 @@ exit 1
     let path_env = format!("{}:{}", fake_bin.display(), existing_path);
     let bin = env!("CARGO_BIN_EXE_ai");
 
-    // 1. Swarm #1 on branch `pr-1`: commits `.swarm/project.yaml` v1 first, then merges `core.txt`.
+    // 1. Swarm #1 on branch `pr-1`: commits `.swarm/swarm.yaml` v1 first, then merges `core.txt`.
     let s1 = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
         .env("TEST_PHASE", "orig1")
-        .args(["swarm", "--no-prompt", proj_v1.to_str().unwrap(), "pr-1"])
+        .args(["swarm", "--no-prompt", proj_v1_dir.to_str().unwrap(), "pr-1"])
         .output()
         .unwrap();
     assert!(
@@ -475,7 +479,7 @@ exit 1
     );
     assert!(String::from_utf8_lossy(&s1.stdout).contains("ready for a PR"));
     assert_eq!(
-        git_in(&repo_dir, &["show", "pr-1:.swarm/project.yaml"]),
+        git_in(&repo_dir, &["show", "pr-1:.swarm/swarm.yaml"]),
         proj_v1_content
     );
     assert_eq!(
@@ -514,12 +518,12 @@ exit 1
         ],
     );
 
-    // 2. Swarm #2 on branch `pr-2`: commits `.swarm/project.yaml` v2 first, then merges `ext.txt`.
+    // 2. Swarm #2 on branch `pr-2`: commits `.swarm/swarm.yaml` v2 first, then merges `ext.txt`.
     let s2 = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
         .env("TEST_PHASE", "orig2")
-        .args(["swarm", "--no-prompt", proj_v2.to_str().unwrap(), "pr-2"])
+        .args(["swarm", "--no-prompt", proj_v2_dir.to_str().unwrap(), "pr-2"])
         .output()
         .unwrap();
     assert!(
@@ -529,7 +533,7 @@ exit 1
         String::from_utf8_lossy(&s2.stderr)
     );
     assert_eq!(
-        git_in(&repo_dir, &["show", "pr-2:.swarm/project.yaml"]),
+        git_in(&repo_dir, &["show", "pr-2:.swarm/swarm.yaml"]),
         proj_v2_content
     );
     assert_eq!(
@@ -570,7 +574,7 @@ exit 1
         String::from_utf8_lossy(&dry.stderr)
     );
     let dry_stdout = String::from_utf8_lossy(&dry.stdout);
-    assert!(dry_stdout.contains("# Historical .swarm/project.yaml steps: 2"));
+    assert!(dry_stdout.contains("# Historical .swarm/swarm.yaml steps: 2"));
     assert!(dry_stdout.contains("STEP_ONE_BUILD_CORE"));
     assert!(dry_stdout.contains("STEP_TWO_BUILD_EXTENSION"));
     assert!(git_in(&repo_dir, &["branch", "--list", "recreated-in-repo"])
@@ -739,12 +743,12 @@ exit 1
     assert!(String::from_utf8_lossy(&non_empty_err.stderr).contains("not empty"));
 
     // 6. Running a second `ai swarm` directly onto an ALREADY EXISTING branch (`pr-1`) commits
-    //    the updated `.swarm/project.yaml` on top of `pr-1` and merges the new work onto it.
+    //    the updated `.swarm/swarm.yaml` on top of `pr-1` and merges the new work onto it.
     let s_existing = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
         .env("TEST_PHASE", "existing-branch")
-        .args(["swarm", "--no-prompt", proj_v2.to_str().unwrap(), "pr-1"])
+        .args(["swarm", "--no-prompt", proj_v2_dir.to_str().unwrap(), "pr-1"])
         .output()
         .unwrap();
     assert!(
@@ -756,7 +760,7 @@ exit 1
     assert!(String::from_utf8_lossy(&s_existing.stdout)
         .contains("=== Swarm Git Merge (target: pr-1, updated) ==="));
     assert_eq!(
-        git_in(&repo_dir, &["show", "pr-1:.swarm/project.yaml"]),
+        git_in(&repo_dir, &["show", "pr-1:.swarm/swarm.yaml"]),
         proj_v2_content
     );
     assert_eq!(
@@ -806,7 +810,7 @@ exit 1
         "core v1 built"
     );
     assert_eq!(
-        git_in(&root_repo, &["show", "recreated-orphan:.swarm/project.yaml"]),
+        git_in(&root_repo, &["show", "recreated-orphan:.swarm/swarm.yaml"]),
         proj_v1_content
     );
 }

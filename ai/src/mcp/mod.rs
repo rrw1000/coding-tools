@@ -137,7 +137,7 @@ process.on('SIGTERM', shutdown);
 process.on('SIGINT', shutdown);
 "#;
 
-/// Single MCP server entry declared under `mcp_servers:` in `project.yaml`.
+/// Single MCP server entry declared under `mcp_servers:` in `swarm.yaml`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct McpServerConfig {
     /// Unique identifier for this MCP server (key in `mcp_config.json`).
@@ -454,7 +454,7 @@ pub fn effective_auth_header_and_prefix(cfg: &McpServerConfig) -> (String, Strin
     (header, prefix)
 }
 
-/// Validates a list of `McpServerConfig` entries from `project.yaml`.
+/// Validates a list of `McpServerConfig` entries from `swarm.yaml`.
 pub fn validate_mcp_servers(servers: &[McpServerConfig], source_label: &str) -> Result<()> {
     let mut seen_names = BTreeSet::new();
     for srv in servers {

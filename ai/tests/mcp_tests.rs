@@ -679,7 +679,7 @@ fn cli_swarm_e2e_forwards_mcp_servers_and_api_key_mechanically_to_coordinator_an
     })
     .unwrap();
 
-    let project_yaml = repo.join("project.yaml");
+    let project_yaml = repo.join("swarm.yaml");
     fs::write(
         &project_yaml,
         format!(
@@ -717,7 +717,7 @@ mcp_servers:
     let missing_out = Command::new(ai_bin)
         .env("HOME", &home)
         .env_remove("MY_SWARM_SSH_KEY")
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/mcp-test"])
+        .args(["swarm", "--dry-run", repo.to_str().unwrap(), "feature/mcp-test"])
         .output()
         .unwrap();
     assert!(!missing_out.status.success());
@@ -732,7 +732,7 @@ mcp_servers:
     let dry_out = Command::new(ai_bin)
         .env("HOME", &home)
         .env("MY_SWARM_SSH_KEY", secret_key)
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/mcp-test"])
+        .args(["swarm", "--dry-run", repo.to_str().unwrap(), "feature/mcp-test"])
         .output()
         .unwrap();
     assert!(
@@ -928,7 +928,7 @@ req.end();
         .env("HOME", &home)
         .env("PATH", &test_path)
         .env("MY_SWARM_SSH_KEY", secret_key)
-        .args(["swarm", "--no-prompt", project_yaml.to_str().unwrap(), "feature/mcp-test"])
+        .args(["swarm", "--no-prompt", repo.to_str().unwrap(), "feature/mcp-test"])
         .output()
         .unwrap();
 

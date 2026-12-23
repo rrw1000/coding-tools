@@ -149,7 +149,7 @@ Notes:
 - Arguments after `<COMMAND>` are passed verbatim to `<COMMAND>` (including `--help` and `--version`).
 - By default (`docker.block_local_network: true`), containers run `/usr/local/sbin/isolate-net-init` inside the container's network namespace to block outbound connections to the host machine and all local/private/link-local/CGNAT/multicast networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`, Docker bridge subnets/gateways, and any public IPs assigned directly to the host) while allowing public internet access and using public DNS (`1.1.1.1`, `8.8.8.8`), then drop all privileges and capabilities via `setpriv` before `exec`ing `<COMMAND>`. If firewall setup fails, container startup fails closed.
 - When running `agy` (via `ai isolate`, `ai agent`, `ai swarm`, or `ai review`), the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config/credentials (`~/.gemini/config`, `~/.gemini/antigravity-cli`, `~/.config/antigravity`, `~/.config/gcloud/application_default_credentials.json`, plus `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `AGY_ADC_AUTH` / `GOOGLE_APPLICATION_CREDENTIALS`) are staged read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly. If the host stores `agy`'s OAuth token in the Linux Secret Service keyring (GNOME Keyring / KWallet) rather than on disk, `ai` automatically extracts it on the host into a temporary `0600` file under `$XDG_RUNTIME_DIR` (cleaned up on exit) and copies it into the container's `~/.gemini/antigravity-cli/` at startup.
-- When running `pi` (the Pi coding agent, `@earendil-works/pi-coding-agent`, via `ai isolate`, `ai agent --command pi`, `ai swarm ... pi`, `ai review --command pi`, or `command: pi` in `project.yaml`), the container receives an ephemeral writable `$HOME` (`tmpfs`), executes the pre-installed `/usr/local/bin/pi` from the `isolate` Docker image (or resolves host `pi` from `PATH` under `--backend bwrap`), copies `~/.pi/agent` (and `$PI_CODING_AGENT_DIR` / `GOOGLE_APPLICATION_CREDENTIALS` if set) read-only at startup without modifying host `$HOME`, and forwards standard provider API key environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.). Any host-configured HTTP MCP servers in `~/.pi/agent/mcp.json` (including `${VAR}` / `$env:VAR` header interpolation and loopback/LAN endpoints) are automatically staged (`0600`) and tunneled over `/run/isolate-mcp` while keeping `docker.block_local_network: true` enforced.
+- When running `pi` (the Pi coding agent, `@earendil-works/pi-coding-agent`, via `ai isolate`, `ai agent --command pi`, `ai swarm ... pi`, `ai review --command pi`, or `command: pi` in `swarm.yaml`), the container receives an ephemeral writable `$HOME` (`tmpfs`), executes the pre-installed `/usr/local/bin/pi` from the `isolate` Docker image (or resolves host `pi` from `PATH` under `--backend bwrap`), copies `~/.pi/agent` (and `$PI_CODING_AGENT_DIR` / `GOOGLE_APPLICATION_CREDENTIALS` if set) read-only at startup without modifying host `$HOME`, and forwards standard provider API key environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.). Any host-configured HTTP MCP servers in `~/.pi/agent/mcp.json` (including `${VAR}` / `$env:VAR` header interpolation and loopback/LAN endpoints) are automatically staged (`0600`) and tunneled over `/run/isolate-mcp` while keeping `docker.block_local_network: true` enforced.
 - **Visual web-app verification inside the container**: The `isolate` image pre-installs Playwright (`playwright` and `@playwright/test` globally with `NODE_PATH=/usr/local/lib/node_modules`), a captive Chromium browser (`PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright`, wrapped for `--cap-drop=ALL --security-opt=no-new-privileges:true` and aliased at `chromium` / `google-chrome` / `chrome` with `CHROME_BIN` and `PUPPETEER_EXECUTABLE_PATH`), `docker.shm_size: 512m`, fonts (`fonts-liberation`, `fonts-dejavu-core`, `fonts-noto-color-emoji`), ImageMagick (`compare`, `identify`), `xvfb-run`, `jq`, and the `/usr/local/bin/webcheck` helper (`webcheck capture`, `webcheck diff`, `webcheck doctor`). Loopback (`127.0.0.1`/`localhost`) inside the container is allowed while host/LAN access remains blocked, so agents can start local dev servers or serve static directories, capture desktop/mobile screenshots, inspect console/network/broken-image/overflow errors, and view screenshots directly.
 - **Android app emulation & observation inside the container**: The `isolate` image pre-installs OpenJDK 17, the Android SDK (`ANDROID_HOME=/usr/local/android-sdk`), `adb`, `emulator`, API 35 platform & build-tools, a Google APIs system image matching the container architecture (`x86_64` or `arm64-v8a`), a pre-baked Pixel AVD template (`isolate_pixel` under `/usr/local/share/android-avd`), and `/usr/local/bin/android-emu` (`start`, `stop`, `install`, `screenshot`, `ui-dump`, `tap`, `swipe`, `text`, `key`, `logcat`, `doctor`). By default (`docker.enable_kvm: true`), if the host user has read/write access to `/dev/kvm`, `ai` automatically passes `--device /dev/kvm:/dev/kvm` and the host `kvm` group into the container for hardware-accelerated emulation; on hosts without `/dev/kvm`, `android-emu` falls back to software emulation (`-no-accel`) automatically.
 - On Ubuntu 24.04+, `bwrap` may fail if `kernel.apparmor_restrict_unprivileged_userns=1` is active; `docker` is the default backend for this reason.
@@ -183,21 +183,21 @@ ai agent --backend bwrap . "Add unit tests"
 
 ## `ai project new`
 
-Creates a default project YAML file defining `name`, `cwd`, `commdir`, `branch` (default: `main`), `prompt`, `limits`, `coordinator`, and an `agents` composition stanza for use with `ai swarm` and `ai review`:
+Creates a default `swarm.yaml` file inside `<DIR>` defining `name`, `cwd`, `commdir`, `branch` (default: `main`), `prompt`, `limits`, `coordinator`, and an `agents` composition stanza for use with `ai swarm` and `ai review`:
 
 ```bash
-ai project new <FILENAME>
-ai project new project.yaml
-ai project new my-project.yaml
-ai project new --cwd /path/to/repo --commdir /tmp/comms --name coder-1 --branch feature/widgets --prompt "Add tests" coder.yaml
-ai project new --force project.yaml
+ai project new <DIR>
+ai project new .
+ai project new /path/to/my-project
+ai project new --cwd /path/to/repo --commdir /tmp/comms --name coder-1 --branch feature/widgets --prompt "Add tests" /path/to/my-project
+ai project new --force .
 ```
 
-Example generated `project.yaml`:
+Example generated `swarm.yaml`:
 
 ```yaml
 # AI project configuration
-# Run with: ai swarm <this-file> <branch>   or   ai review <this-file>
+# Run with: ai swarm <dir> <branch>   or   ai review <dir>
 
 name: my-project
 cwd: .
@@ -238,8 +238,8 @@ agents:
       Review teammate changes for style, logic, and security issues and share feedback via the comms server.
 ```
 
-- Relative `cwd` and `commdir` paths are resolved relative to the directory containing the project YAML file, and `~` is expanded to `$HOME`.
-- `branch`: optional legacy field accepted in `project.yaml` for backwards compatibility; `ai swarm` now always takes `<BRANCH>` as its second positional argument on the command line.
+- Relative `cwd` and `commdir` paths are resolved relative to the directory containing `swarm.yaml`, and `~` is expanded to `$HOME`.
+- `branch`: optional legacy field accepted in `swarm.yaml` for backwards compatibility; `ai swarm` now always takes `<BRANCH>` as its second positional argument on the command line.
 - Optional `limits:` stanza (communicated to the coordinator and enforced programmatically by the host orchestrator independent of the coordinator):
   - `max_concurrent_agents`: maximum number of worker agents allowed to run simultaneously across all roles (defaults to the sum of per-role `count` limits).
   - `max_total_agents`: optional maximum total number of worker agent starts allowed across the entire swarm run.
@@ -248,7 +248,7 @@ agents:
   - `command`: coordinator command (default: `agy`; supported: `agy`, `pi`).
   - `max_iterations`: maximum number of coordinator turns (default: `20`; overridable via `ai swarm --coordinator-max-iterations <N>`).
   - `prompt`: optional extra coordination instructions appended to the coordinator prompt.
-- If `name` is omitted in a hand-written YAML file, it defaults to a sanitized form of the file stem (or parent directory for `project.yaml`).
+- If `name` is omitted in a hand-written `swarm.yaml` file, it defaults to a sanitized form of the containing directory name.
 - Each entry in `agents:` defines a worker role that the coordinator can start and stop within its configured limits:
   - `name`: worker role name (must be unique and not collide with `coordinator.name`).
   - `count` (alias `max_concurrent`): maximum concurrent instances of this role allowed to run at once (default: `1`).
@@ -278,31 +278,31 @@ Runs a coordinator-managed swarm of AI coding agents autonomously inside isolate
 ### Usage
 
 ```bash
-ai swarm <PROJECT> <BRANCH> [COMMAND] [PROMPT...]
-ai swarm project.yaml feature/widgets
-ai swarm project.yaml feature/widgets agy
-ai swarm project.yaml feature/widgets pi
-ai swarm project.yaml feature/widgets agy "Override shared project prompt on the command line"
-ai swarm --name coder-2 solo-project.yaml feature/solo
-ai swarm --max-iterations 5 project.yaml feature/widgets
-ai swarm --coordinator-max-iterations 15 project.yaml feature/widgets
-ai swarm --dry-run project.yaml feature/widgets
-ai swarm --no-prompt project.yaml feature/widgets
-ai swarm --log-file /tmp/swarm.log project.yaml feature/widgets
-ai swarm --token-report /tmp/swarm-tokens.json project.yaml feature/widgets
-ai swarm --backend bwrap project.yaml feature/widgets
+ai swarm <DIR> <BRANCH> [COMMAND] [PROMPT...]
+ai swarm . feature/widgets
+ai swarm /path/to/project feature/widgets agy
+ai swarm . feature/widgets pi
+ai swarm . feature/widgets agy "Override shared project prompt on the command line"
+ai swarm --name coder-2 /path/to/solo-project feature/solo
+ai swarm --max-iterations 5 . feature/widgets
+ai swarm --coordinator-max-iterations 15 . feature/widgets
+ai swarm --dry-run . feature/widgets
+ai swarm --no-prompt . feature/widgets
+ai swarm --log-file /tmp/swarm.log . feature/widgets
+ai swarm --token-report /tmp/swarm-tokens.json . feature/widgets
+ai swarm --backend bwrap . feature/widgets
 ```
 
 ### How it works
 
-1. Loads `cwd`, `commdir`, `prompt` (overridable with trailing `[PROMPT...]`), `limits:`, `coordinator:`, and the `agents:` worker role catalog from `<PROJECT>` (falling back to a single worker role if `agents:` is empty).
+1. Loads `cwd`, `commdir`, `prompt` (overridable with trailing `[PROMPT...]`), `limits:`, `coordinator:`, and the `agents:` worker role catalog from `<DIR>/swarm.yaml` (falling back to a single worker role if `agents:` is empty).
 2. Validates `<BRANCH>` and checks that `cwd` is inside a git repository with at least one commit (exiting with an error otherwise).
-3. **Commits `.swarm/project.yaml` first**: Copies `<PROJECT>` verbatim into `.swarm/project.yaml` and commits it onto `<BRANCH>` inside a temporary worktree before launching any agents (creating `<BRANCH>` from `HEAD` if it does not yet exist, or committing on top of `<BRANCH>` if it already exists). All worker branches and read-only snapshots for the run start from this commit, and `.swarm/project.yaml` history can later be replayed with `ai reswarm`.
+3. **Commits `.swarm/swarm.yaml` first**: Copies `<DIR>/swarm.yaml` verbatim into `.swarm/swarm.yaml` and commits it onto `<BRANCH>` inside a temporary worktree before launching any agents (creating `<BRANCH>` from `HEAD` if it does not yet exist, or committing on top of `<BRANCH>` if it already exists). All worker branches and read-only snapshots for the run start from this commit, and `.swarm/swarm.yaml` history can later be replayed with `ai reswarm`.
 4. Starts a dedicated, network-isolated (`--network none` / `--unshare-net`) communication server container (`/usr/local/sbin/isolate-comms-server`) that mounts `commdir` read-write at `/comms`, progressively persists every announcement and message atomically into `<commdir>/comms.json` (so interrupted runs preserve all communications shared before termination), and listens on a private Unix domain socket (`/run/isolate-comms/comms.sock`).
-5. Launches the **coordinator agent** (`coordinator` by default) inside a read-only isolated container mounted on a clean snapshot of `<BRANCH>` (containing `.swarm/project.yaml`) and connected to the comms server. On each turn, the coordinator is informed of the project goal, available worker roles, live worker statuses/branches, and all project file limits (`max_concurrent_agents`, `max_total_agents`, per-role `count`/`max_concurrent`, per-role `max_total`, `readonly`, and `max_iterations`).
+5. Launches the **coordinator agent** (`coordinator` by default) inside a read-only isolated container mounted on a clean snapshot of `<BRANCH>` (containing `.swarm/swarm.yaml`) and connected to the comms server. On each turn, the coordinator is informed of the project goal, available worker roles, live worker statuses/branches, and all project file limits (`max_concurrent_agents`, `max_total_agents`, per-role `count`/`max_concurrent`, per-role `max_total`, `readonly`, and `max_iterations`).
 6. The coordinator manages worker lifetimes by emitting structured `start` and `stop` actions (plus a `<wait>` mode: `any`, `all`, `step`, or `none`) in `<ai_coordinator_status>`.
 7. **Programmatic limit enforcement**: Before starting any worker, the host orchestrator validates the request independently of the coordinator against all project limits (allowed roles, global & per-role concurrency caps, global & per-role total-start caps, per-role `max_iterations` cap, `readonly` immutability, and unique/non-reserved agent names). Any action that would exceed a limit is rejected and reported back to the coordinator on its next turn.
-8. For each approved `start`, the host dynamically creates an isolated temporary git worktree + branch (`swarm/<run-id>/<agent-name>`) branched from the `.swarm/project.yaml` commit on `<BRANCH>` for writable roles (or mounts the read-only snapshot for `readonly: true` roles) and spawns the worker container concurrently. For each `stop`, the host immediately cancels and terminates the worker's running container (`docker stop` / signal kill), frees its active concurrency slot, and marks it stopped.
+8. For each approved `start`, the host dynamically creates an isolated temporary git worktree + branch (`swarm/<run-id>/<agent-name>`) branched from the `.swarm/swarm.yaml` commit on `<BRANCH>` for writable roles (or mounts the read-only snapshot for `readonly: true` roles) and spawns the worker container concurrently. For each `stop`, the host immediately cancels and terminates the worker's running container (`docker stop` / signal kill), frees its active concurrency slot, and marks it stopped.
 9. Streams a live activity log for the coordinator, workers, merge agents, and comms server to `stderr` (and plain text without ANSI codes to `--log-file <PATH>`), including each agent's assistant output, tool activity, container `stderr`, and per-invocation token usage from `agy --output-format stream-json` or `pi --mode json`. On interactive terminals (or with `CLICOLOR_FORCE=1`; disabled with `NO_COLOR=1`), comms output uses a dedicated reserved colour (bright cyan) and each individual agent is assigned its own distinct non-comms colour.
 10. Stops the communication server cleanly once the coordinator finishes (`<done>true</done>` with no running workers), auto-commits any leftover uncommitted edits in completed writable worktrees onto their branches, and removes temporary worktrees (pruning empty branches with no commits).
 11. Merges all **completed** worker branches with commits into `<BRANCH>` inside a temporary merge worktree (excluding stopped or failed worker branches), ready for you to issue a PR:
@@ -313,7 +313,7 @@ ai swarm --backend bwrap project.yaml feature/widgets
 
 ## `ai reswarm`
 
-Replays the chronological git history of `.swarm/project.yaml` commits (across normal PR merges, squash merges, or rebase merges) to recreate the software from scratch — either onto a new branch in the current repository or into a brand-new standalone repository (`--dest <DIR>`).
+Replays the chronological git history of `.swarm/swarm.yaml` commits (across normal PR merges, squash merges, or rebase merges) to recreate the software from scratch — either onto a new branch in the current repository or into a brand-new standalone repository (`--dest <DIR>`).
 
 ### Usage
 
@@ -328,12 +328,12 @@ ai reswarm --command pi --token-report /tmp/reswarm-tokens.json recreated-pi
 
 ### How it works
 
-1. Reads the chronological history of `.swarm/project.yaml` reachable from `--from` (default: `HEAD`) in `--source` (default: `.`), skipping any deletion commits, and validates every historical project YAML upfront.
-2. Determines the starting base commit: `--base <REF>` if provided, otherwise the first parent of the earliest `.swarm/project.yaml` commit (or an empty initial commit if `.swarm/project.yaml` was added in a root commit).
+1. Reads the chronological history of `.swarm/swarm.yaml` reachable from `--from` (default: `HEAD`) in `--source` (default: `.`), skipping any deletion commits, and validates every historical `swarm.yaml` upfront.
+2. Determines the starting base commit: `--base <REF>` if provided, otherwise the first parent of the earliest `.swarm/swarm.yaml` commit (or an empty initial commit if `.swarm/swarm.yaml` was added in a root commit).
 3. Prepares the target repository:
    - **In-repo mode** (default): creates the new branch `<BRANCH>` at the starting base commit without modifying your current working tree or `HEAD` (refusing if `<BRANCH>` already exists). Each step's read-only coordinator/reviewers and writable workers operate against clean worktrees of `<BRANCH>`, so files on `main` never leak into earlier replay steps.
    - **Standalone mode** (`--dest <DIR>`): initializes a brand-new empty git repository at `<DIR>` on `<BRANCH>`, seeded only with the snapshot tree of the starting base commit (with zero prior git history).
-4. Replays each historical `.swarm/project.yaml` sequentially onto `<BRANCH>` (overriding `cwd` to the target repository and `commdir` to clean per-step comms directories under `--commdir` or a temporary directory): commits `.swarm/project.yaml`, runs the coordinator-managed swarm, and merges all completed worker changes into `<BRANCH>`.
+4. Replays each historical `.swarm/swarm.yaml` sequentially onto `<BRANCH>` (overriding `cwd` to the target repository and `commdir` to clean per-step comms directories under `--commdir` or a temporary directory): commits `.swarm/swarm.yaml`, runs the coordinator-managed swarm, and merges all completed worker changes into `<BRANCH>`.
 5. Emits a combined JSON token usage report across all replayed swarm steps (and optionally saves it to `--token-report <PATH>`).
 
 ## `ai review`
@@ -343,20 +343,20 @@ Invokes the `agy` (default) or `pi` agent inside the same isolated container inf
 ### Usage
 
 ```bash
-ai review <PROJECT> [FOCUS...]
-ai review project.yaml
-ai review --command pi project.yaml
-ai review --name reviewer-1 project.yaml
-ai review --base main project.yaml
-ai review --base HEAD~1 project.yaml "focus on concurrency and error handling"
-ai review --dry-run project.yaml
-ai review --output review.md --log-file review.log project.yaml
-ai review --backend bwrap project.yaml
+ai review <DIR> [FOCUS...]
+ai review .
+ai review --command pi .
+ai review --name reviewer-1 /path/to/project
+ai review --base main .
+ai review --base HEAD~1 . "focus on concurrency and error handling"
+ai review --dry-run .
+ai review --output review.md --log-file review.log .
+ai review --backend bwrap .
 ```
 
 ### How it works
 
-1. Loads `cwd`, `commdir`, `name` (overridable with `--name`), and optional `prompt` (used as default review focus unless overridden by `[FOCUS...]`) from `<PROJECT>`.
+1. Loads `cwd`, `commdir`, `name` (overridable with `--name`), and optional `prompt` (used as default review focus unless overridden by `[FOCUS...]`) from `<DIR>/swarm.yaml`.
 2. Starts the containerized communication server (`commdir` mounted at `/comms` inside the server container only) and mounts `/run/isolate-comms` into the reviewer container while mounting `cwd` read-only (`-v <cwd>:<cwd>:ro` for Docker, `--ro-bind` for `bwrap`).
 3. Automatically detects what to review on the host:
    - With `--base <REF>`: reviews committed and uncommitted changes since `<REF>` (using `git merge-base <REF> HEAD` when available).
@@ -380,7 +380,7 @@ ai-mcp-ssh \
   --api-key-env AI_MCP_SSH_API_KEY
 ```
 
-Then configure it in `project.yaml`:
+Then configure it in `swarm.yaml`:
 
 ```yaml
 mcp_servers:
@@ -390,4 +390,4 @@ mcp_servers:
     description: Execute commands on the remote test host via SSH
 ```
 
-And invoke `ai swarm project.yaml feature/remote-check` with `AI_MCP_SSH_API_KEY` exported in your shell. Both the coordinator and all worker agents receive the authenticated MCP configuration mechanically and can invoke `ssh_exec` without having access to the host SSH private key or general LAN access.
+And invoke `ai swarm . feature/remote-check` with `AI_MCP_SSH_API_KEY` exported in your shell. Both the coordinator and all worker agents receive the authenticated MCP configuration mechanically and can invoke `ssh_exec` without having access to the host SSH private key or general LAN access.

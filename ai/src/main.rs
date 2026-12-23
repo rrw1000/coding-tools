@@ -38,8 +38,9 @@ use ai::mcp::{
     MCP_TUNNEL_BASE_PORT,
 };
 use ai::project::{
-    create_project_file, load_project, load_project_from_str, NewProjectOptions,
-    ResolvedAgentInstance, ResolvedProject, DEFAULT_AGENT_COMMAND,
+    create_project_file, load_project, load_project_from_str, resolve_project_file_for_create,
+    resolve_project_file_in_dir, NewProjectOptions, ResolvedAgentInstance, ResolvedProject,
+    DEFAULT_AGENT_COMMAND,
 };
 use ai::review::{
     build_first_review_invocation, format_review_report, run_review_loop_with_log, ReviewOptions,
@@ -75,13 +76,13 @@ pub enum Commands {
     /// Run a single AI coding agent autonomously inside an isolated container for a directory
     Agent(AgentArgs),
 
-    /// Manage project YAML files (cwd, commdir, agent name, and prompt)
+    /// Manage `swarm.yaml` project files (cwd, commdir, agent name, and prompt)
     Project(ProjectArgs),
 
     /// Run a swarm of one or more autonomous AI coding agents inside isolated containers
     Swarm(SwarmArgs),
 
-    /// Replay historical `.swarm/project.yaml` commits from git history to recreate software
+    /// Replay historical `.swarm/swarm.yaml` commits from git history to recreate software
     Reswarm(ReswarmArgs),
 
     /// Run an AI code review for style, logic, and security issues inside a read-only isolated container
@@ -96,39 +97,39 @@ pub struct ProjectArgs {
 
 #[derive(Debug, Subcommand)]
 pub enum ProjectCommands {
-    /// Create a new default project YAML file
+    /// Create a new default `swarm.yaml` file in a directory
     New(ProjectNewArgs),
 }
 
 #[derive(Debug, Args)]
 pub struct ProjectNewArgs {
-    /// Target working directory to write into the project YAML (default: .)
+    /// Target working directory to write into `swarm.yaml` (default: .)
     #[arg(long, value_name = "DIR")]
     pub cwd: Option<String>,
 
-    /// Shared inter-agent communication directory to write into the project YAML (default: ./comms)
+    /// Shared inter-agent communication directory to write into `swarm.yaml` (default: ./comms)
     #[arg(long, value_name = "DIR")]
     pub commdir: Option<String>,
 
-    /// Agent name to write into the project YAML (default: derived from filename/directory)
+    /// Agent name to write into `swarm.yaml` (default: derived from directory name)
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Target git branch to merge completed swarm work into (default: main)
+    /// Target git branch to write into `swarm.yaml` (default: main)
     #[arg(long, value_name = "BRANCH")]
     pub branch: Option<String>,
 
-    /// Initial prompt text to write into the project YAML
+    /// Initial prompt text to write into `swarm.yaml`
     #[arg(long, value_name = "PROMPT")]
     pub prompt: Option<String>,
 
-    /// Overwrite the project YAML file if it already exists
+    /// Overwrite `swarm.yaml` if it already exists in DIR
     #[arg(short, long)]
     pub force: bool,
 
-    /// Filename to write the project YAML to
-    #[arg(value_name = "FILENAME")]
-    pub path: PathBuf,
+    /// Directory in which to create `swarm.yaml`
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
 }
 
 #[derive(Debug, Args)]
@@ -254,19 +255,19 @@ pub struct SwarmArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Path to project YAML file defining cwd, commdir, prompt, and optional agents composition
-    #[arg(value_name = "PROJECT")]
-    pub project: PathBuf,
+    /// Directory containing `swarm.yaml`
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
 
-    /// Git branch to commit `.swarm/project.yaml` onto and merge completed swarm work into (created from HEAD if it does not exist)
+    /// Git branch to commit `.swarm/swarm.yaml` onto and merge completed swarm work into (created from HEAD if it does not exist)
     #[arg(value_name = "BRANCH")]
     pub branch: String,
 
-    /// Optional agent command override (defaults to per-agent command in project YAML, or 'agy'; supported: 'agy', 'pi')
+    /// Optional agent command override (defaults to per-agent command in `swarm.yaml`, or 'agy'; supported: 'agy', 'pi')
     #[arg(value_name = "COMMAND")]
     pub command: Option<String>,
 
-    /// Optional task prompt overriding the shared prompt defined in the project YAML
+    /// Optional task prompt overriding the shared prompt defined in `swarm.yaml`
     #[arg(value_name = "PROMPT", num_args = 0..)]
     pub prompt: Vec<String>,
 }
@@ -281,19 +282,19 @@ pub struct ReswarmArgs {
     #[arg(long, value_enum)]
     pub backend: Option<BackendKind>,
 
-    /// Print the historical `.swarm/project.yaml` replay plan without modifying git or running containers
+    /// Print the historical `.swarm/swarm.yaml` replay plan without modifying git or running containers
     #[arg(long)]
     pub dry_run: bool,
 
-    /// Source git repository containing `.swarm/project.yaml` history (default: .)
+    /// Source git repository containing `.swarm/swarm.yaml` history (default: .)
     #[arg(long, default_value = ".", value_name = "DIR")]
     pub source: PathBuf,
 
-    /// Git ref/branch in the source repository whose `.swarm/project.yaml` history to replay (default: HEAD)
+    /// Git ref/branch in the source repository whose `.swarm/swarm.yaml` history to replay (default: HEAD)
     #[arg(long, default_value = "HEAD", value_name = "REF")]
     pub from: String,
 
-    /// Git commit/ref to start the recreated branch from (default: parent of the first `.swarm/project.yaml` commit, or an empty initial commit)
+    /// Git commit/ref to start the recreated branch from (default: parent of the first `.swarm/swarm.yaml` commit, or an empty initial commit)
     #[arg(long, value_name = "REF")]
     pub base: Option<String>,
 
@@ -372,11 +373,11 @@ pub struct ReviewArgs {
     #[arg(long, value_name = "COMMAND")]
     pub command: Option<String>,
 
-    /// Path to project YAML file defining cwd, commdir, name, and prompt
-    #[arg(value_name = "PROJECT")]
-    pub project: PathBuf,
+    /// Directory containing `swarm.yaml`
+    #[arg(value_name = "DIR")]
+    pub dir: PathBuf,
 
-    /// Optional review instructions/focus overriding the prompt defined in the project YAML
+    /// Optional review instructions/focus overriding the prompt defined in `swarm.yaml`
     #[arg(value_name = "FOCUS", num_args = 0..)]
     pub focus: Vec<String>,
 }
@@ -528,8 +529,9 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
 fn run_project(args: ProjectArgs) -> Result<()> {
     match args.command {
         ProjectCommands::New(new_args) => {
+            let path = resolve_project_file_for_create(&new_args.dir)?;
             let created = create_project_file(&NewProjectOptions {
-                path: new_args.path,
+                path,
                 name: new_args.name,
                 cwd: new_args.cwd,
                 commdir: new_args.commdir,
@@ -973,8 +975,8 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
         mcp.apply_to_overrides(&mut base_overrides);
     }
 
-    // First action on the target branch: copy project.yaml verbatim to `.swarm/project.yaml`
-    // and commit it on `target_branch` so swarm workers branch from it and `.swarm/project.yaml`
+    // First action on the target branch: copy swarm.yaml verbatim to `.swarm/swarm.yaml`
+    // and commit it on `target_branch` so swarm workers branch from it and `.swarm/swarm.yaml`
     // history can later be replayed with `ai reswarm`.
     let project_commit = commit_swarm_project_yaml(
         &repo,
@@ -1305,10 +1307,11 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     };
 
     let host_ctx = HostContext::from_current_env()?;
-    let raw_project_yaml = fs::read_to_string(&args.project).with_context(|| {
-        format!("failed to read project file '{}'", args.project.display())
+    let project_path = resolve_project_file_in_dir(&args.dir)?;
+    let raw_project_yaml = fs::read_to_string(&project_path).with_context(|| {
+        format!("failed to read project file '{}'", project_path.display())
     })?;
-    let project = load_project_from_str(&raw_project_yaml, &args.project, &host_ctx.home)?;
+    let project = load_project_from_str(&raw_project_yaml, &project_path, &host_ctx.home)?;
     let (config, config_path) = load_or_init_config(args.config.as_deref(), &host_ctx.home)?;
     let usage_tracker = TokenUsageTracker::new();
 
@@ -1399,7 +1402,7 @@ fn run_reswarm(args: ReswarmArgs) -> Result<()> {
             .zip(history.default_base_commit_short.clone()),
     };
 
-    // Parse and validate every historical `.swarm/project.yaml` upfront before mutating git.
+    // Parse and validate every historical `.swarm/swarm.yaml` upfront before mutating git.
     let mut parsed_steps = Vec::with_capacity(history.entries.len());
     for (idx, entry) in history.entries.iter().enumerate() {
         let step_num = idx + 1;
@@ -1748,7 +1751,7 @@ fn complete_swarm_git_outcome(
 
     match merge_result {
         Ok(mut merge_outcome) => {
-            // Reflect the branch creation state and pre-swarm base from before `.swarm/project.yaml`
+            // Reflect the branch creation state and pre-swarm base from before `.swarm/swarm.yaml`
             // was committed so the reported summary and PR diff span the entire swarm run.
             merge_outcome.branch_created = project_commit.branch_created;
             merge_outcome.previous_head = project_commit.previous_head.clone();
@@ -2024,7 +2027,8 @@ fn run_review(args: ReviewArgs) -> Result<()> {
     }
 
     let ctx = HostContext::from_current_env()?;
-    let project = load_project(&args.project, &ctx.home)?;
+    let project_path = resolve_project_file_in_dir(&args.dir)?;
+    let project = load_project(&project_path, &ctx.home)?;
     let review_command = args
         .command
         .as_deref()
@@ -2380,14 +2384,14 @@ mod tests {
     fn parses_project_new_subcommand() {
         assert!(Cli::try_parse_from(["ai", "project", "new"]).is_err());
 
-        let cli = Cli::try_parse_from(["ai", "project", "new", "project.yaml"]).unwrap();
+        let cli = Cli::try_parse_from(["ai", "project", "new", "."]).unwrap();
         let Commands::Project(ProjectArgs {
             command: ProjectCommands::New(new_args),
         }) = cli.command
         else {
             panic!("expected project new subcommand");
         };
-        assert_eq!(new_args.path, PathBuf::from("project.yaml"));
+        assert_eq!(new_args.dir, PathBuf::from("."));
         assert!(new_args.cwd.is_none());
         assert!(new_args.commdir.is_none());
         assert!(new_args.name.is_none());
@@ -2410,7 +2414,7 @@ mod tests {
             "--prompt",
             "build feature X",
             "--force",
-            "my-project.yaml",
+            "/tmp/my-project",
         ])
         .unwrap();
         let Commands::Project(ProjectArgs {
@@ -2419,7 +2423,7 @@ mod tests {
         else {
             panic!("expected project new subcommand");
         };
-        assert_eq!(new_args.path, PathBuf::from("my-project.yaml"));
+        assert_eq!(new_args.dir, PathBuf::from("/tmp/my-project"));
         assert_eq!(new_args.cwd.as_deref(), Some("/tmp/repo"));
         assert_eq!(new_args.commdir.as_deref(), Some("/tmp/comms"));
         assert_eq!(new_args.name.as_deref(), Some("coder-1"));
@@ -2480,12 +2484,12 @@ mod tests {
     }
 
     #[test]
-    fn parses_swarm_project_branch_optional_command_and_optional_prompt() {
-        let cli = Cli::try_parse_from(["ai", "swarm", "project.yaml", "feature/my-pr"]).unwrap();
+    fn parses_swarm_dir_branch_optional_command_and_optional_prompt() {
+        let cli = Cli::try_parse_from(["ai", "swarm", ".", "feature/my-pr"]).unwrap();
         let Commands::Swarm(swarm) = cli.command else {
             panic!("expected swarm subcommand");
         };
-        assert_eq!(swarm.project, PathBuf::from("project.yaml"));
+        assert_eq!(swarm.dir, PathBuf::from("."));
         assert_eq!(swarm.branch, "feature/my-pr");
         assert!(swarm.command.is_none());
         assert!(swarm.prompt.is_empty());
@@ -2496,12 +2500,11 @@ mod tests {
         assert!(!swarm.dry_run);
         assert!(!swarm.no_prompt);
 
-        let cli =
-            Cli::try_parse_from(["ai", "swarm", "project.yaml", "feature/my-pr", "agy"]).unwrap();
+        let cli = Cli::try_parse_from(["ai", "swarm", ".", "feature/my-pr", "agy"]).unwrap();
         let Commands::Swarm(swarm) = cli.command else {
             panic!("expected swarm subcommand");
         };
-        assert_eq!(swarm.project, PathBuf::from("project.yaml"));
+        assert_eq!(swarm.dir, PathBuf::from("."));
         assert_eq!(swarm.branch, "feature/my-pr");
         assert_eq!(swarm.command.as_deref(), Some("agy"));
         assert!(swarm.prompt.is_empty());
@@ -2523,7 +2526,7 @@ mod tests {
             "/tmp/tokens.json",
             "--name",
             "worker_a",
-            "my-proj.yaml",
+            "/tmp/my-proj",
             "feature/swarm-out",
             "agy",
             "fix",
@@ -2542,7 +2545,7 @@ mod tests {
         assert_eq!(swarm.max_iterations, 4);
         assert_eq!(swarm.coordinator_max_iterations, Some(12));
         assert_eq!(swarm.name.as_deref(), Some("worker_a"));
-        assert_eq!(swarm.project, PathBuf::from("my-proj.yaml"));
+        assert_eq!(swarm.dir, PathBuf::from("/tmp/my-proj"));
         assert_eq!(swarm.branch, "feature/swarm-out");
         assert_eq!(swarm.command.as_deref(), Some("agy"));
         assert_eq!(swarm.prompt, vec!["fix", "the", "bug"]);
@@ -2553,7 +2556,7 @@ mod tests {
             "swarm",
             "--ubuntu",
             "24.04",
-            "project.yaml",
+            ".",
             "feat",
             "agy"
         ])
@@ -2561,9 +2564,9 @@ mod tests {
     }
 
     #[test]
-    fn swarm_requires_project_and_branch() {
+    fn swarm_requires_dir_and_branch() {
         assert!(Cli::try_parse_from(["ai", "swarm"]).is_err());
-        assert!(Cli::try_parse_from(["ai", "swarm", "project.yaml"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "swarm", "."]).is_err());
     }
 
     #[test]
@@ -2661,11 +2664,11 @@ mod tests {
 
     #[test]
     fn parses_review_subcommand_with_and_without_focus() {
-        let cli = Cli::try_parse_from(["ai", "review", "project.yaml"]).unwrap();
+        let cli = Cli::try_parse_from(["ai", "review", "."]).unwrap();
         let Commands::Review(rev) = cli.command else {
             panic!("expected review subcommand");
         };
-        assert_eq!(rev.project, PathBuf::from("project.yaml"));
+        assert_eq!(rev.dir, PathBuf::from("."));
         assert!(rev.name.is_none());
         assert!(rev.command.is_none());
         assert!(rev.focus.is_empty());
@@ -2693,7 +2696,7 @@ mod tests {
             "sec_reviewer",
             "--command",
             "pi",
-            "my-proj.yaml",
+            "/tmp/my-proj",
             "check",
             "error",
             "handling",
@@ -2710,7 +2713,7 @@ mod tests {
         assert_eq!(rev.log_file, Some(PathBuf::from("/tmp/review.log")));
         assert_eq!(rev.name.as_deref(), Some("sec_reviewer"));
         assert_eq!(rev.command.as_deref(), Some("pi"));
-        assert_eq!(rev.project, PathBuf::from("my-proj.yaml"));
+        assert_eq!(rev.dir, PathBuf::from("/tmp/my-proj"));
         assert_eq!(rev.focus, vec!["check", "error", "handling"]);
 
         assert!(Cli::try_parse_from(["ai", "review"]).is_err());
