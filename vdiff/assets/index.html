@@ -1,0 +1,206 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>vdiff — Git Diff Viewer</title>
+  <link rel="stylesheet" href="/assets/styles.css">
+</head>
+<body>
+  <div id="app" class="app-shell">
+    <header class="top-header">
+      <div class="header-main">
+        <div class="brand-block">
+          <span class="brand-logo" aria-hidden="true">Δ</span>
+          <div class="brand-meta">
+            <div class="brand-row">
+              <span class="brand-name">vdiff</span>
+              <span id="repo-name" class="repo-name">Loading...</span>
+              <span id="target-kind-badge" class="pill pill-kind">commit</span>
+              <code id="range-badge" class="range-badge">...</code>
+            </div>
+            <div id="commit-subject" class="commit-subject">Loading diff metadata...</div>
+          </div>
+        </div>
+
+        <div class="header-stats">
+          <span id="stat-files" class="stat-pill">0 files</span>
+          <span id="stat-additions" class="stat-pill stat-add">+0</span>
+          <span id="stat-deletions" class="stat-pill stat-del">-0</span>
+          <button id="theme-toggle" class="btn btn-ghost btn-sm" type="button" title="Toggle color theme">Light</button>
+        </div>
+      </div>
+
+      <nav class="nav-tabs" role="tablist" aria-label="Diff views">
+        <button class="nav-tab active" data-view="raw" role="tab" aria-selected="true" type="button">
+          Raw Diff <span id="tab-raw-count" class="tab-badge">0</span>
+        </button>
+        <button class="nav-tab" data-view="dependencies" role="tab" aria-selected="false" type="button">
+          Dependencies <span id="tab-deps-count" class="tab-badge">0</span>
+        </button>
+        <button class="nav-tab" data-view="summary" role="tab" aria-selected="false" type="button">
+          Summary <span id="tab-summary-badge" class="tab-badge">AI</span>
+        </button>
+        <button class="nav-tab" data-view="agent" role="tab" aria-selected="false" type="button">
+          Agent Insights <span id="tab-agent-badge" class="tab-badge">off</span>
+        </button>
+        <button class="nav-tab" data-view="ask" role="tab" aria-selected="false" type="button">
+          Ask a Question
+        </button>
+      </nav>
+    </header>
+
+    <main class="main-content">
+      <!-- 1. Raw Diff View -->
+      <section id="view-raw" class="view-panel active" role="tabpanel">
+        <div class="raw-layout">
+          <aside id="tree-sidebar" class="tree-sidebar" aria-label="Changed files directory tree">
+            <div class="sidebar-header">
+              <span class="sidebar-title">Files &amp; Tree</span>
+              <button id="sidebar-collapse-dirs" class="btn btn-ghost btn-xs" type="button">Fold Dirs</button>
+            </div>
+            <div class="sidebar-search">
+              <input id="sidebar-filter" class="input" type="search" placeholder="Filter file paths..." aria-label="Filter file paths">
+            </div>
+            <div id="dir-filter-banner" class="dir-filter-banner hidden">
+              <span id="dir-filter-label" class="dir-filter-label"></span>
+              <button id="clear-dir-filter" class="btn btn-ghost btn-xs" type="button">Clear</button>
+            </div>
+            <div id="directory-tree" class="directory-tree"></div>
+          </aside>
+
+          <div class="diff-workspace">
+            <div class="diff-toolbar">
+              <div class="toolbar-left">
+                <button id="toggle-sidebar-btn" class="btn btn-secondary btn-sm" type="button">Hide Tree</button>
+                <div class="status-filter-group" id="status-filters" role="group" aria-label="Filter by file status">
+                  <button class="filter-chip active" data-status="all" type="button">All</button>
+                  <button class="filter-chip" data-status="added" type="button">Added</button>
+                  <button class="filter-chip" data-status="modified" type="button">Modified</button>
+                  <button class="filter-chip" data-status="deleted" type="button">Deleted</button>
+                  <button class="filter-chip" data-status="renamed" type="button">Renamed</button>
+                </div>
+              </div>
+              <div class="toolbar-right">
+                <span id="visible-files-count" class="muted-label"></span>
+                <button id="expand-all-btn" class="btn btn-secondary btn-sm" type="button">Expand All</button>
+                <button id="collapse-all-btn" class="btn btn-secondary btn-sm" type="button">Collapse All</button>
+                <div class="segmented-control" role="group" aria-label="Diff display mode">
+                  <button id="mode-unified-btn" class="seg-btn active" type="button">Unified</button>
+                  <button id="mode-split-btn" class="seg-btn" type="button">Split</button>
+                </div>
+              </div>
+            </div>
+
+            <div id="commits-drawer" class="commits-strip hidden"></div>
+            <div id="diff-files-container" class="diff-files-container"></div>
+          </div>
+        </div>
+      </section>
+
+      <!-- 2. Dependencies View -->
+      <section id="view-dependencies" class="view-panel" role="tabpanel">
+        <div class="panel-container">
+          <div class="section-header-row">
+            <div>
+              <h1 class="view-title">Disjoint Dependency Sections</h1>
+              <p class="view-subtitle">Changed files partitioned into independent connected components based on imports, module declarations, and cross-file symbols.</p>
+            </div>
+            <div class="status-filter-group" id="deps-filters" role="group" aria-label="Filter dependency sections">
+              <button class="filter-chip active" data-dep-filter="all" type="button">All Sections</button>
+              <button class="filter-chip" data-dep-filter="coupled" type="button">Coupled Groups</button>
+              <button class="filter-chip" data-dep-filter="standalone" type="button">Standalone</button>
+            </div>
+          </div>
+          <div id="deps-kpi-row" class="kpi-row"></div>
+          <div id="deps-sections-container" class="deps-sections-container"></div>
+        </div>
+      </section>
+
+      <!-- 3. Summary View -->
+      <section id="view-summary" class="view-panel" role="tabpanel">
+        <div class="panel-container">
+          <div class="section-header-row">
+            <div>
+              <h1 class="view-title">Hierarchical LLM Summary</h1>
+              <p class="view-subtitle">Structured breakdown of <strong>Functionality</strong> and <strong>Implementation Strategy</strong> with direct links into file diffs.</p>
+            </div>
+            <div class="toolbar-right">
+              <span id="summary-model-pill" class="pill">model</span>
+              <button id="summary-expand-all" class="btn btn-secondary btn-sm hidden" type="button">Expand All</button>
+              <button id="summary-collapse-all" class="btn btn-secondary btn-sm hidden" type="button">Collapse All</button>
+              <button id="generate-summary-btn" class="btn btn-primary btn-sm" type="button">Generate Summary</button>
+            </div>
+          </div>
+          <div id="summary-content" class="summary-content"></div>
+        </div>
+      </section>
+
+      <!-- 4. Agent Insights View -->
+      <section id="view-agent" class="view-panel" role="tabpanel">
+        <div class="panel-container">
+          <div class="section-header-row">
+            <div>
+              <h1 class="view-title">Coding Agent Insights</h1>
+              <p class="view-subtitle">Automated diff review powered by your configured coding agent (<code>agy</code> or <code>pi</code>).</p>
+            </div>
+            <div class="toolbar-right">
+              <span id="agent-kind-pill" class="pill">none</span>
+              <span id="agent-status-pill" class="pill">idle</span>
+              <button id="run-agent-btn" class="btn btn-primary btn-sm" type="button">Run Agent</button>
+            </div>
+          </div>
+          <div id="agent-severity-filters" class="status-filter-group hidden" role="group" aria-label="Filter insights by severity">
+            <button class="filter-chip active" data-sev="all" type="button">All</button>
+            <button class="filter-chip" data-sev="high" type="button">High</button>
+            <button class="filter-chip" data-sev="medium" type="button">Medium</button>
+            <button class="filter-chip" data-sev="low" type="button">Low</button>
+            <button class="filter-chip" data-sev="info" type="button">Info</button>
+          </div>
+          <div id="agent-content" class="agent-content"></div>
+        </div>
+      </section>
+
+      <!-- 5. Ask a Question View -->
+      <section id="view-ask" class="view-panel" role="tabpanel">
+        <div class="panel-container ask-layout">
+          <div class="section-header-row">
+            <div>
+              <h1 class="view-title">Ask a Question</h1>
+              <p class="view-subtitle">Ask anything about this diff. Answers include clickable links straight to the referenced file changes.</p>
+            </div>
+            <div class="toolbar-right">
+              <label class="select-label" for="ask-focus-file">Focus:</label>
+              <select id="ask-focus-file" class="select-input">
+                <option value="">Entire Diff (All Files)</option>
+              </select>
+              <button id="ask-clear-btn" class="btn btn-secondary btn-sm" type="button">Clear Chat</button>
+            </div>
+          </div>
+
+          <div id="ask-notice" class="notice-banner hidden"></div>
+
+          <div id="ask-suggestions" class="ask-suggestions">
+            <button class="suggestion-chip" type="button">What are the riskiest changes in this diff?</button>
+            <button class="suggestion-chip" type="button">Walk me through the core data flow across the changed files.</button>
+            <button class="suggestion-chip" type="button">Are there any edge cases, bugs, or missing tests?</button>
+            <button class="suggestion-chip" type="button">Summarize how the disjoint dependency sections interact.</button>
+          </div>
+
+          <div id="ask-messages" class="ask-messages" aria-live="polite"></div>
+
+          <form id="ask-form" class="ask-form">
+            <textarea id="ask-input" class="ask-textarea" rows="3" placeholder="Ask a question about this diff... (Enter to send, Shift+Enter for newline)"></textarea>
+            <div class="ask-form-actions">
+              <span id="ask-model-hint" class="muted-label"></span>
+              <button id="ask-submit-btn" class="btn btn-primary" type="submit">Ask</button>
+            </div>
+          </form>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <script src="/assets/app.js"></script>
+</body>
+</html>

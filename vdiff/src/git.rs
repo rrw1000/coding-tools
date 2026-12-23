@@ -1,0 +1,469 @@
+use crate::diff::{parse_unified_diff, DiffStats, FileDiff};
+use crate::tree::{build_directory_tree, TreeNode};
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+/// Git's canonical empty tree object hash, used as the diff base for root commits.
+pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// Classification of how the user-supplied target ref was resolved.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TargetKind {
+    Commit,
+    Branch,
+    Range,
+    ExplicitBase,
+}
+
+/// Summary information for an individual commit in the diff range.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommitInfo {
+    pub sha: String,
+    pub short_sha: String,
+    pub subject: String,
+    pub body: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: String,
+}
+
+/// Resolved target metadata for the diff session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffMetadata {
+    pub repo_name: String,
+    pub repo_root: String,
+    pub target_input: String,
+    pub target_kind: TargetKind,
+    pub base_ref_label: String,
+    pub head_ref_label: String,
+    pub base_sha: String,
+    pub base_short_sha: String,
+    pub head_sha: String,
+    pub head_short_sha: String,
+    pub is_root_commit: bool,
+    pub head_commit: CommitInfo,
+    pub commits: Vec<CommitInfo>,
+}
+
+/// Complete loaded diff snapshot from a git repository.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LoadedDiff {
+    pub metadata: DiffMetadata,
+    pub stats: DiffStats,
+    pub files: Vec<FileDiff>,
+    pub tree: Vec<TreeNode>,
+    pub raw_diff: String,
+}
+
+/// Validate a single git ref token to prevent option injection or malformed input.
+pub fn validate_single_ref(ref_str: &str) -> Result<()> {
+    let trimmed = ref_str.trim();
+    if trimmed.is_empty() {
+        bail!("git ref must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("invalid git ref '{trimmed}': refs must not start with '-'");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid git ref '{trimmed}': refs must not contain whitespace or control characters");
+    }
+    if trimmed.contains("..") {
+        bail!("invalid git ref '{trimmed}': unexpected range operator '..'");
+    }
+    Ok(())
+}
+
+/// Validate a target expression (single ref, `A..B`, or `A...B`).
+pub fn validate_target_expr(target: &str) -> Result<()> {
+    let trimmed = target.trim();
+    if trimmed.is_empty() {
+        bail!("target ref must not be empty");
+    }
+    if trimmed.starts_with('-') {
+        bail!("invalid target '{trimmed}': refs must not start with '-'");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid target '{trimmed}': refs must not contain whitespace or control characters");
+    }
+    if let Some((left, right)) = trimmed.split_once("...") {
+        if !left.is_empty() {
+            validate_single_ref(left)?;
+        }
+        if !right.is_empty() {
+            validate_single_ref(right)?;
+        }
+    } else if let Some((left, right)) = trimmed.split_once("..") {
+        if !left.is_empty() {
+            validate_single_ref(left)?;
+        }
+        if !right.is_empty() {
+            validate_single_ref(right)?;
+        }
+    } else {
+        validate_single_ref(trimmed)?;
+    }
+    Ok(())
+}
+
+/// Resolve repository root, base/head commits, metadata, and structured unified diff.
+pub fn load_diff(repo_path: &Path, target: &str, explicit_base: Option<&str>) -> Result<LoadedDiff> {
+    validate_target_expr(target)?;
+    if let Some(base) = explicit_base {
+        validate_single_ref(base)?;
+        if target.contains("..") {
+            bail!("cannot combine --base with a range target '{target}'");
+        }
+    }
+
+    let repo_root = resolve_repo_root(repo_path)?;
+    let repo_name = repo_root
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "repository".to_string());
+
+    let resolved = resolve_target_range(&repo_root, target.trim(), explicit_base.map(str::trim))?;
+
+    let head_commit = read_commit_info(&repo_root, &resolved.head_sha)?;
+    let commits = if resolved.is_root_commit {
+        vec![head_commit.clone()]
+    } else {
+        read_commit_range(&repo_root, &resolved.base_sha, &resolved.head_sha)?
+    };
+
+    let raw_diff = run_git_lossy(
+        &repo_root,
+        &[
+            "diff",
+            "--unified=3",
+            "--find-renames",
+            "--no-color",
+            "--no-ext-diff",
+            &resolved.base_sha,
+            &resolved.head_sha,
+            "--",
+        ],
+    )
+    .context("failed to generate git diff")?;
+
+    let files = parse_unified_diff(&raw_diff);
+    let stats = DiffStats::from_files(&files);
+    let tree = build_directory_tree(&files);
+
+    let metadata = DiffMetadata {
+        repo_name,
+        repo_root: repo_root.to_string_lossy().into_owned(),
+        target_input: target.trim().to_string(),
+        target_kind: resolved.kind,
+        base_ref_label: resolved.base_label,
+        head_ref_label: resolved.head_label,
+        base_short_sha: short_sha(&resolved.base_sha),
+        base_sha: resolved.base_sha,
+        head_short_sha: short_sha(&resolved.head_sha),
+        head_sha: resolved.head_sha,
+        is_root_commit: resolved.is_root_commit,
+        head_commit,
+        commits,
+    };
+
+    Ok(LoadedDiff {
+        metadata,
+        stats,
+        files,
+        tree,
+        raw_diff,
+    })
+}
+
+/// Best-effort loader for full source files at `head_sha` (used to enrich dependency analysis).
+/// Skips deleted/binary files and files exceeding `max_bytes_per_file`.
+pub fn load_head_sources(
+    repo_root: &Path,
+    head_sha: &str,
+    files: &[FileDiff],
+    max_bytes_per_file: usize,
+) -> HashMap<String, String> {
+    let mut sources = HashMap::new();
+    for file in files {
+        if file.is_binary || file.new_path.is_none() {
+            continue;
+        }
+        let spec = format!("{head_sha}:{}", file.path);
+        if let Ok(output) = Command::new("git")
+            .current_dir(repo_root)
+            .args(["show", &spec])
+            .output()
+        {
+            if output.status.success() && output.stdout.len() <= max_bytes_per_file {
+                if let Ok(text) = String::from_utf8(output.stdout) {
+                    sources.insert(file.path.clone(), text);
+                }
+            }
+        }
+    }
+    sources
+}
+
+struct ResolvedRange {
+    kind: TargetKind,
+    base_sha: String,
+    head_sha: String,
+    base_label: String,
+    head_label: String,
+    is_root_commit: bool,
+}
+
+fn resolve_repo_root(repo_path: &Path) -> Result<PathBuf> {
+    let out = run_git(repo_path, &["rev-parse", "--show-toplevel"])
+        .with_context(|| format!("'{}' is not inside a git repository", repo_path.display()))?;
+    Ok(PathBuf::from(out.trim()))
+}
+
+fn resolve_target_range(
+    repo_root: &Path,
+    target: &str,
+    explicit_base: Option<&str>,
+) -> Result<ResolvedRange> {
+    // 1. Explicit --base
+    if let Some(base) = explicit_base {
+        let base_sha = rev_parse_commit(repo_root, base)?;
+        let head_sha = rev_parse_commit(repo_root, target)?;
+        return Ok(ResolvedRange {
+            kind: TargetKind::ExplicitBase,
+            base_sha,
+            head_sha,
+            base_label: base.to_string(),
+            head_label: target.to_string(),
+            is_root_commit: false,
+        });
+    }
+
+    // 2. Three-dot range: A...B (diff from merge-base(A, B) to B)
+    if let Some((left_raw, right_raw)) = target.split_once("...") {
+        let left = if left_raw.is_empty() { "HEAD" } else { left_raw };
+        let right = if right_raw.is_empty() { "HEAD" } else { right_raw };
+        let left_sha = rev_parse_commit(repo_root, left)?;
+        let right_sha = rev_parse_commit(repo_root, right)?;
+        let base_sha = git_merge_base(repo_root, &left_sha, &right_sha).unwrap_or(left_sha);
+        return Ok(ResolvedRange {
+            kind: TargetKind::Range,
+            base_sha,
+            head_sha: right_sha,
+            base_label: format!("merge-base({left}, {right})"),
+            head_label: right.to_string(),
+            is_root_commit: false,
+        });
+    }
+
+    // 3. Two-dot range: A..B
+    if let Some((left_raw, right_raw)) = target.split_once("..") {
+        let left = if left_raw.is_empty() { "HEAD" } else { left_raw };
+        let right = if right_raw.is_empty() { "HEAD" } else { right_raw };
+        let left_sha = rev_parse_commit(repo_root, left)?;
+        let right_sha = rev_parse_commit(repo_root, right)?;
+        return Ok(ResolvedRange {
+            kind: TargetKind::Range,
+            base_sha: left_sha,
+            head_sha: right_sha,
+            base_label: left.to_string(),
+            head_label: right.to_string(),
+            is_root_commit: false,
+        });
+    }
+
+    // 4. Single ref: resolve to commit first
+    let head_sha = rev_parse_commit(repo_root, target)?;
+
+    // Check if target is a branch name (local or remote)
+    if is_branch_ref(repo_root, target) {
+        if let Some((default_name, default_sha)) = find_default_base_branch(repo_root, target) {
+            if let Some(mb) = git_merge_base(repo_root, &default_sha, &head_sha) {
+                if mb != head_sha {
+                    return Ok(ResolvedRange {
+                        kind: TargetKind::Branch,
+                        base_sha: mb,
+                        head_sha,
+                        base_label: format!("merge-base({default_name}, {target})"),
+                        head_label: target.to_string(),
+                        is_root_commit: false,
+                    });
+                }
+            }
+        }
+        // Fallback when target IS the default branch or has no distinct merge-base: tip commit diff
+        return resolve_single_commit_diff(repo_root, &head_sha, target, TargetKind::Branch);
+    }
+
+    // 5. Commit SHA / tag / HEAD / revspec
+    resolve_single_commit_diff(repo_root, &head_sha, target, TargetKind::Commit)
+}
+
+fn resolve_single_commit_diff(
+    repo_root: &Path,
+    head_sha: &str,
+    head_label: &str,
+    kind: TargetKind,
+) -> Result<ResolvedRange> {
+    let parent_spec = format!("{head_sha}^");
+    match rev_parse_commit(repo_root, &parent_spec) {
+        Ok(parent_sha) => Ok(ResolvedRange {
+            kind,
+            base_sha: parent_sha,
+            head_sha: head_sha.to_string(),
+            base_label: format!("{head_label}^"),
+            head_label: head_label.to_string(),
+            is_root_commit: false,
+        }),
+        Err(_) => Ok(ResolvedRange {
+            kind,
+            base_sha: EMPTY_TREE_SHA.to_string(),
+            head_sha: head_sha.to_string(),
+            base_label: "empty-tree (root commit)".to_string(),
+            head_label: head_label.to_string(),
+            is_root_commit: true,
+        }),
+    }
+}
+
+fn is_branch_ref(repo_root: &Path, name: &str) -> bool {
+    let local = format!("refs/heads/{name}");
+    if run_git(repo_root, &["show-ref", "--verify", "--quiet", &local]).is_ok() {
+        return true;
+    }
+    let remote = format!("refs/remotes/{name}");
+    run_git(repo_root, &["show-ref", "--verify", "--quiet", &remote]).is_ok()
+}
+
+fn find_default_base_branch(repo_root: &Path, target_branch: &str) -> Option<(String, String)> {
+    let mut candidates: Vec<String> = Vec::new();
+
+    // 1. origin/HEAD symbolic ref if configured
+    if let Ok(sym) = run_git(repo_root, &["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"]) {
+        let trimmed = sym.trim();
+        if let Some(short) = trimmed.strip_prefix("refs/remotes/origin/") {
+            candidates.push(short.to_string());
+        }
+        if let Some(short_remote) = trimmed.strip_prefix("refs/remotes/") {
+            candidates.push(short_remote.to_string());
+        }
+    }
+
+    // 2. Standard default branches
+    for name in ["main", "master", "origin/main", "origin/master"] {
+        if !candidates.iter().any(|c| c == name) {
+            candidates.push(name.to_string());
+        }
+    }
+
+    // 3. Current HEAD branch as last resort if distinct from target
+    if let Ok(head_branch) = run_git(repo_root, &["symbolic-ref", "--short", "--quiet", "HEAD"]) {
+        let hb = head_branch.trim();
+        if !hb.is_empty() && !candidates.iter().any(|c| c == hb) {
+            candidates.push(hb.to_string());
+        }
+    }
+
+    for candidate in candidates {
+        if candidate == target_branch
+            || candidate.strip_prefix("origin/") == Some(target_branch)
+            || target_branch.strip_prefix("origin/") == Some(candidate.as_str())
+        {
+            continue;
+        }
+        if let Ok(sha) = rev_parse_commit(repo_root, &candidate) {
+            return Some((candidate, sha));
+        }
+    }
+    None
+}
+
+fn rev_parse_commit(repo_root: &Path, ref_str: &str) -> Result<String> {
+    let spec = format!("{ref_str}^{{commit}}");
+    let out = run_git(repo_root, &["rev-parse", "--verify", &spec])
+        .with_context(|| format!("could not resolve git commit '{ref_str}'"))?;
+    Ok(out.trim().to_string())
+}
+
+fn git_merge_base(repo_root: &Path, a: &str, b: &str) -> Option<String> {
+    run_git(repo_root, &["merge-base", a, b])
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn read_commit_info(repo_root: &Path, sha: &str) -> Result<CommitInfo> {
+    let fmt = "%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%b";
+    let out = run_git_lossy(repo_root, &["show", "-s", &format!("--format={fmt}"), sha])
+        .with_context(|| format!("failed to read commit metadata for '{sha}'"))?;
+    parse_commit_record(&out)
+        .ok_or_else(|| anyhow!("unexpected git show output for commit '{sha}'"))
+}
+
+fn read_commit_range(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<CommitInfo>> {
+    let range = format!("{base_sha}..{head_sha}");
+    let fmt = "%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%b%x1e";
+    let out = run_git_lossy(
+        repo_root,
+        &["log", "--max-count=100", &format!("--format={fmt}"), &range],
+    )?;
+    let mut commits = Vec::new();
+    for rec in out.split('\x1e') {
+        let trimmed = rec.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(info) = parse_commit_record(trimmed) {
+            commits.push(info);
+        }
+    }
+    if commits.is_empty() {
+        if let Ok(head_info) = read_commit_info(repo_root, head_sha) {
+            commits.push(head_info);
+        }
+    }
+    Ok(commits)
+}
+
+fn parse_commit_record(record: &str) -> Option<CommitInfo> {
+    let parts: Vec<&str> = record.split('\x1f').collect();
+    if parts.len() < 6 {
+        return None;
+    }
+    let body = parts
+        .get(6)
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    Some(CommitInfo {
+        sha: parts[0].trim().to_string(),
+        short_sha: parts[1].trim().to_string(),
+        subject: parts[2].trim().to_string(),
+        author_name: parts[3].trim().to_string(),
+        author_email: parts[4].trim().to_string(),
+        timestamp: parts[5].trim().to_string(),
+        body,
+    })
+}
+
+fn short_sha(sha: &str) -> String {
+    sha.chars().take(7).collect()
+}
+
+fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
+    let output = Command::new("git")
+        .current_dir(repo_path)
+        .args(args)
+        .output()
+        .with_context(|| format!("failed to execute git {:?}", args))?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+fn run_git_lossy(repo_path: &Path, args: &[&str]) -> Result<String> {
+    run_git(repo_path, args)
+}
