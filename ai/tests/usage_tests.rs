@@ -87,6 +87,7 @@ fn make_ctx(tmp: &Path) -> (HostContext, PathBuf) {
         path_env: Some(bin_dir.into_os_string()),
         env_vars,
         host_non_private_ips: Vec::new(),
+        kvm_gid: None,
     };
     (ctx, home)
 }

@@ -71,6 +71,7 @@ fn make_ctx(tmp: &Path, is_tty: bool) -> (HostContext, PathBuf, PathBuf) {
         path_env: Some(bin_dir.into_os_string()),
         env_vars,
         host_non_private_ips: Vec::new(),
+        kvm_gid: None,
     };
     (ctx, home, agy_bin)
 }
@@ -239,8 +240,9 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     assert!(prompt.contains("`reviewer-1`"));
     assert!(prompt.contains("comms announce"));
     assert!(prompt.contains(COMMS_SOCKET_CONTAINER_PATH));
-    assert!(prompt.contains("Visual Web Verification Tools"));
+    assert!(prompt.contains("Visual Web & Android Verification Tools"));
     assert!(prompt.contains("webcheck capture"));
+    assert!(prompt.contains("android-emu start"));
     assert!(prompt.contains("check edge cases"));
     assert!(prompt.contains("uncommitted working tree changes"));
     assert!(prompt.contains("+new"));
@@ -525,6 +527,7 @@ fn review_prompt_truncates_oversized_diffs_with_guidance() {
     let prompt = build_review_prompt(&ReviewPromptContext {
         agent_name: "reviewer-1",
         focus: None,
+        mcp_servers: &[],
         iteration: 1,
         max_iterations: 3,
         previous_summary: None,

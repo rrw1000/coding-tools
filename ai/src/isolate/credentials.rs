@@ -32,6 +32,39 @@ pub const AGY_HOME_SEED_PATHS: &[&str] = &[
     ".config/gcloud/application_default_credentials.json",
 ];
 
+/// Host environment variables automatically forwarded to `pi` containers when set.
+pub const PI_CREDENTIAL_ENV_VARS: &[&str] = &[
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_OAUTH_TOKEN",
+    "OPENAI_API_KEY",
+    "GEMINI_API_KEY",
+    "GOOGLE_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "MISTRAL_API_KEY",
+    "XAI_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "CEREBRAS_API_KEY",
+    "AZURE_OPENAI_API_KEY",
+    "AZURE_OPENAI_ENDPOINT",
+    "AWS_ACCESS_KEY_ID",
+    "AWS_SECRET_ACCESS_KEY",
+    "AWS_SESSION_TOKEN",
+    "AWS_REGION",
+    "AWS_DEFAULT_REGION",
+    "AWS_PROFILE",
+    "GOOGLE_CLOUD_PROJECT",
+    "GOOGLE_CLOUD_LOCATION",
+    "GOOGLE_APPLICATION_CREDENTIALS",
+    "PI_CODING_AGENT_DIR",
+];
+
+/// Relative paths under `$HOME` containing `pi` config, auth, and file-backed credentials.
+pub const PI_HOME_SEED_PATHS: &[&str] = &[
+    ".pi/agent",
+    ".config/gcloud/application_default_credentials.json",
+];
+
 /// An explicit host-to-container startup-copy seed (staged read-only from `source`, then copied
 /// to `target` inside the container's writable tmpfs `$HOME`).
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -68,6 +68,7 @@ fn make_ctx(tmp: &Path) -> HostContext {
         path_env: None,
         env_vars,
         host_non_private_ips: Vec::new(),
+        kvm_gid: None,
     }
 }
 

@@ -5,11 +5,12 @@ use crate::swarm::git::{
     conflicted_files, is_git_ancestor, is_merge_in_progress, MergeConflictContext,
     MergeResolutionResult, SwarmGitContext, SwarmGitPlan, WorktreeInspector, WorktreeSnapshot,
 };
-use crate::isolate::config::{Config, WorkdirAccess};
+use crate::isolate::config::{Config, ToolName, WorkdirAccess};
 use crate::isolate::runner::{
     build_invocation, CancelToken, ExtraMount, HostContext, Invocation, InvocationOverrides,
     RunOutput, COMMS_SOCKET_CONTAINER_PATH,
 };
+use crate::mcp::{render_mcp_prompt_section, McpServerPromptInfo};
 use crate::project::ResolvedAgentInstance;
 use crate::usage::{AgyStreamParser, InvocationOutcomeStatus, TokenUsage, TokenUsageTracker};
 use anyhow::{bail, Result};
@@ -26,18 +27,18 @@ const MAX_CONTEXT_SECTION_BYTES: usize = 4096;
 const STATUS_OPEN_TAG: &str = "<ai_agent_status>";
 const STATUS_CLOSE_TAG: &str = "</ai_agent_status>";
 
-/// Validates that `cmd_name` is supported by `ai agent` and `ai swarm`.
+/// Validates that `cmd_name` is supported by `ai agent`, `ai swarm`, and `ai review`.
 ///
-/// Currently only `agy` is supported; `bash` and other commands are rejected explicitly.
+/// Currently `agy` and `pi` are supported; `bash` and other commands are rejected explicitly.
 pub fn validate_agent_command(cmd_name: &str) -> Result<()> {
-    match cmd_name {
-        "agy" => Ok(()),
-        "bash" => bail!(
-            "command 'bash' is not supported by 'ai agent' or 'ai swarm' (only 'agy' is currently supported)"
+    match ToolName::from_command(cmd_name) {
+        ToolName::Agy | ToolName::Pi => Ok(()),
+        ToolName::Other if cmd_name == "bash" => bail!(
+            "command 'bash' is not supported by 'ai agent', 'ai swarm', or 'ai review' (supported: 'agy', 'pi')"
         ),
-        other => bail!(
-            "unsupported agent command '{}': only 'agy' is currently supported",
-            other
+        ToolName::Other => bail!(
+            "unsupported agent command '{}': supported commands are 'agy' and 'pi'",
+            cmd_name
         ),
     }
 }
@@ -106,16 +107,21 @@ pub fn render_comms_prompt_section(agent_name: &str, teammates: &[String]) -> St
     out
 }
 
-/// Renders the shared prompt section explaining the captive Chromium, Playwright, and visual
-/// web-application verification tools pre-installed inside the `isolate` container.
+/// Renders the shared prompt section explaining the captive Chromium, Playwright, Android
+/// emulator, and visual/UI verification tools pre-installed inside the `isolate` container.
 pub fn render_visual_verification_prompt_section() -> &'static str {
-    "## Visual Web Verification Tools\n\
-     When modifying or reviewing a web application, you can verify rendered UI visually inside this container (loopback `127.0.0.1`/`localhost` is allowed):\n\
-     - Captive Chromium (`chromium` / `google-chrome`, `CHROME_BIN=/usr/local/bin/chromium`) and Playwright (`playwright`, `@playwright/test`, `NODE_PATH=/usr/local/lib/node_modules`, `PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright`) are pre-installed and configured to run headless without extra sandbox flags.\n\
-     - Use `webcheck` to capture screenshots and inspect console/page/network errors, broken images, and horizontal overflow:\n\
+    "## Visual Web & Android Verification Tools\n\
+     When modifying or reviewing a web or Android application, you can verify rendered UI and runtime behavior inside this container (loopback `127.0.0.1`/`localhost` is allowed):\n\
+     - **Web apps**: Captive Chromium (`chromium` / `google-chrome`, `CHROME_BIN=/usr/local/bin/chromium`) and Playwright (`playwright`, `@playwright/test`, `NODE_PATH=/usr/local/lib/node_modules`, `PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright`) are pre-installed and configured to run headless without extra sandbox flags.\n\
        - `webcheck capture --serve-dir ./dist / --viewport 1280x800 --viewport 390x844 --out /tmp/preview.png --fail-on-error`\n\
        - `webcheck capture --serve \"npm run dev -- --host 127.0.0.1 --port 4173\" http://127.0.0.1:4173 --out /tmp/app.png --fail-on-error`\n\
        - `webcheck diff /tmp/before.png /tmp/after.png --out /tmp/diff.png` (uses ImageMagick `compare` / `identify`)\n\
+     - **Android apps**: OpenJDK 17, Android SDK (`ANDROID_HOME=/usr/local/android-sdk`, API 35 platform & build-tools, `adb`, `emulator`), and a pre-baked Pixel AVD (`isolate_pixel`) are pre-installed and managed via `android-emu` (uses `/dev/kvm` automatically when available, with software fallback otherwise):\n\
+       - `android-emu start` (boots headless emulator and disables animations) and `android-emu stop` when finished\n\
+       - `android-emu install <app.apk> --launch <package-or-pkg/activity>`\n\
+       - `android-emu screenshot --out /tmp/android.png` and `android-emu ui-dump` (UI hierarchy XML)\n\
+       - `android-emu tap <x> <y>`, `android-emu text <str>`, `android-emu key <keycode>`, `android-emu swipe <x1> <y1> <x2> <y2>`\n\
+       - `android-emu logcat --package <pkg> --lines 200` (inspect app logs/crashes) or `./gradlew connectedDebugAndroidTest`\n\
      - Visually inspect captured PNG screenshots directly using your file/image viewing tool, and save temporary screenshots under `/tmp` so they do not pollute the repository working tree.\n\n"
 }
 
@@ -180,17 +186,30 @@ pub fn render_git_coordination_prompt_section(gc: &SwarmGitContext) -> String {
 
 /// Builds the command-specific non-interactive CLI arguments for an agent iteration.
 ///
-/// Uses `--output-format stream-json` for `agy` so each invocation streams progress and emits
-/// structured token usage metrics.
+/// - For `agy`, uses `--dangerously-skip-permissions --output-format stream-json --print <prompt>`.
+/// - For `pi`, uses `--mode json --no-session --print <prompt>`.
 pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<String>> {
     validate_agent_command(cmd_name)?;
-    Ok(vec![
-        "--dangerously-skip-permissions".to_string(),
-        "--output-format".to_string(),
-        "stream-json".to_string(),
-        "--print".to_string(),
-        prompt.to_string(),
-    ])
+    match ToolName::from_command(cmd_name) {
+        ToolName::Agy => Ok(vec![
+            "--dangerously-skip-permissions".to_string(),
+            "--output-format".to_string(),
+            "stream-json".to_string(),
+            "--print".to_string(),
+            prompt.to_string(),
+        ]),
+        ToolName::Pi => Ok(vec![
+            "--mode".to_string(),
+            "json".to_string(),
+            "--no-session".to_string(),
+            "--print".to_string(),
+            prompt.to_string(),
+        ]),
+        ToolName::Other => bail!(
+            "unsupported agent command '{}': supported commands are 'agy' and 'pi'",
+            cmd_name
+        ),
+    }
 }
 
 /// Configuration for an autonomous `ai agent` or `ai swarm` run.
@@ -439,6 +458,7 @@ pub struct IterationPromptContext<'a> {
     pub comms_enabled: bool,
     pub teammates: &'a [String],
     pub git_coord: Option<&'a SwarmGitContext>,
+    pub mcp_servers: &'a [McpServerPromptInfo],
     pub user_prompt: &'a str,
     pub iteration: usize,
     pub max_iterations: usize,
@@ -480,6 +500,10 @@ pub fn build_iteration_prompt(pctx: &IterationPromptContext<'_>) -> String {
 
     if let Some(gc) = pctx.git_coord {
         out.push_str(&render_git_coordination_prompt_section(gc));
+    }
+
+    if !pctx.mcp_servers.is_empty() {
+        out.push_str(&render_mcp_prompt_section(pctx.mcp_servers));
     }
 
     out.push_str(render_visual_verification_prompt_section());
@@ -719,6 +743,7 @@ pub fn build_first_invocation(
         comms_enabled: opts.comms_socket_dir.is_some(),
         teammates: &opts.teammates,
         git_coord: opts.git_coord.as_ref(),
+        mcp_servers: &opts.overrides.mcp_servers,
         user_prompt: &opts.prompt,
         iteration: 1,
         max_iterations: opts.max_iterations,
@@ -917,6 +942,7 @@ where
             comms_enabled,
             teammates: &opts.teammates,
             git_coord: opts.git_coord.as_ref(),
+            mcp_servers: &opts.overrides.mcp_servers,
             user_prompt: &opts.prompt,
             iteration,
             max_iterations: opts.max_iterations,

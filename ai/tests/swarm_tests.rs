@@ -109,6 +109,7 @@ fn make_ctx(tmp: &Path, is_tty: bool) -> (HostContext, PathBuf, PathBuf) {
         path_env: Some(bin_dir.into_os_string()),
         env_vars,
         host_non_private_ips: Vec::new(),
+        kvm_gid: None,
     };
     (ctx, home, agy_bin)
 }
@@ -290,8 +291,9 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     assert!(rendered_prompt.contains("comms announce"));
     assert!(rendered_prompt.contains("comms send"));
     assert!(rendered_prompt.contains(COMMS_SOCKET_CONTAINER_PATH));
-    assert!(rendered_prompt.contains("Visual Web Verification Tools"));
+    assert!(rendered_prompt.contains("Visual Web & Android Verification Tools"));
     assert!(rendered_prompt.contains("webcheck capture"));
+    assert!(rendered_prompt.contains("android-emu start"));
     assert!(rendered_prompt.contains("<ai_agent_status>"));
 
     let expected_args = build_agent_command_args("agy", rendered_prompt).unwrap();

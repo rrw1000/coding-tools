@@ -1,15 +1,20 @@
 use crate::isolate::config::{
     expand_env_template, expand_tilde, resolve_host_binary, BackendKind, CommandConfig, Config,
-    WorkdirAccess,
+    ToolName, WorkdirAccess,
 };
-use crate::isolate::credentials::{SeedCopy, AGY_CREDENTIAL_ENV_VARS, AGY_HOME_SEED_PATHS};
+use crate::isolate::credentials::{
+    SeedCopy, AGY_CREDENTIAL_ENV_VARS, AGY_HOME_SEED_PATHS, PI_CREDENTIAL_ENV_VARS,
+    PI_HOME_SEED_PATHS,
+};
 use crate::isolate::image::ISOLATE_NET_INIT_PATH;
+use crate::mcp::{McpServerPromptInfo, McpTunnelSpec, MCP_TUNNEL_SCRIPT_CONTAINER_PATH};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::{BufRead, BufReader, IsTerminal};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -39,6 +44,9 @@ pub struct HostContext {
     /// Non-loopback host interface IPs that fall outside the statically blocked private/local
     /// CIDR ranges (e.g. a public IP assigned directly to a host NIC).
     pub host_non_private_ips: Vec<IpAddr>,
+    /// Group ID of `/dev/kvm` on the host when `/dev/kvm` exists and is read/write accessible to
+    /// the current user (used to enable hardware-accelerated Android emulation inside Docker).
+    pub kvm_gid: Option<u32>,
 }
 
 impl HostContext {
@@ -57,6 +65,7 @@ impl HostContext {
         let is_tty = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
         let path_env = std::env::var_os("PATH");
         let host_non_private_ips = detect_host_non_private_ips();
+        let kvm_gid = detect_host_kvm_gid();
 
         Ok(Self {
             uid,
@@ -67,6 +76,7 @@ impl HostContext {
             path_env,
             env_vars,
             host_non_private_ips,
+            kvm_gid,
         })
     }
 
@@ -157,6 +167,17 @@ pub fn detect_host_non_private_ips() -> Vec<IpAddr> {
     unsafe { libc::freeifaddrs(ifap) };
 
     ips.into_iter().collect()
+}
+
+/// Returns the GID of `/dev/kvm` when `/dev/kvm` exists and is read/write accessible to the
+/// current host user, or `None` otherwise.
+pub fn detect_host_kvm_gid() -> Option<u32> {
+    // SAFETY: `access` with a NUL-terminated static path string is safe.
+    let accessible = unsafe { libc::access(c"/dev/kvm".as_ptr(), libc::R_OK | libc::W_OK) } == 0;
+    if !accessible {
+        return None;
+    }
+    fs::metadata("/dev/kvm").ok().map(|m| m.gid())
 }
 
 /// Validates and canonicalizes the target working directory exposed inside the container.
@@ -588,6 +609,11 @@ pub struct InvocationOverrides {
     pub extra_mounts: Vec<ExtraMount>,
     pub extra_copies: Vec<SeedCopy>,
     pub extra_env: BTreeMap<String, String>,
+    /// Optional container-side loopback TCP-to-Unix-socket tunnels started before exec'ing the
+    /// container command so isolated containers can reach host-local or private MCP servers.
+    pub mcp_tunnels: Vec<McpTunnelSpec>,
+    /// Non-secret metadata for configured MCP servers surfaced in agent prompts.
+    pub mcp_servers: Vec<McpServerPromptInfo>,
 }
 
 /// Resolved Docker target settings for pre-flight image validation.
@@ -595,6 +621,7 @@ pub struct InvocationOverrides {
 pub struct DockerTarget {
     pub image: String,
     pub block_local_network: bool,
+    pub require_pi: bool,
 }
 
 /// Returns the effective Docker image and network-isolation setting for `cmd_name`,
@@ -634,9 +661,14 @@ pub fn resolve_docker_target(
     }
     let block_local_network =
         docker_cfg.block_local_network && docker_cfg.network.as_deref() != Some("none");
+    let tool = ToolName::from_command(cmd_name);
+    let mount_host_bin = cmd_cfg
+        .mount_host_bin
+        .unwrap_or_else(|| tool.default_mount_host_bin());
     Ok(Some(DockerTarget {
         image: docker_cfg.image,
         block_local_network,
+        require_pi: tool == ToolName::Pi && !mount_host_bin,
     }))
 }
 
@@ -673,8 +705,10 @@ pub fn build_invocation(
         }
     })?;
 
-    let is_agy = cmd_name == "agy";
-    let writable_home = cmd_cfg.writable_home.unwrap_or(is_agy);
+    let tool = ToolName::from_command(cmd_name);
+    let writable_home = cmd_cfg
+        .writable_home
+        .unwrap_or_else(|| tool.default_writable_home());
     let workdir_access = overrides.workdir_access.unwrap_or(cmd_cfg.workdir_access);
     let canonical_home = fs::canonicalize(&ctx.home).unwrap_or_else(|_| ctx.home.clone());
     if writable_home
@@ -692,18 +726,28 @@ pub fn build_invocation(
         .backend
         .or(cmd_cfg.backend)
         .unwrap_or(config.backend);
-    let host_bin = resolve_host_binary(&cmd_cfg.bin, &ctx.home, ctx.path_env.as_deref())?;
+    let mount_host_bin = cmd_cfg
+        .mount_host_bin
+        .unwrap_or_else(|| tool.default_mount_host_bin());
+    let host_bin = match backend {
+        BackendKind::Docker if !mount_host_bin => None,
+        _ => Some(resolve_host_binary(
+            &cmd_cfg.bin,
+            &ctx.home,
+            ctx.path_env.as_deref(),
+        )?),
+    };
     let container_bin = cmd_cfg.container_bin.clone().unwrap_or_else(|| match backend {
         BackendKind::Docker => format!("/usr/local/bin/{}", cmd_name),
         BackendKind::Bwrap => format!("/run/isolate-bin/{}", cmd_name),
     });
 
-    let mut env_map = resolve_env(is_agy, cmd_cfg, ctx);
+    let mut env_map = resolve_env(tool, cmd_cfg, ctx);
     for (k, v) in &overrides.extra_env {
         env_map.insert(k.clone(), v.clone());
     }
     let (mounts, copies, create_dirs) = resolve_mounts(
-        is_agy,
+        tool,
         cmd_cfg,
         ctx,
         &canonical_home,
@@ -724,10 +768,11 @@ pub fn build_invocation(
             overrides.docker_container_name.as_deref(),
             workdir_access,
             writable_home,
-            &host_bin,
+            host_bin.as_deref(),
             &container_bin,
             &mounts,
             &copies,
+            &overrides.mcp_tunnels,
             create_dirs,
             &env_map,
             &command_args,
@@ -736,11 +781,15 @@ pub fn build_invocation(
         BackendKind::Bwrap => build_bwrap_invocation(
             config,
             cmd_cfg,
+            tool,
             workdir_access,
-            &host_bin,
+            host_bin
+                .as_deref()
+                .expect("bwrap always resolves host binary"),
             &container_bin,
             &mounts,
             &copies,
+            &overrides.mcp_tunnels,
             create_dirs,
             &env_map,
             &command_args,
@@ -761,7 +810,7 @@ fn path_is_within(path: &Path, base: &Path, canonical_base: &Path) -> bool {
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_mounts(
-    is_agy: bool,
+    tool: ToolName,
     cmd_cfg: &CommandConfig,
     ctx: &HostContext,
     canonical_home: &Path,
@@ -784,9 +833,9 @@ fn resolve_mounts(
             .unwrap_or_else(|| target_raw.to_string());
         let tgt_path = expand_tilde(&expanded_tgt, &ctx.home);
 
-        // For `agy`, never bind-mount host $HOME paths read-write directly; copy them at startup.
+        // For agent commands (`agy`, `pi`), never bind-mount host $HOME paths read-write directly; copy them at startup.
         let force_copy =
-            is_agy && !m.readonly && path_is_within(&src_path, &ctx.home, canonical_home);
+            tool.is_agent() && !m.readonly && path_is_within(&src_path, &ctx.home, canonical_home);
         if m.copy || force_copy {
             if src_path.exists() {
                 let final_src = fs::canonicalize(&src_path).unwrap_or(src_path);
@@ -831,8 +880,13 @@ fn resolve_mounts(
         });
     }
 
-    if is_agy {
-        for rel in AGY_HOME_SEED_PATHS {
+    if tool.is_agent() {
+        let seed_paths: &[&str] = match tool {
+            ToolName::Agy => AGY_HOME_SEED_PATHS,
+            ToolName::Pi => PI_HOME_SEED_PATHS,
+            ToolName::Other => &[],
+        };
+        for rel in seed_paths {
             let candidate = ctx.home.join(rel);
             let already_configured = copies.iter().any(|c| c.target == candidate)
                 || resolved.iter().any(|m| m.target == candidate);
@@ -848,6 +902,42 @@ fn resolve_mounts(
                     is_dir,
                     restrict_mode: !is_dir && rel.ends_with(".json"),
                 });
+            }
+        }
+
+        // For `pi`, if `PI_CODING_AGENT_DIR` points to an existing host directory, stage it into
+        // the container (copied into tmpfs `$HOME` if under `$HOME`, or mounted read-only otherwise).
+        if tool == ToolName::Pi {
+            if let Some(pi_dir_raw) = env_map.get("PI_CODING_AGENT_DIR") {
+                let trimmed = pi_dir_raw.trim();
+                if !trimmed.is_empty() {
+                    let pi_dir = expand_tilde(trimmed, &ctx.home);
+                    if pi_dir.is_dir() {
+                        let already_configured = copies.iter().any(|c| c.target == pi_dir)
+                            || resolved.iter().any(|m| m.target == pi_dir);
+                        if !already_configured {
+                            let final_src =
+                                fs::canonicalize(&pi_dir).unwrap_or_else(|_| pi_dir.clone());
+                            if path_is_within(&pi_dir, &ctx.home, canonical_home) {
+                                let staging =
+                                    PathBuf::from(format!("/run/isolate-seed/{}", copies.len()));
+                                copies.push(ResolvedCopy {
+                                    source: final_src,
+                                    staging,
+                                    target: pi_dir,
+                                    is_dir: true,
+                                    restrict_mode: false,
+                                });
+                            } else {
+                                resolved.push(ResolvedMount {
+                                    source: final_src,
+                                    target: pi_dir,
+                                    readonly: true,
+                                });
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -944,7 +1034,7 @@ fn resolve_mounts(
     Ok((resolved, copies, create_dirs))
 }
 
-fn build_startup_copy_script(copies: &[ResolvedCopy]) -> String {
+fn build_startup_script(copies: &[ResolvedCopy], mcp_tunnels: &[McpTunnelSpec]) -> String {
     let mut steps = vec!["set -e".to_string()];
     for c in copies {
         let staging_str = c.staging.to_string_lossy();
@@ -971,6 +1061,34 @@ fn build_startup_copy_script(copies: &[ResolvedCopy]) -> String {
             }
         }
     }
+    if !mcp_tunnels.is_empty() {
+        let script_esc = shell_escape(MCP_TUNNEL_SCRIPT_CONTAINER_PATH);
+        let ready_esc = shell_escape("/tmp/.isolate-mcp-ready");
+        let err_esc = shell_escape("/tmp/.isolate-mcp-tunnel.err");
+        let spec_args: Vec<String> = mcp_tunnels
+            .iter()
+            .map(|t| shell_escape(&format!("{}:{}", t.local_port, t.socket_path.display())))
+            .collect();
+        steps.push(format!(
+            "rm -f {ready_esc} {err_esc}; \
+             node {script_esc} {ready_esc} {} </dev/null >/dev/null 2>{err_esc} & \
+             _mcp_pid=$!; _mcp_i=0; \
+             while [ ! -f {ready_esc} ]; do \
+               if ! kill -0 \"$_mcp_pid\" 2>/dev/null; then \
+                 cat {err_esc} >&2 || true; \
+                 echo 'isolate-mcp-tunnel: failed to start' >&2; \
+                 exit 1; \
+               fi; \
+               _mcp_i=$((_mcp_i + 1)); \
+               if [ \"$_mcp_i\" -ge 200 ]; then \
+                 echo 'isolate-mcp-tunnel: timed out waiting for tunnel' >&2; \
+                 exit 1; \
+               fi; \
+               sleep 0.05; \
+             done",
+            spec_args.join(" ")
+        ));
+    }
     steps.push("exec \"$@\"".to_string());
     steps.join("; ")
 }
@@ -979,35 +1097,43 @@ fn push_container_command(
     args: &mut Vec<String>,
     container_bin: &str,
     copies: &[ResolvedCopy],
+    mcp_tunnels: &[McpTunnelSpec],
     command_args: &[String],
 ) {
-    if copies.is_empty() {
+    if copies.is_empty() && mcp_tunnels.is_empty() {
         args.push(container_bin.to_string());
         args.extend(command_args.iter().cloned());
     } else {
         args.push("/bin/sh".to_string());
         args.push("-c".to_string());
-        args.push(build_startup_copy_script(copies));
+        args.push(build_startup_script(copies, mcp_tunnels));
         args.push("isolate-init".to_string());
         args.push(container_bin.to_string());
         args.extend(command_args.iter().cloned());
     }
 }
 
-fn resolve_env(is_agy: bool, cmd_cfg: &CommandConfig, ctx: &HostContext) -> BTreeMap<String, String> {
+fn resolve_env(
+    tool: ToolName,
+    cmd_cfg: &CommandConfig,
+    ctx: &HostContext,
+) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for key in &cmd_cfg.passthrough_env {
         if let Some(val) = ctx.env_vars.get(key) {
             out.insert(key.clone(), val.clone());
         }
     }
-    if is_agy {
-        for key in AGY_CREDENTIAL_ENV_VARS {
-            if !out.contains_key(*key) {
-                if let Some(val) = ctx.env_vars.get(*key) {
-                    if !val.is_empty() {
-                        out.insert((*key).to_string(), val.clone());
-                    }
+    let credential_env_vars: &[&str] = match tool {
+        ToolName::Agy => AGY_CREDENTIAL_ENV_VARS,
+        ToolName::Pi => PI_CREDENTIAL_ENV_VARS,
+        ToolName::Other => &[],
+    };
+    for key in credential_env_vars {
+        if !out.contains_key(*key) {
+            if let Some(val) = ctx.env_vars.get(*key) {
+                if !val.is_empty() {
+                    out.insert((*key).to_string(), val.clone());
                 }
             }
         }
@@ -1028,10 +1154,11 @@ fn build_docker_invocation(
     docker_container_name: Option<&str>,
     workdir_access: WorkdirAccess,
     writable_home: bool,
-    host_bin: &Path,
+    host_bin: Option<&Path>,
     container_bin: &str,
     mounts: &[ResolvedMount],
     copies: &[ResolvedCopy],
+    mcp_tunnels: &[McpTunnelSpec],
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -1062,9 +1189,24 @@ fn build_docker_invocation(
         args.push("-t".to_string());
     }
 
+    let pass_kvm_gid = if docker_cfg.enable_kvm {
+        ctx.kvm_gid
+    } else {
+        None
+    };
+
     if !enforce_net_isolation {
         args.push("--user".to_string());
         args.push(format!("{}:{}", ctx.uid, ctx.gid));
+        if let Some(kvm_gid) = pass_kvm_gid {
+            args.push("--group-add".to_string());
+            args.push(kvm_gid.to_string());
+        }
+    }
+
+    if pass_kvm_gid.is_some() {
+        args.push("--device".to_string());
+        args.push("/dev/kvm:/dev/kvm".to_string());
     }
 
     if docker_cfg.cap_drop_all {
@@ -1149,7 +1291,9 @@ fn build_docker_invocation(
         }
     }
 
-    push_docker_volume(&mut args, host_bin, Path::new(container_bin), true)?;
+    if let Some(host_bin) = host_bin {
+        push_docker_volume(&mut args, host_bin, Path::new(container_bin), true)?;
+    }
 
     for m in mounts {
         push_docker_volume(&mut args, &m.source, &m.target, m.readonly)?;
@@ -1165,13 +1309,17 @@ fn build_docker_invocation(
         args.push(ISOLATE_NET_INIT_PATH.to_string());
         args.push(ctx.uid.to_string());
         args.push(ctx.gid.to_string());
+        if let Some(kvm_gid) = pass_kvm_gid {
+            args.push("--extra-group".to_string());
+            args.push(kvm_gid.to_string());
+        }
         for ip in &ctx.host_non_private_ips {
             args.push("--block-ip".to_string());
             args.push(ip.to_string());
         }
         args.push("--".to_string());
     }
-    push_container_command(&mut args, container_bin, copies, command_args);
+    push_container_command(&mut args, container_bin, copies, mcp_tunnels, command_args);
 
     Ok(Invocation {
         program: "docker".to_string(),
@@ -1205,15 +1353,28 @@ fn push_docker_volume(
     Ok(())
 }
 
+fn find_node_modules_ancestor(path: &Path) -> Option<PathBuf> {
+    let mut cur = path.parent();
+    while let Some(dir) = cur {
+        if dir.file_name().is_some_and(|n| n == "node_modules") {
+            return Some(dir.to_path_buf());
+        }
+        cur = dir.parent();
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_bwrap_invocation(
     config: &Config,
     cmd_cfg: &CommandConfig,
+    tool: ToolName,
     workdir_access: WorkdirAccess,
     host_bin: &Path,
     container_bin: &str,
     mounts: &[ResolvedMount],
     copies: &[ResolvedCopy],
+    mcp_tunnels: &[McpTunnelSpec],
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -1259,10 +1420,25 @@ fn build_bwrap_invocation(
         }
     }
 
+    // For `pi` installed as an npm package, executing a single bind-mounted JS entrypoint under
+    // `/run/isolate-bin/pi` breaks relative module imports. Keep its real path when under `/usr`
+    // (already ro-bound) or ro-bind its enclosing `node_modules` directory.
+    let (exec_bin, extra_ro_bind_dir, bind_single_bin) = if tool == ToolName::Pi {
+        if host_bin.starts_with("/usr") {
+            (host_bin.display().to_string(), None, false)
+        } else if let Some(nm_dir) = find_node_modules_ancestor(host_bin) {
+            (host_bin.display().to_string(), Some(nm_dir), false)
+        } else {
+            (container_bin.to_string(), None, true)
+        }
+    } else {
+        (container_bin.to_string(), None, true)
+    };
+
     // Shadow the user's real home directory with an empty tmpfs so only explicit mounts are visible.
     args.push("--tmpfs".to_string());
     args.push(ctx.home.display().to_string());
-    if container_bin.starts_with("/run/isolate-bin/") {
+    if bind_single_bin && exec_bin.starts_with("/run/isolate-bin/") {
         args.push("--tmpfs".to_string());
         args.push("/run/isolate-bin".to_string());
     }
@@ -1288,9 +1464,15 @@ fn build_bwrap_invocation(
         }
     }
 
-    args.push("--ro-bind".to_string());
-    args.push(host_bin.display().to_string());
-    args.push(container_bin.to_string());
+    if let Some(nm_dir) = extra_ro_bind_dir {
+        args.push("--ro-bind".to_string());
+        args.push(nm_dir.display().to_string());
+        args.push(nm_dir.display().to_string());
+    } else if bind_single_bin {
+        args.push("--ro-bind".to_string());
+        args.push(host_bin.display().to_string());
+        args.push(exec_bin.clone());
+    }
 
     for m in mounts {
         args.push(if m.readonly { "--ro-bind" } else { "--bind" }.to_string());
@@ -1326,7 +1508,7 @@ fn build_bwrap_invocation(
 
     args.extend(bwrap_cfg.extra_args);
     args.push("--".to_string());
-    push_container_command(&mut args, container_bin, copies, command_args);
+    push_container_command(&mut args, &exec_bin, copies, mcp_tunnels, command_args);
 
     Ok(Invocation {
         program: "bwrap".to_string(),

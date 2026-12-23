@@ -32,6 +32,30 @@ pub const ISOLATE_CHROME_WRAPPER_PATH: &str = "/usr/local/bin/chromium";
 /// Path inside the `isolate` Docker image where the visual web-app verification CLI is installed.
 pub const ISOLATE_WEBCHECK_CLI_PATH: &str = "/usr/local/bin/webcheck";
 
+/// Docker image label set on `isolate` images that include the Android SDK, headless emulator, and AVD.
+pub const ISOLATE_ANDROID_LABEL: &str = "ai.isolate.android";
+
+/// Path inside the `isolate` Docker image where the Android SDK is installed.
+pub const ANDROID_HOME_PATH: &str = "/usr/local/android-sdk";
+
+/// World-readable template directory inside the `isolate` image containing the pre-baked AVD.
+pub const ANDROID_AVD_TEMPLATE_DIR: &str = "/usr/local/share/android-avd";
+
+/// Default pre-baked AVD name inside the `isolate` image.
+pub const ANDROID_DEFAULT_AVD_NAME: &str = "isolate_pixel";
+
+/// Default Android API level installed inside the `isolate` image.
+pub const ANDROID_DEFAULT_API_LEVEL: &str = "35";
+
+/// Path inside the `isolate` Docker image where the Android emulator helper CLI is installed.
+pub const ISOLATE_ANDROID_EMU_CLI_PATH: &str = "/usr/local/bin/android-emu";
+
+/// Docker image label set on `isolate` images that include the Pi coding agent (`pi`).
+pub const ISOLATE_PI_LABEL: &str = "ai.isolate.pi";
+
+/// Path inside the `isolate` Docker image where the Pi coding agent (`pi`) is installed.
+pub const ISOLATE_PI_BIN_PATH: &str = "/usr/local/bin/pi";
+
 /// POSIX shell init script baked into the `isolate` Docker image.
 ///
 /// Configures outbound firewall rules inside the container's network namespace to block
@@ -42,7 +66,7 @@ pub const ISOLATE_NET_INIT_SCRIPT: &str = r#"#!/bin/sh
 set -eu
 
 if [ "$#" -lt 4 ]; then
-    echo "isolate-net-init: usage: isolate-net-init <uid> <gid> [--block-ip <ip> ...] -- <cmd> [args...]" >&2
+    echo "isolate-net-init: usage: isolate-net-init <uid> <gid> [--extra-group <gid> ...] [--block-ip <ip> ...] -- <cmd> [args...]" >&2
     exit 1
 fi
 
@@ -52,9 +76,24 @@ shift 2
 
 extra_v4=""
 extra_v6=""
+extra_groups=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
+        --extra-group)
+            shift
+            if [ "$#" -eq 0 ]; then
+                echo "isolate-net-init: missing value for --extra-group" >&2
+                exit 1
+            fi
+            gid_val="$1"
+            shift
+            if [ -z "$extra_groups" ]; then
+                extra_groups="$gid_val"
+            else
+                extra_groups="$extra_groups,$gid_val"
+            fi
+            ;;
         --block-ip)
             shift
             if [ "$#" -eq 0 ]; then
@@ -189,7 +228,11 @@ if [ "$configured" -eq 0 ]; then
     fi
 fi
 
-exec setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- "$@"
+if [ -n "$extra_groups" ]; then
+    exec setpriv --reuid="$target_uid" --regid="$target_gid" --groups="$target_gid,$extra_groups" --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- "$@"
+else
+    exec setpriv --reuid="$target_uid" --regid="$target_gid" --clear-groups --inh-caps=-all --ambient-caps=-all --bounding-set=-all --no-new-privs -- "$@"
+fi
 "#;
 
 /// Node.js HTTP-over-Unix-socket inter-agent communication server baked into the `isolate` image.
@@ -1452,6 +1495,553 @@ main().catch((err) => {
 });
 "#;
 
+/// Node.js Android emulator management and app observation CLI (`/usr/local/bin/android-emu`)
+/// baked into the `isolate` image so agents can boot, interact with, screenshot, inspect UI
+/// hierarchies, read logcat, and test Android apps cleanly inside isolated containers.
+pub const ISOLATE_ANDROID_EMU_CLI_SCRIPT: &str = r#"#!/usr/bin/env node
+'use strict';
+
+const fs = require('fs');
+const path = require('path');
+const { spawn, spawnSync } = require('child_process');
+
+const DEFAULT_AVD = process.env.ANDROID_DEFAULT_AVD || 'isolate_pixel';
+const DEFAULT_TEMPLATE_DIR = process.env.ANDROID_AVD_TEMPLATE_DIR || '/usr/local/share/android-avd';
+const DEFAULT_AVD_HOME = process.env.ANDROID_AVD_HOME || '/tmp/android-avd';
+
+function usage(exitCode) {
+  process.stderr.write(
+    'Usage:\n' +
+    '  android-emu start [--avd <name>] [--port <5554>] [--timeout <secs>] [--gpu <mode>] [--no-accel] [--wipe-data] [--avd-home <dir>]\n' +
+    '  android-emu stop [--serial <emulator-5554>] [--port <5554>]\n' +
+    '  android-emu install <apk-path> [--launch <pkg|pkg/activity>] [--grant-permissions] [--serial <serial>]\n' +
+    '  android-emu screenshot [--out <path>] [--serial <serial>]\n' +
+    '  android-emu ui-dump [--out <path>] [--serial <serial>]\n' +
+    '  android-emu tap <x> <y> [--serial <serial>]\n' +
+    '  android-emu swipe <x1> <y1> <x2> <y2> [duration_ms] [--serial <serial>]\n' +
+    '  android-emu text <string> [--serial <serial>]\n' +
+    '  android-emu key <keycode> [--serial <serial>]\n' +
+    '  android-emu logcat [--package <pkg>] [--level <V|D|I|W|E|F>] [--lines <N>] [--clear] [--serial <serial>]\n' +
+    '  android-emu doctor [--json]\n'
+  );
+  process.exit(exitCode);
+}
+
+function hasKvmAccess() {
+  try {
+    fs.accessSync('/dev/kvm', fs.constants.R_OK | fs.constants.W_OK);
+    return true;
+  } catch (_) {
+    return false;
+  }
+}
+
+function findBin(name) {
+  const res = spawnSync('sh', ['-c', `command -v ${name}`], { encoding: 'utf8' });
+  return res.status === 0 ? res.stdout.trim() : null;
+}
+
+function runAdb(args, opts = {}) {
+  const res = spawnSync('adb', args, {
+    encoding: opts.binary ? undefined : 'utf8',
+    maxBuffer: opts.maxBuffer || 32 * 1024 * 1024,
+    env: { ...process.env, ...(opts.env || {}) },
+  });
+  if (res.error) {
+    throw new Error(`failed to execute 'adb': ${res.error.message}`);
+  }
+  return res;
+}
+
+function detectSerial(explicitSerial) {
+  if (explicitSerial) return explicitSerial;
+  if (process.env.ANDROID_SERIAL) return process.env.ANDROID_SERIAL;
+  const res = runAdb(['devices']);
+  if (res.status === 0) {
+    for (const line of String(res.stdout || '').split('\n')) {
+      const m = /^(emulator-\d+)\s+device\b/.exec(line.trim());
+      if (m) return m[1];
+    }
+  }
+  return 'emulator-5554';
+}
+
+function copyDirRecursive(src, dst) {
+  fs.mkdirSync(dst, { recursive: true });
+  for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
+    const srcPath = path.join(src, entry.name);
+    const dstPath = path.join(dst, entry.name);
+    if (entry.isDirectory()) {
+      copyDirRecursive(srcPath, dstPath);
+    } else if (entry.isSymbolicLink()) {
+      fs.symlinkSync(fs.readlinkSync(srcPath), dstPath);
+    } else {
+      fs.copyFileSync(srcPath, dstPath);
+    }
+  }
+}
+
+function prepareWritableAvd(avdName, avdHome, templateDir, wipeData) {
+  fs.mkdirSync(avdHome, { recursive: true });
+  const dstIni = path.join(avdHome, `${avdName}.ini`);
+  const dstAvdDir = path.join(avdHome, `${avdName}.avd`);
+
+  if (wipeData) {
+    try { fs.rmSync(dstAvdDir, { recursive: true, force: true }); } catch (_) {}
+    try { fs.rmSync(dstIni, { force: true }); } catch (_) {}
+  }
+
+  if (!fs.existsSync(dstAvdDir) || !fs.existsSync(dstIni)) {
+    const srcIni = path.join(templateDir, `${avdName}.ini`);
+    const srcAvdDir = path.join(templateDir, `${avdName}.avd`);
+    if (!fs.existsSync(srcAvdDir) || !fs.existsSync(srcIni)) {
+      throw new Error(
+        `AVD '${avdName}' not found in '${avdHome}' or template dir '${templateDir}'`
+      );
+    }
+    copyDirRecursive(srcAvdDir, dstAvdDir);
+    const iniText = fs.readFileSync(srcIni, 'utf8');
+    const updatedIni = iniText
+      .split(/\r?\n/)
+      .map((line) => {
+        if (line.startsWith('path=')) return `path=${dstAvdDir}`;
+        if (line.startsWith('path.rel=')) return `path.rel=avd/${avdName}.avd`;
+        return line;
+      })
+      .join('\n');
+    fs.writeFileSync(dstIni, updatedIni.endsWith('\n') ? updatedIni : `${updatedIni}\n`, 'utf8');
+  }
+
+  return { dstIni, dstAvdDir };
+}
+
+function pidFileForPort(port) {
+  return `/tmp/android-emu-${port}.pid`;
+}
+
+function logFileForPort(port) {
+  return `/tmp/android-emu-${port}.log`;
+}
+
+function isDeviceBooted(serial) {
+  const res = runAdb(['-s', serial, 'shell', 'getprop', 'sys.boot_completed']);
+  return res.status === 0 && String(res.stdout || '').trim() === '1';
+}
+
+async function sleep(ms) {
+  await new Promise((r) => setTimeout(r, ms));
+}
+
+async function cmdStart(args) {
+  let avd = DEFAULT_AVD;
+  let port = 5554;
+  let timeoutSecs = null;
+  let gpu = 'swiftshader_indirect';
+  let forceNoAccel = false;
+  let wipeData = false;
+  let avdHome = DEFAULT_AVD_HOME;
+  let templateDir = DEFAULT_TEMPLATE_DIR;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if (a === '--avd' && i + 1 < args.length) avd = args[++i];
+    else if (a === '--port' && i + 1 < args.length) port = Number.parseInt(args[++i], 10);
+    else if (a === '--timeout' && i + 1 < args.length) timeoutSecs = Number.parseInt(args[++i], 10);
+    else if (a === '--gpu' && i + 1 < args.length) gpu = args[++i];
+    else if (a === '--no-accel') forceNoAccel = true;
+    else if (a === '--wipe-data') wipeData = true;
+    else if (a === '--avd-home' && i + 1 < args.length) avdHome = args[++i];
+    else if (a === '--template-dir' && i + 1 < args.length) templateDir = args[++i];
+    else throw new Error(`unknown or incomplete option: '${a}'`);
+  }
+
+  if (!Number.isFinite(port) || port < 5554 || port % 2 !== 0) {
+    throw new Error(`invalid --port '${port}' (must be an even number >= 5554)`);
+  }
+
+  const serial = `emulator-${port}`;
+  if (!wipeData && isDeviceBooted(serial)) {
+    process.stdout.write(`Android emulator already running and booted (${serial})\n`);
+    return;
+  }
+
+  prepareWritableAvd(avd, avdHome, templateDir, wipeData);
+  const kvmAvailable = !forceNoAccel && hasKvmAccess();
+  if (timeoutSecs === null) {
+    timeoutSecs = kvmAvailable ? 180 : 360;
+  }
+
+  const emuArgs = [
+    '-avd', avd,
+    '-port', String(port),
+    '-no-window',
+    '-no-audio',
+    '-no-boot-anim',
+    '-no-snapshot',
+    '-gpu', gpu,
+    '-no-metrics',
+  ];
+  if (wipeData) emuArgs.push('-wipe-data');
+  if (!kvmAvailable) {
+    emuArgs.push('-no-accel');
+    process.stderr.write(
+      'android-emu: /dev/kvm is not accessible; falling back to software emulation (-no-accel, boot will be slower)\n'
+    );
+  }
+
+  const logPath = logFileForPort(port);
+  const pidPath = pidFileForPort(port);
+  const logFd = fs.openSync(logPath, 'w', 0o644);
+  const startedAt = Date.now();
+
+  const child = spawn('emulator', emuArgs, {
+    detached: true,
+    stdio: ['ignore', logFd, logFd],
+    env: {
+      ...process.env,
+      ANDROID_AVD_HOME: avdHome,
+    },
+  });
+  fs.closeSync(logFd);
+
+  let exitedEarly = false;
+  let exitCode = null;
+  child.on('exit', (code) => {
+    exitedEarly = true;
+    exitCode = code;
+  });
+  fs.writeFileSync(pidPath, `${child.pid}\n`, 'utf8');
+  child.unref();
+
+  runAdb(['start-server']);
+  const deadline = Date.now() + timeoutSecs * 1000;
+  while (Date.now() < deadline) {
+    if (exitedEarly) {
+      let tail = '';
+      try { tail = fs.readFileSync(logPath, 'utf8').slice(-2000).trim(); } catch (_) {}
+      throw new Error(
+        `Android emulator exited early (code ${exitCode}) before finishing boot` +
+        (tail ? `:\n${tail}` : '')
+      );
+    }
+    if (isDeviceBooted(serial)) {
+      // Disable system animations for deterministic UI testing and screenshots.
+      for (const prop of [
+        'window_animation_scale',
+        'transition_animation_scale',
+        'animator_duration_scale',
+      ]) {
+        runAdb(['-s', serial, 'shell', 'settings', 'put', 'global', prop, '0']);
+      }
+      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+      process.stdout.write(
+        `Android emulator ready: ${serial} (avd=${avd}, kvm=${kvmAvailable ? 'enabled' : 'disabled'}, boot=${elapsed}s, log=${logPath})\n`
+      );
+      return;
+    }
+    await sleep(1000);
+  }
+
+  try { process.kill(child.pid, 'SIGTERM'); } catch (_) {}
+  let tail = '';
+  try { tail = fs.readFileSync(logPath, 'utf8').slice(-2000).trim(); } catch (_) {}
+  throw new Error(
+    `timed out after ${timeoutSecs}s waiting for Android emulator '${serial}' to boot` +
+    (tail ? `:\n${tail}` : '')
+  );
+}
+
+function cmdStop(args) {
+  let serial = null;
+  let port = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if (a === '--serial' && i + 1 < args.length) serial = args[++i];
+    else if (a === '--port' && i + 1 < args.length) port = Number.parseInt(args[++i], 10);
+    else throw new Error(`unknown or incomplete option: '${a}'`);
+  }
+  const targetSerial = serial || (port ? `emulator-${port}` : detectSerial(null));
+  const portMatch = /^emulator-(\d+)$/.exec(targetSerial);
+  const resolvedPort = port || (portMatch ? Number.parseInt(portMatch[1], 10) : 5554);
+
+  runAdb(['-s', targetSerial, 'emu', 'kill']);
+  const pidPath = pidFileForPort(resolvedPort);
+  if (fs.existsSync(pidPath)) {
+    const pid = Number.parseInt(fs.readFileSync(pidPath, 'utf8').trim(), 10);
+    if (Number.isFinite(pid) && pid > 0) {
+      try { process.kill(pid, 'SIGTERM'); } catch (_) {}
+    }
+    try { fs.unlinkSync(pidPath); } catch (_) {}
+  }
+  process.stdout.write(`Stopped Android emulator (${targetSerial})\n`);
+}
+
+function cmdInstall(args) {
+  let apkPath = null;
+  let launch = null;
+  let grantPermissions = true;
+  let serial = null;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if (a === '--launch' && i + 1 < args.length) launch = args[++i];
+    else if (a === '--grant-permissions') grantPermissions = true;
+    else if (a === '--no-grant-permissions') grantPermissions = false;
+    else if (a === '--serial' && i + 1 < args.length) serial = args[++i];
+    else if (!a.startsWith('-') && apkPath === null) apkPath = a;
+    else throw new Error(`unknown or incomplete option: '${a}'`);
+  }
+  if (!apkPath) throw new Error('install requires <apk-path>');
+  if (!fs.existsSync(apkPath)) throw new Error(`APK not found: '${apkPath}'`);
+
+  const targetSerial = detectSerial(serial);
+  const installArgs = ['-s', targetSerial, 'install', '-r'];
+  if (grantPermissions) installArgs.push('-g');
+  installArgs.push(apkPath);
+
+  const res = runAdb(installArgs);
+  if (res.status !== 0) {
+    throw new Error(`adb install failed: ${(res.stderr || res.stdout || '').trim()}`);
+  }
+  process.stdout.write(`Installed ${path.resolve(apkPath)} on ${targetSerial}\n`);
+
+  if (launch) {
+    let launchRes;
+    if (launch.includes('/')) {
+      launchRes = runAdb(['-s', targetSerial, 'shell', 'am', 'start', '-W', '-n', launch]);
+    } else {
+      launchRes = runAdb([
+        '-s', targetSerial, 'shell', 'monkey',
+        '-p', launch,
+        '-c', 'android.intent.category.LAUNCHER',
+        '1',
+      ]);
+    }
+    if (launchRes.status !== 0) {
+      throw new Error(`failed to launch '${launch}': ${(launchRes.stderr || launchRes.stdout || '').trim()}`);
+    }
+    process.stdout.write(`Launched ${launch} on ${targetSerial}\n`);
+  }
+}
+
+function cmdScreenshot(args) {
+  let outPath = '/tmp/android-screen.png';
+  let serial = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if ((a === '-o' || a === '--out') && i + 1 < args.length) outPath = args[++i];
+    else if (a === '--serial' && i + 1 < args.length) serial = args[++i];
+    else throw new Error(`unknown or incomplete option: '${a}'`);
+  }
+
+  const targetSerial = detectSerial(serial);
+  const res = runAdb(['-s', targetSerial, 'exec-out', 'screencap', '-p'], { binary: true });
+  if (res.status !== 0 || !res.stdout || res.stdout.length === 0) {
+    throw new Error(`screencap failed on ${targetSerial}: ${String(res.stderr || '').trim()}`);
+  }
+  const absOut = path.resolve(outPath);
+  fs.mkdirSync(path.dirname(absOut), { recursive: true });
+  fs.writeFileSync(absOut, res.stdout);
+  process.stdout.write(`Saved Android screenshot (${res.stdout.length} bytes) to ${absOut}\n`);
+}
+
+function cmdUiDump(args) {
+  let outPath = null;
+  let serial = null;
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if ((a === '-o' || a === '--out') && i + 1 < args.length) outPath = args[++i];
+    else if (a === '--serial' && i + 1 < args.length) serial = args[++i];
+    else throw new Error(`unknown or incomplete option: '${a}'`);
+  }
+
+  const targetSerial = detectSerial(serial);
+  const dumpRes = runAdb(['-s', targetSerial, 'shell', 'uiautomator', 'dump', '/sdcard/window_dump.xml']);
+  if (dumpRes.status !== 0) {
+    throw new Error(`uiautomator dump failed: ${(dumpRes.stderr || dumpRes.stdout || '').trim()}`);
+  }
+  const catRes = runAdb(['-s', targetSerial, 'exec-out', 'cat', '/sdcard/window_dump.xml']);
+  if (catRes.status !== 0) {
+    throw new Error(`failed to read UI dump: ${(catRes.stderr || '').trim()}`);
+  }
+  const xml = String(catRes.stdout || '');
+  if (outPath) {
+    const absOut = path.resolve(outPath);
+    fs.mkdirSync(path.dirname(absOut), { recursive: true });
+    fs.writeFileSync(absOut, xml, 'utf8');
+    process.stdout.write(`Saved UI hierarchy XML to ${absOut}\n`);
+  } else {
+    process.stdout.write(xml.endsWith('\n') ? xml : `${xml}\n`);
+  }
+}
+
+function cmdInput(kind, args) {
+  let serial = null;
+  const positional = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if (a === '--serial' && i + 1 < args.length) serial = args[++i];
+    else positional.push(a);
+  }
+  const targetSerial = detectSerial(serial);
+  let inputArgs;
+  if (kind === 'tap') {
+    if (positional.length !== 2) throw new Error('tap requires <x> <y>');
+    inputArgs = ['tap', positional[0], positional[1]];
+  } else if (kind === 'swipe') {
+    if (positional.length < 4 || positional.length > 5) {
+      throw new Error('swipe requires <x1> <y1> <x2> <y2> [duration_ms]');
+    }
+    inputArgs = ['swipe', ...positional];
+  } else if (kind === 'key') {
+    if (positional.length !== 1) throw new Error('key requires <keycode>');
+    inputArgs = ['keyevent', positional[0]];
+  } else if (kind === 'text') {
+    if (positional.length === 0) throw new Error('text requires <string>');
+    const encoded = positional.join(' ').replace(/ /g, '%s');
+    inputArgs = ['text', encoded];
+  } else {
+    throw new Error(`unsupported input kind '${kind}'`);
+  }
+
+  const res = runAdb(['-s', targetSerial, 'shell', 'input', ...inputArgs]);
+  if (res.status !== 0) {
+    throw new Error(`adb shell input ${kind} failed: ${(res.stderr || res.stdout || '').trim()}`);
+  }
+}
+
+function cmdLogcat(args) {
+  let pkg = null;
+  let level = null;
+  let lines = 200;
+  let clear = false;
+  let serial = null;
+
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (a === '-h' || a === '--help') usage(0);
+    else if (a === '--package' && i + 1 < args.length) pkg = args[++i];
+    else if (a === '--level' && i + 1 < args.length) level = args[++i];
+    else if (a === '--lines' && i + 1 < args.length) lines = Number.parseInt(args[++i], 10);
+    else if (a === '--clear') clear = true;
+    else if (a === '--serial' && i + 1 < args.length) serial = args[++i];
+    else throw new Error(`unknown or incomplete option: '${a}'`);
+  }
+
+  const targetSerial = detectSerial(serial);
+  if (clear) {
+    const res = runAdb(['-s', targetSerial, 'logcat', '-c']);
+    if (res.status !== 0) {
+      throw new Error(`adb logcat -c failed: ${(res.stderr || '').trim()}`);
+    }
+    process.stdout.write(`Cleared logcat buffer on ${targetSerial}\n`);
+    return;
+  }
+
+  const logArgs = ['-s', targetSerial, 'logcat', '-d', '-t', String(lines)];
+  if (pkg) {
+    const pidRes = runAdb(['-s', targetSerial, 'shell', 'pidof', '-s', pkg]);
+    const pid = pidRes.status === 0 ? String(pidRes.stdout || '').trim() : '';
+    if (pid) {
+      logArgs.push(`--pid=${pid}`);
+    }
+  }
+  if (level) {
+    logArgs.push(`*:${level}`);
+  }
+
+  const res = runAdb(logArgs);
+  if (res.status !== 0) {
+    throw new Error(`adb logcat failed: ${(res.stderr || '').trim()}`);
+  }
+  process.stdout.write(String(res.stdout || ''));
+}
+
+function cmdDoctor(args) {
+  const asJson = args.includes('--json');
+  const adbPath = findBin('adb');
+  const emuPath = findBin('emulator');
+  const sdkmgrPath = findBin('sdkmanager');
+  const avdmgrPath = findBin('avdmanager');
+  const javaPath = findBin('java');
+  const templateIni = path.join(DEFAULT_TEMPLATE_DIR, `${DEFAULT_AVD}.ini`);
+  const templateDirExists = fs.existsSync(path.join(DEFAULT_TEMPLATE_DIR, `${DEFAULT_AVD}.avd`)) && fs.existsSync(templateIni);
+  const kvm = hasKvmAccess();
+
+  let runningDevices = [];
+  if (adbPath) {
+    const devRes = runAdb(['devices']);
+    if (devRes.status === 0) {
+      runningDevices = String(devRes.stdout || '')
+        .split('\n')
+        .map((l) => l.trim())
+        .filter((l) => /^emulator-\d+\s+/.test(l));
+    }
+  }
+
+  const info = {
+    ok: Boolean(adbPath && emuPath && javaPath && templateDirExists),
+    androidHome: process.env.ANDROID_HOME || process.env.ANDROID_SDK_ROOT || null,
+    defaultAvd: DEFAULT_AVD,
+    avdTemplateReady: templateDirExists,
+    kvmAccessible: kvm,
+    java: javaPath,
+    adb: adbPath,
+    emulator: emuPath,
+    sdkmanager: sdkmgrPath,
+    avdmanager: avdmgrPath,
+    runningDevices,
+  };
+
+  if (asJson) {
+    process.stdout.write(`${JSON.stringify(info, null, 2)}\n`);
+  } else {
+    process.stdout.write(
+      `android-emu doctor: ${info.ok ? 'OK' : 'NOT READY'}\n` +
+      `  ANDROID_HOME: ${info.androidHome || 'unset'}\n` +
+      `  default AVD:  ${info.defaultAvd} (${info.avdTemplateReady ? 'ready' : 'missing'})\n` +
+      `  /dev/kvm:     ${info.kvmAccessible ? 'accessible (hardware accelerated)' : 'unavailable (software fallback)'}\n` +
+      `  java:         ${info.java || 'missing'}\n` +
+      `  adb:          ${info.adb || 'missing'}\n` +
+      `  emulator:     ${info.emulator || 'missing'}\n`
+    );
+  }
+  if (!info.ok) process.exitCode = 1;
+}
+
+async function main() {
+  const args = process.argv.slice(2);
+  const sub = args[0];
+  if (!sub || sub === '-h' || sub === '--help') usage(0);
+  switch (sub) {
+    case 'start': return await cmdStart(args.slice(1));
+    case 'stop': return cmdStop(args.slice(1));
+    case 'install': return cmdInstall(args.slice(1));
+    case 'screenshot': return cmdScreenshot(args.slice(1));
+    case 'ui-dump': return cmdUiDump(args.slice(1));
+    case 'tap': return cmdInput('tap', args.slice(1));
+    case 'swipe': return cmdInput('swipe', args.slice(1));
+    case 'text': return cmdInput('text', args.slice(1));
+    case 'key': return cmdInput('key', args.slice(1));
+    case 'logcat': return cmdLogcat(args.slice(1));
+    case 'doctor': return cmdDoctor(args.slice(1));
+    default:
+      throw new Error(`unknown subcommand '${sub}'`);
+  }
+}
+
+main().catch((err) => {
+  process.stderr.write(`android-emu: ${err.message || err}\n`);
+  process.exit(1);
+});
+"#;
+
 /// Result of inspecting a Docker image in the local daemon.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ImagePresence {
@@ -1461,6 +2051,8 @@ pub enum ImagePresence {
     OutdatedNetInit,
     /// Image exists, but lacks the `isolate-comms-server` / `comms` support.
     OutdatedComms,
+    /// Image exists, but lacks the pre-installed Pi coding agent (`pi`).
+    OutdatedPi,
     /// Image does not exist locally.
     Missing,
 }
@@ -1549,8 +2141,9 @@ fn format_dockerfile_printf_script(script: &str, dest_path: &str) -> String {
 
 /// Generates the Dockerfile for the `"isolate"` container image based on `ubuntu_base_image`,
 /// installing up-to-date Node.js, Bun, Rust toolchains, captive Chromium + Playwright + visual
-/// verification tools (`webcheck`, ImageMagick, Xvfb, fonts, `jq`), the local-network firewall
-/// init helper, and the inter-agent communication server and CLI.
+/// verification tools (`webcheck`, ImageMagick, Xvfb, fonts, `jq`), Android SDK + headless
+/// Android emulator + pre-baked AVD (`android-emu`), the local-network firewall init helper,
+/// and the inter-agent communication server and CLI.
 pub fn generate_dockerfile(ubuntu_base_image: &str) -> String {
     let net_init_install =
         format_dockerfile_printf_script(ISOLATE_NET_INIT_SCRIPT, ISOLATE_NET_INIT_PATH);
@@ -1562,13 +2155,17 @@ pub fn generate_dockerfile(ubuntu_base_image: &str) -> String {
         format_dockerfile_printf_script(ISOLATE_CHROME_WRAPPER_SCRIPT, ISOLATE_CHROME_WRAPPER_PATH);
     let webcheck_cli_install =
         format_dockerfile_printf_script(ISOLATE_WEBCHECK_CLI_SCRIPT, ISOLATE_WEBCHECK_CLI_PATH);
+    let android_emu_cli_install =
+        format_dockerfile_printf_script(ISOLATE_ANDROID_EMU_CLI_SCRIPT, ISOLATE_ANDROID_EMU_CLI_PATH);
 
     format!(
         r#"FROM {ubuntu_base_image}
 
 LABEL {ISOLATE_NET_INIT_LABEL}="1" \
       {ISOLATE_COMMS_LABEL}="1" \
-      {ISOLATE_BROWSER_LABEL}="1"
+      {ISOLATE_BROWSER_LABEL}="1" \
+      {ISOLATE_ANDROID_LABEL}="1" \
+      {ISOLATE_PI_LABEL}="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV RUSTUP_HOME=/usr/local/rustup \
@@ -1580,7 +2177,11 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     CHROMIUM_PATH={ISOLATE_CHROME_WRAPPER_PATH} \
     PUPPETEER_EXECUTABLE_PATH={ISOLATE_CHROME_WRAPPER_PATH} \
     PUPPETEER_SKIP_DOWNLOAD=true \
-    PATH=/usr/local/cargo/bin:/usr/local/bun/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+    ANDROID_HOME={ANDROID_HOME_PATH} \
+    ANDROID_SDK_ROOT={ANDROID_HOME_PATH} \
+    ANDROID_AVD_TEMPLATE_DIR={ANDROID_AVD_TEMPLATE_DIR} \
+    ANDROID_DEFAULT_AVD={ANDROID_DEFAULT_AVD_NAME} \
+    PATH={ANDROID_HOME_PATH}/cmdline-tools/latest/bin:{ANDROID_HOME_PATH}/platform-tools:{ANDROID_HOME_PATH}/emulator:{ANDROID_HOME_PATH}/build-tools/{ANDROID_DEFAULT_API_LEVEL}.0.0:/usr/local/cargo/bin:/usr/local/bun/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
@@ -1597,8 +2198,18 @@ RUN apt-get update \
         iproute2 \
         iptables \
         jq \
+        libgl1 \
+        libglu1-mesa \
+        libnss3 \
+        libpulse0 \
         libssl-dev \
+        libxcomposite1 \
+        libxcursor1 \
+        libxi6 \
+        libxkbfile1 \
+        libxtst6 \
         nftables \
+        openjdk-17-jdk-headless \
         pkg-config \
         unzip \
         xvfb \
@@ -1617,6 +2228,11 @@ RUN arch="$(dpkg --print-architecture)" \
     && curl -fsSL "https://nodejs.org/dist/latest/${{node_tarball}}" | tar -xJ --no-same-owner --strip-components=1 -C /usr/local \
     && node --version \
     && npm --version
+
+# Install Pi coding agent (`pi`) globally
+RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent \
+    && chmod -R a+rX /usr/local/lib/node_modules /usr/local/bin \
+    && pi --version
 
 # Install Playwright, @playwright/test, and captive Chromium browser with OS dependencies.
 # Wrap installed Chromium binaries with container-safe flags so bare `chromium.launch()` works
@@ -1638,6 +2254,48 @@ RUN npm install -g playwright@latest @playwright/test@latest \
     && rm -rf /var/lib/apt/lists/* \
     && chmod -R a+rX "${{PLAYWRIGHT_BROWSERS_PATH}}" /usr/local/lib/node_modules \
     && playwright --version
+
+# Install Android SDK command-line tools, platform-tools (adb), build-tools, headless emulator,
+# API {ANDROID_DEFAULT_API_LEVEL} Google APIs system image, and a pre-baked Pixel AVD template.
+RUN arch="$(dpkg --print-architecture)" \
+    && case "$arch" in \
+         amd64) android_abi="x86_64" ;; \
+         arm64) android_abi="arm64-v8a" ;; \
+         *) echo "Unsupported architecture for Android emulator: $arch" >&2; exit 1 ;; \
+       esac \
+    && mkdir -p "${{ANDROID_HOME}}/cmdline-tools" "${{ANDROID_AVD_TEMPLATE_DIR}}" \
+    && cmdtools_zip="$(curl -fsSL https://dl.google.com/android/repository/repository2-3.xml | grep -oE 'commandlinetools-linux-[0-9]+_latest\.zip' | sort -t- -k3 -n | tail -n 1 || true)" \
+    && cmdtools_zip="${{cmdtools_zip:-commandlinetools-linux-11076708_latest.zip}}" \
+    && curl -fsSL "https://dl.google.com/android/repository/${{cmdtools_zip}}" -o /tmp/android-cmdtools.zip \
+    && unzip -q /tmp/android-cmdtools.zip -d "${{ANDROID_HOME}}/cmdline-tools" \
+    && mv "${{ANDROID_HOME}}/cmdline-tools/cmdline-tools" "${{ANDROID_HOME}}/cmdline-tools/latest" \
+    && rm -f /tmp/android-cmdtools.zip \
+    && (yes || true) | sdkmanager --sdk_root="${{ANDROID_HOME}}" --licenses >/dev/null \
+    && sdkmanager --sdk_root="${{ANDROID_HOME}}" \
+         "platform-tools" \
+         "emulator" \
+         "platforms;android-{ANDROID_DEFAULT_API_LEVEL}" \
+         "build-tools;{ANDROID_DEFAULT_API_LEVEL}.0.0" \
+         "system-images;android-{ANDROID_DEFAULT_API_LEVEL};google_apis;${{android_abi}}" \
+    && (echo "no" | ANDROID_AVD_HOME="${{ANDROID_AVD_TEMPLATE_DIR}}" avdmanager create avd \
+          --force \
+          --name "${{ANDROID_DEFAULT_AVD}}" \
+          --package "system-images;android-{ANDROID_DEFAULT_API_LEVEL};google_apis;${{android_abi}}" \
+          --device "pixel_6" \
+        || echo "no" | ANDROID_AVD_HOME="${{ANDROID_AVD_TEMPLATE_DIR}}" avdmanager create avd \
+          --force \
+          --name "${{ANDROID_DEFAULT_AVD}}" \
+          --package "system-images;android-{ANDROID_DEFAULT_API_LEVEL};google_apis;${{android_abi}}") \
+    && {{ \
+         printf 'hw.keyboard=yes\n'; \
+         printf 'hw.gpu.enabled=yes\n'; \
+         printf 'hw.gpu.mode=swiftshader_indirect\n'; \
+         printf 'hw.ramSize=2048\n'; \
+         printf 'disk.dataPartition.size=2048M\n'; \
+       }} >> "${{ANDROID_AVD_TEMPLATE_DIR}}/${{ANDROID_DEFAULT_AVD}}.avd/config.ini" \
+    && chmod -R a+rX "${{ANDROID_HOME}}" "${{ANDROID_AVD_TEMPLATE_DIR}}" \
+    && adb version \
+    && emulator -version | head -n 2
 
 # Install latest Bun (bun, bunx)
 RUN curl -fsSL https://bun.sh/install | bash \
@@ -1662,6 +2320,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no
 
 # Install visual web-application verification CLI (`webcheck`)
 {webcheck_cli_install}
+# Install Android emulator management & observation CLI (`android-emu`)
+{android_emu_cli_install}
 # Install inter-agent communication server and CLI helper
 {comms_server_install}
 {comms_cli_install}"#
@@ -1699,13 +2359,13 @@ pub fn plan_image_build(
 
 /// Checks whether `image` exists in the local Docker daemon via `docker image inspect`.
 ///
-/// When `require_net_init` / `require_comms` is `true`, inspects JSON output from
-/// `docker image inspect` to verify the image carries `ISOLATE_NET_INIT_LABEL` /
-/// `ISOLATE_COMMS_LABEL`.
-pub fn inspect_docker_image_with_requirements(
+/// When `require_net_init` / `require_comms` / `require_pi` is `true`, inspects JSON output from
+/// `docker image inspect` to verify the image carries the corresponding capability labels.
+pub fn inspect_docker_image_with_all_requirements(
     image: &str,
     require_net_init: bool,
     require_comms: bool,
+    require_pi: bool,
 ) -> Result<ImagePresence> {
     let output = Command::new("docker")
         .args(["image", "inspect", image])
@@ -1729,6 +2389,12 @@ pub fn inspect_docker_image_with_requirements(
             }
             if require_comms && !trimmed.contains(ISOLATE_COMMS_LABEL) {
                 return Ok(ImagePresence::OutdatedComms);
+            }
+            if require_pi
+                && is_default_isolate_image(image)
+                && !trimmed.contains(ISOLATE_PI_LABEL)
+            {
+                return Ok(ImagePresence::OutdatedPi);
             }
         }
         return Ok(ImagePresence::Present);
@@ -1758,6 +2424,19 @@ pub fn inspect_docker_image_with_requirements(
 }
 
 /// Checks whether `image` exists in the local Docker daemon via `docker image inspect`.
+///
+/// When `require_net_init` / `require_comms` is `true`, inspects JSON output from
+/// `docker image inspect` to verify the image carries `ISOLATE_NET_INIT_LABEL` /
+/// `ISOLATE_COMMS_LABEL`.
+pub fn inspect_docker_image_with_requirements(
+    image: &str,
+    require_net_init: bool,
+    require_comms: bool,
+) -> Result<ImagePresence> {
+    inspect_docker_image_with_all_requirements(image, require_net_init, require_comms, false)
+}
+
+/// Checks whether `image` exists in the local Docker daemon via `docker image inspect`.
 pub fn inspect_docker_image(image: &str, require_net_init: bool) -> Result<ImagePresence> {
     inspect_docker_image_with_requirements(image, require_net_init, false)
 }
@@ -1771,15 +2450,21 @@ fn is_default_isolate_image(image: &str) -> bool {
     image == DEFAULT_ISOLATE_IMAGE || image == format!("{DEFAULT_ISOLATE_IMAGE}:latest")
 }
 
-/// Verifies that `image` exists locally in Docker and satisfies requested `isolate-net-init`
-/// and `isolate-comms-server` capability checks.
-pub fn ensure_docker_image_ready_for(
+/// Verifies that `image` exists locally in Docker and satisfies requested `isolate-net-init`,
+/// `isolate-comms-server`, and `pi` capability checks.
+pub fn ensure_docker_image_ready_with_pi(
     image: &str,
     require_net_init: bool,
     require_comms: bool,
+    require_pi: bool,
     config_path: Option<&Path>,
 ) -> Result<()> {
-    match inspect_docker_image_with_requirements(image, require_net_init, require_comms)? {
+    match inspect_docker_image_with_all_requirements(
+        image,
+        require_net_init,
+        require_comms,
+        require_pi,
+    )? {
         ImagePresence::Present => Ok(()),
         ImagePresence::OutdatedNetInit => {
             if is_default_isolate_image(image) {
@@ -1821,6 +2506,13 @@ pub fn ensure_docker_image_ready_for(
                 );
             }
         }
+        ImagePresence::OutdatedPi => {
+            bail!(
+                "Docker image '{}' was built without the Pi coding agent ('{}' not found). Run 'ai rebuild' to update it.",
+                image,
+                ISOLATE_PI_BIN_PATH
+            );
+        }
         ImagePresence::Missing => {
             if is_default_isolate_image(image) {
                 bail!(
@@ -1837,6 +2529,17 @@ pub fn ensure_docker_image_ready_for(
             }
         }
     }
+}
+
+/// Verifies that `image` exists locally in Docker and satisfies requested `isolate-net-init`
+/// and `isolate-comms-server` capability checks.
+pub fn ensure_docker_image_ready_for(
+    image: &str,
+    require_net_init: bool,
+    require_comms: bool,
+    config_path: Option<&Path>,
+) -> Result<()> {
+    ensure_docker_image_ready_with_pi(image, require_net_init, require_comms, false, config_path)
 }
 
 /// Verifies that `image` exists locally in Docker (and supports local-network isolation when

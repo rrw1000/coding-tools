@@ -10,6 +10,7 @@ use crate::isolate::runner::{
     build_invocation, HostContext, Invocation, InvocationOverrides, RunOutput,
     COMMS_SOCKET_CONTAINER_PATH,
 };
+use crate::mcp::{render_mcp_prompt_section, McpServerPromptInfo};
 use crate::usage::{AgyStreamParser, TokenUsage};
 use anyhow::{bail, Result};
 use serde::Deserialize;
@@ -118,6 +119,7 @@ pub struct ReviewRunResult {
 pub struct ReviewPromptContext<'a> {
     pub agent_name: &'a str,
     pub focus: Option<&'a str>,
+    pub mcp_servers: &'a [McpServerPromptInfo],
     pub iteration: usize,
     pub max_iterations: usize,
     pub previous_summary: Option<&'a str>,
@@ -171,6 +173,9 @@ pub fn build_review_prompt(pctx: &ReviewPromptContext<'_>) -> String {
     );
 
     out.push_str(&render_comms_prompt_section(pctx.agent_name, &[]));
+    if !pctx.mcp_servers.is_empty() {
+        out.push_str(&render_mcp_prompt_section(pctx.mcp_servers));
+    }
     out.push_str(render_visual_verification_prompt_section());
 
     out.push_str(&format!(
@@ -380,6 +385,7 @@ pub fn build_first_review_invocation(
     let prompt = build_review_prompt(&ReviewPromptContext {
         agent_name: &opts.name,
         focus: opts.focus.as_deref(),
+        mcp_servers: &opts.overrides.mcp_servers,
         iteration: 1,
         max_iterations: opts.max_iterations,
         previous_summary: None,
@@ -462,6 +468,7 @@ where
         let iter_prompt = build_review_prompt(&ReviewPromptContext {
             agent_name: &opts.name,
             focus: opts.focus.as_deref(),
+            mcp_servers: &opts.overrides.mcp_servers,
             iteration,
             max_iterations: opts.max_iterations,
             previous_summary: previous_summary.as_deref(),

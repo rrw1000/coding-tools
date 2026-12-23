@@ -1,6 +1,7 @@
+use crate::isolate::config::expand_tilde;
+use crate::mcp::{validate_mcp_servers, McpServerConfig};
 use crate::swarm::git::validate_branch_name;
 use crate::swarm::{validate_agent_command, validate_agent_name};
-use crate::isolate::config::expand_tilde;
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -46,7 +47,7 @@ pub struct AgentCompositionEntry {
     /// Optional maximum total instances of this role that may be started across an entire swarm run.
     #[serde(default)]
     pub max_total: Option<usize>,
-    /// Agent command to execute (default: `"agy"`).
+    /// Agent command to execute (default: `"agy"`; supported: `"agy"`, `"pi"`).
     #[serde(default)]
     pub command: Option<String>,
     /// Role-specific prompt for instances of this agent.
@@ -80,7 +81,7 @@ pub struct CoordinatorConfig {
     /// Agent name for the coordinator (default: `"coordinator"`).
     #[serde(default)]
     pub name: Option<String>,
-    /// Agent command to execute for the coordinator (default: `"agy"`).
+    /// Agent command to execute for the coordinator (default: `"agy"`; supported: `"agy"`, `"pi"`).
     #[serde(default)]
     pub command: Option<String>,
     /// Optional extra instructions appended to the coordinator's prompt.
@@ -170,6 +171,10 @@ pub struct ProjectConfig {
     /// Optional coordinator agent overrides.
     #[serde(default)]
     pub coordinator: CoordinatorConfig,
+    /// Optional MCP servers forwarded and mechanically authenticated for all agents
+    /// (including the coordinator) using API keys read from host environment variables.
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 /// Loaded and resolved project configuration ready for `ai swarm` or `ai review`.
@@ -184,6 +189,7 @@ pub struct ResolvedProject {
     pub agents: Vec<AgentCompositionEntry>,
     pub limits: SwarmLimitsConfig,
     pub coordinator: CoordinatorConfig,
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl ResolvedProject {
@@ -719,6 +725,8 @@ pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
         );
     }
 
+    validate_mcp_servers(&cfg.mcp_servers, &format!("project file '{}'", path.display()))?;
+
     Ok(ResolvedProject {
         path: path.to_path_buf(),
         name,
@@ -729,6 +737,7 @@ pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
         agents: cfg.agents,
         limits: cfg.limits,
         coordinator: cfg.coordinator,
+        mcp_servers: cfg.mcp_servers,
     })
 }
 
@@ -805,6 +814,17 @@ pub fn render_default_project_yaml(
             "    readonly: true\n",
             "    prompt: |\n",
             "      Review teammate changes for style, logic, and security issues and share feedback via the comms server.\n",
+            "\n",
+            "# Optional MCP servers forwarded to all agents (including the coordinator).\n",
+            "# Each server's API key is read from the named host environment variable on `ai swarm`\n",
+            "# invocation and mechanically injected into container MCP config (never via the AI prompt).\n",
+            "# mcp_servers:\n",
+            "#   - name: remote-ssh\n",
+            "#     url: http://127.0.0.1:8765/mcp\n",
+            "#     api_key_env: AI_MCP_SSH_API_KEY\n",
+            "#     # auth_header: Authorization   # default: Authorization\n",
+            "#     # auth_prefix: \"Bearer \"       # default: \"Bearer \" for Authorization, \"\" otherwise\n",
+            "#     # description: Execute commands on the remote test host via SSH\n",
         ),
         name_yaml = name_yaml,
         cwd_yaml = cwd_yaml,

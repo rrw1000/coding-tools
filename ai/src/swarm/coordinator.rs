@@ -3,6 +3,7 @@ use crate::isolate::runner::{
     build_invocation, CancelToken, HostContext, Invocation, InvocationOverrides, RunOutput,
     COMMS_SOCKET_CONTAINER_PATH,
 };
+use crate::mcp::{render_mcp_prompt_section, McpServerPromptInfo};
 use crate::project::{ResolvedSwarmRole, ResolvedSwarmSpec};
 use crate::swarm::git::{SwarmGitGuard, SwarmGitPlan, WorktreeInspector};
 use crate::swarm::{
@@ -742,6 +743,7 @@ pub struct CoordinatorPromptContext<'a> {
     pub project_goal: Option<&'a str>,
     pub base_commit_short: &'a str,
     pub target_branch: Option<&'a str>,
+    pub mcp_servers: &'a [McpServerPromptInfo],
     pub limits: &'a LimitUsageSnapshot,
     pub agents: &'a [ManagedAgentSummary],
     pub iteration: usize,
@@ -810,6 +812,10 @@ pub fn build_coordinator_prompt(pctx: &CoordinatorPromptContext<'_>) -> String {
         ));
     }
     out.push('\n');
+
+    if !pctx.mcp_servers.is_empty() {
+        out.push_str(&render_mcp_prompt_section(pctx.mcp_servers));
+    }
 
     if let Some(goal) = pctx.project_goal.filter(|g| !g.trim().is_empty()) {
         out.push_str("## Project Goal\n");
@@ -1058,6 +1064,7 @@ pub fn build_first_coordinator_invocation(
         project_goal: opts.spec.project_goal.as_deref(),
         base_commit_short: &git_plan.repo.base_head_short,
         target_branch: git_plan.target_branch.as_deref(),
+        mcp_servers: &opts.base_overrides.mcp_servers,
         limits: &limits_snapshot,
         agents: &[],
         iteration: 1,
@@ -1318,6 +1325,7 @@ where
                 project_goal: opts.spec.project_goal.as_deref(),
                 base_commit_short: &git_guard.plan().repo.base_head_short,
                 target_branch: git_guard.plan().target_branch.as_deref(),
+                mcp_servers: &opts.base_overrides.mcp_servers,
                 limits: &limits_snapshot,
                 agents: &agents_snapshot,
                 iteration,

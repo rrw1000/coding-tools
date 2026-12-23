@@ -3,6 +3,15 @@ name = "ai"
 version = "0.1.0"
 edition = "2021"
 description = "CLI toolkit for AI workflows, including isolated command execution"
+default-run = "ai"
+
+[[bin]]
+name = "ai"
+path = "src/main.rs"
+
+[[bin]]
+name = "ai-mcp-ssh"
+path = "src/bin/ai-mcp-ssh.rs"
 
 [dependencies]
 anyhow = "1"

@@ -16,6 +16,49 @@ pub enum BackendKind {
     Bwrap,
 }
 
+/// Recognized isolated tool / coding agent command name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ToolName {
+    Agy,
+    Pi,
+    Other,
+}
+
+impl ToolName {
+    /// Classifies a configured command name into a [`ToolName`].
+    pub fn from_command(cmd_name: &str) -> Self {
+        match cmd_name {
+            "agy" => Self::Agy,
+            "pi" => Self::Pi,
+            _ => Self::Other,
+        }
+    }
+
+    /// Returns `true` when this tool is a supported AI coding agent (`agy` or `pi`).
+    pub fn is_agent(self) -> bool {
+        matches!(self, Self::Agy | Self::Pi)
+    }
+
+    /// Default `writable_home` setting when omitted in `isolate.yaml`.
+    pub fn default_writable_home(self) -> bool {
+        self.is_agent()
+    }
+
+    /// Default `mount_host_bin` setting for Docker when omitted in `isolate.yaml`.
+    pub fn default_mount_host_bin(self) -> bool {
+        !matches!(self, Self::Pi)
+    }
+
+    /// Canonical CLI command string for built-in agent tools, or `None` for [`ToolName::Other`].
+    pub fn as_str(self) -> Option<&'static str> {
+        match self {
+            Self::Agy => Some("agy"),
+            Self::Pi => Some("pi"),
+            Self::Other => None,
+        }
+    }
+}
+
 /// How the target working directory is exposed inside the container.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -42,6 +85,9 @@ pub struct DockerConfig {
     pub dns: Vec<String>,
     /// Optional `/dev/shm` size passed to `docker run --shm-size` (default: `"512m"`).
     pub shm_size: Option<String>,
+    /// Automatically pass `/dev/kvm` into Docker containers when accessible on the host so the
+    /// Android emulator runs with hardware KVM acceleration (default: `true`).
+    pub enable_kvm: bool,
     /// Block outbound access from the container to the host machine and local/private networks,
     /// allowing only public internet connections.
     pub block_local_network: bool,
@@ -80,6 +126,7 @@ impl Default for DockerConfig {
             network: None,
             dns: DEFAULT_DOCKER_DNS.iter().map(|s| (*s).to_string()).collect(),
             shm_size: Some(DEFAULT_DOCKER_SHM_SIZE.to_string()),
+            enable_kvm: true,
             block_local_network: true,
             cap_drop_all: true,
             no_new_privileges: true,
@@ -97,6 +144,7 @@ pub struct DockerOverrides {
     pub network: Option<String>,
     pub dns: Option<Vec<String>>,
     pub shm_size: Option<String>,
+    pub enable_kvm: Option<bool>,
     pub block_local_network: Option<bool>,
     pub cap_drop_all: Option<bool>,
     pub no_new_privileges: Option<bool>,
@@ -117,6 +165,7 @@ impl DockerConfig {
             network: ov.network.clone().or_else(|| self.network.clone()),
             dns: ov.dns.clone().unwrap_or_else(|| self.dns.clone()),
             shm_size: ov.shm_size.clone().or_else(|| self.shm_size.clone()),
+            enable_kvm: ov.enable_kvm.unwrap_or(self.enable_kvm),
             block_local_network: ov
                 .block_local_network
                 .unwrap_or(self.block_local_network),
@@ -201,9 +250,14 @@ pub struct CommandConfig {
     #[serde(default)]
     pub workdir_access: WorkdirAccess,
     /// Mount an ephemeral writable tmpfs at `$HOME` inside the container.
-    /// Defaults to `true` for `agy` and `false` for other commands when omitted.
+    /// Defaults to `true` for `agy` and `pi`, and `false` for other commands when omitted.
     #[serde(default)]
     pub writable_home: Option<bool>,
+    /// Whether to bind-mount the host `bin` binary into Docker containers.
+    /// Defaults to `false` for `pi` (which is pre-installed in the `isolate` Docker image
+    /// alongside its Node.js runtime and dependencies) and `true` for other commands.
+    #[serde(default)]
+    pub mount_host_bin: Option<bool>,
     #[serde(default)]
     pub mounts: Vec<MountConfig>,
     #[serde(default)]
@@ -242,6 +296,7 @@ docker:
   image: isolate
   block_local_network: true
   shm_size: 512m
+  enable_kvm: true
   dns:
     - 1.1.1.1
     - 8.8.8.8
@@ -290,6 +345,53 @@ commands:
       - GOOGLE_CLOUD_PROJECT
       - GOOGLE_CLOUD_QUOTA_PROJECT
       - GOOGLE_APPLICATION_CREDENTIALS
+  pi:
+    bin: pi
+    container_bin: /usr/local/bin/pi
+    mount_host_bin: false
+    workdir_access: read_write
+    writable_home: true
+    mounts:
+      - source: ~/.pi/agent
+        target: ~/.pi/agent
+        copy: true
+        optional: true
+      - source: ~/.config/gcloud/application_default_credentials.json
+        target: ~/.config/gcloud/application_default_credentials.json
+        copy: true
+        optional: true
+      - source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        readonly: true
+        optional: true
+    passthrough_env:
+      - TERM
+      - COLORTERM
+      - LANG
+      - LC_ALL
+      - ANTHROPIC_API_KEY
+      - ANTHROPIC_OAUTH_TOKEN
+      - OPENAI_API_KEY
+      - GEMINI_API_KEY
+      - GOOGLE_API_KEY
+      - OPENROUTER_API_KEY
+      - GROQ_API_KEY
+      - MISTRAL_API_KEY
+      - XAI_API_KEY
+      - DEEPSEEK_API_KEY
+      - CEREBRAS_API_KEY
+      - AZURE_OPENAI_API_KEY
+      - AZURE_OPENAI_ENDPOINT
+      - AWS_ACCESS_KEY_ID
+      - AWS_SECRET_ACCESS_KEY
+      - AWS_SESSION_TOKEN
+      - AWS_REGION
+      - AWS_DEFAULT_REGION
+      - AWS_PROFILE
+      - GOOGLE_CLOUD_PROJECT
+      - GOOGLE_CLOUD_LOCATION
+      - GOOGLE_APPLICATION_CREDENTIALS
+      - PI_CODING_AGENT_DIR
   bash:
     bin: /bin/bash
     workdir_access: read_write

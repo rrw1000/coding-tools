@@ -18,15 +18,21 @@ use ai::comms::{
     COMMS_LOG_FILENAME,
 };
 use ai::isolate::config::{
-    default_config_path, ensure_default_config, load_config, BackendKind, Config, WorkdirAccess,
+    default_config_path, ensure_default_config, load_config, BackendKind, Config, ToolName,
+    WorkdirAccess,
 };
 use ai::isolate::credentials::stage_agy_host_credentials;
 use ai::isolate::image::{
-    ensure_docker_image_ready_for, ensure_docker_image_ready_with_config, run_image_build,
+    ensure_docker_image_ready_for, ensure_docker_image_ready_with_pi, run_image_build,
 };
 use ai::isolate::runner::{
     build_invocation, resolve_commdir, resolve_docker_target, shell_escape, HostContext,
     InvocationOverrides,
+};
+use ai::mcp::{
+    next_mcp_tunnel_port, plan_mcp_forwarding_dry_run_with_pi_host,
+    prepare_mcp_forwarding_with_pi_host, resolve_host_pi_mcp_passthrough, resolve_mcp_servers,
+    MCP_TUNNEL_BASE_PORT,
 };
 use ai::project::{
     create_project_file, load_project, NewProjectOptions, ResolvedAgentInstance,
@@ -188,7 +194,7 @@ pub struct AgentArgs {
     #[arg(long, value_name = "PATH")]
     pub log_file: Option<PathBuf>,
 
-    /// Agent command to run (default: 'agy'; currently only 'agy' is supported)
+    /// Agent command to run (default: 'agy'; supported: 'agy', 'pi')
     #[arg(long, default_value = DEFAULT_AGENT_COMMAND, value_name = "COMMAND")]
     pub command: String,
 
@@ -251,7 +257,7 @@ pub struct SwarmArgs {
     #[arg(value_name = "PROJECT")]
     pub project: PathBuf,
 
-    /// Optional agent command override (defaults to per-agent command in project YAML, or 'agy')
+    /// Optional agent command override (defaults to per-agent command in project YAML, or 'agy'; supported: 'agy', 'pi')
     #[arg(value_name = "COMMAND")]
     pub command: Option<String>,
 
@@ -293,6 +299,10 @@ pub struct ReviewArgs {
     /// Override the reviewer agent name defined in the project YAML
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
+
+    /// Agent command to run (default: project coordinator.command or 'agy'; supported: 'agy', 'pi')
+    #[arg(long, value_name = "COMMAND")]
+    pub command: Option<String>,
 
     /// Path to project YAML file defining cwd, commdir, name, and prompt
     #[arg(value_name = "PROJECT")]
@@ -363,12 +373,13 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     };
 
     let ctx = ctx.with_workdir(&dir)?;
-    let staged_creds = if cmd_name == "agy" && !args.dry_run {
+    let tool = ToolName::from_command(cmd_name);
+    let staged_creds = if tool == ToolName::Agy && !args.dry_run {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
         None
     };
-    let overrides = InvocationOverrides {
+    let mut overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
         docker_container_name: None,
@@ -380,27 +391,62 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
             .map(|c| c.seed_copies())
             .unwrap_or_default(),
         extra_env: BTreeMap::new(),
+        ..InvocationOverrides::default()
     };
-    let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
+
+    let host_pi_mcp = if tool == ToolName::Pi {
+        let mcp_backend = args
+            .backend
+            .or_else(|| config.commands.get(cmd_name).and_then(|c| c.backend))
+            .unwrap_or(config.backend);
+        let mcp_block_local_network = resolve_docker_target(&config, cmd_name, &overrides)?
+            .is_some_and(|t| t.block_local_network);
+        resolve_host_pi_mcp_passthrough(
+            &ctx,
+            mcp_backend,
+            mcp_block_local_network,
+            MCP_TUNNEL_BASE_PORT,
+            &BTreeSet::new(),
+        )?
+    } else {
+        None
+    };
 
     if args.dry_run {
+        if host_pi_mcp.is_some() {
+            let mcp_dry_plan =
+                plan_mcp_forwarding_dry_run_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx);
+            mcp_dry_plan.apply_to_overrides(&mut overrides);
+        }
+        let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
         println!("{}", invocation.format_shell_command());
         return Ok(());
     }
 
     if let Some(target) = resolve_docker_target(&config, cmd_name, &overrides)? {
-        ensure_docker_image_ready_with_config(
+        ensure_docker_image_ready_with_pi(
             &target.image,
             target.block_local_network,
+            false,
+            target.require_pi,
             Some(&config_path),
         )?;
     }
 
+    let staged_mcp = prepare_mcp_forwarding_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx)?;
+    if let Some(ref mcp) = staged_mcp {
+        mcp.apply_to_overrides(&mut overrides);
+    }
+
+    let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
+
     if staged_creds
         .as_ref()
         .is_some_and(|c| c.has_temp_files())
+        || staged_mcp.is_some()
     {
         let code = invocation.run_interactive()?;
+        drop(staged_mcp);
         drop(staged_creds);
         if code != 0 {
             std::process::exit(code);
@@ -444,13 +490,14 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
     let ctx = ctx.with_workdir(&args.dir)?;
 
-    let staged_creds = if args.command == "agy" && !args.dry_run {
+    let tool = ToolName::from_command(&args.command);
+    let staged_creds = if tool == ToolName::Agy && !args.dry_run {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
         None
     };
 
-    let overrides = InvocationOverrides {
+    let mut overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
         docker_container_name: None,
@@ -462,7 +509,63 @@ fn run_agent(args: AgentArgs) -> Result<()> {
             .map(|c| c.seed_copies())
             .unwrap_or_default(),
         extra_env: BTreeMap::new(),
+        ..InvocationOverrides::default()
     };
+
+    let host_pi_mcp = if tool == ToolName::Pi {
+        let mcp_backend = args
+            .backend
+            .or_else(|| config.commands.get(&args.command).and_then(|c| c.backend))
+            .unwrap_or(config.backend);
+        let mcp_block_local_network = resolve_docker_target(&config, &args.command, &overrides)?
+            .is_some_and(|t| t.block_local_network);
+        resolve_host_pi_mcp_passthrough(
+            &ctx,
+            mcp_backend,
+            mcp_block_local_network,
+            MCP_TUNNEL_BASE_PORT,
+            &BTreeSet::new(),
+        )?
+    } else {
+        None
+    };
+
+    let inspector = GitWorktreeInspector;
+    if args.dry_run {
+        if host_pi_mcp.is_some() {
+            let mcp_dry_plan =
+                plan_mcp_forwarding_dry_run_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx);
+            mcp_dry_plan.apply_to_overrides(&mut overrides);
+        }
+        let opts = AgentOptions {
+            command: args.command.clone(),
+            name: "agent".to_string(),
+            comms_socket_dir: None,
+            teammates: Vec::new(),
+            git_coord: None,
+            prompt,
+            max_iterations: args.max_iterations,
+            overrides,
+        };
+        let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
+        println!("{}", invocation.format_shell_command());
+        return Ok(());
+    }
+
+    if let Some(target) = resolve_docker_target(&config, &args.command, &overrides)? {
+        ensure_docker_image_ready_with_pi(
+            &target.image,
+            target.block_local_network,
+            false,
+            target.require_pi,
+            Some(&config_path),
+        )?;
+    }
+
+    let staged_mcp = prepare_mcp_forwarding_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx)?;
+    if let Some(ref mcp) = staged_mcp {
+        mcp.apply_to_overrides(&mut overrides);
+    }
 
     let opts = AgentOptions {
         command: args.command.clone(),
@@ -472,23 +575,8 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         git_coord: None,
         prompt,
         max_iterations: args.max_iterations,
-        overrides: overrides.clone(),
+        overrides,
     };
-
-    let inspector = GitWorktreeInspector;
-    if args.dry_run {
-        let invocation = build_first_invocation(&config, &opts, &ctx, &inspector)?;
-        println!("{}", invocation.format_shell_command());
-        return Ok(());
-    }
-
-    if let Some(target) = resolve_docker_target(&config, &args.command, &overrides)? {
-        ensure_docker_image_ready_with_config(
-            &target.image,
-            target.block_local_network,
-            Some(&config_path),
-        )?;
-    }
 
     let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
     let result = run_agent_loop_with_log(
@@ -499,6 +587,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         &mut log_writer,
         |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
     )?;
+    drop(staged_mcp);
 
     let iter_label = if result.iterations_run == 1 {
         "iteration"
@@ -570,18 +659,27 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     // Swarms coordinate via per-agent git worktrees/branches sharing `.git`; require a git repo.
     let repo = ensure_git_repository(&ctx.cwd)?;
 
-    let merge_command = args.command.as_deref().unwrap_or(DEFAULT_AGENT_COMMAND);
-    let needs_agy_creds = !args.dry_run
-        && (spec.coordinator.command == "agy"
-            || spec.roles.iter().any(|r| r.command == "agy")
-            || (target_branch.is_some() && merge_command == "agy"));
+    let merge_command = args
+        .command
+        .as_deref()
+        .unwrap_or(spec.coordinator.command.as_str());
+    let swarm_uses_tool = |target_tool: ToolName| {
+        ToolName::from_command(&spec.coordinator.command) == target_tool
+            || spec
+                .roles
+                .iter()
+                .any(|r| ToolName::from_command(&r.command) == target_tool)
+            || (target_branch.is_some() && ToolName::from_command(merge_command) == target_tool)
+    };
+    let uses_pi = swarm_uses_tool(ToolName::Pi);
+    let needs_agy_creds = !args.dry_run && swarm_uses_tool(ToolName::Agy);
     let staged_creds = if needs_agy_creds {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
         None
     };
 
-    let base_overrides = InvocationOverrides {
+    let mut base_overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
         docker_container_name: None,
@@ -593,11 +691,58 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             .map(|c| c.seed_copies())
             .unwrap_or_default(),
         extra_env: BTreeMap::new(),
+        ..InvocationOverrides::default()
+    };
+
+    let mcp_backend = args
+        .backend
+        .or_else(|| {
+            config
+                .commands
+                .get(&spec.coordinator.command)
+                .and_then(|c| c.backend)
+        })
+        .unwrap_or(config.backend);
+    let mut mcp_block_local_network = false;
+    for cmd in std::iter::once(spec.coordinator.command.as_str())
+        .chain(spec.roles.iter().map(|r| r.command.as_str()))
+    {
+        if let Some(target) = resolve_docker_target(&config, cmd, &base_overrides)? {
+            if target.block_local_network {
+                mcp_block_local_network = true;
+                break;
+            }
+        }
+    }
+    let resolved_mcp = resolve_mcp_servers(
+        &project.mcp_servers,
+        &ctx,
+        mcp_backend,
+        mcp_block_local_network,
+    )?;
+    let host_pi_mcp = if uses_pi {
+        let exclude_names: BTreeSet<String> =
+            resolved_mcp.iter().map(|s| s.name.clone()).collect();
+        resolve_host_pi_mcp_passthrough(
+            &ctx,
+            mcp_backend,
+            mcp_block_local_network,
+            next_mcp_tunnel_port(&resolved_mcp),
+            &exclude_names,
+        )?
+    } else {
+        None
     };
 
     let inspector = GitWorktreeInspector;
 
     if args.dry_run {
+        let mcp_dry_plan = plan_mcp_forwarding_dry_run_with_pi_host(
+            &resolved_mcp,
+            host_pi_mcp.as_ref(),
+            &ctx,
+        );
+        mcp_dry_plan.apply_to_overrides(&mut base_overrides);
         let preview_instances: Vec<ResolvedAgentInstance> = spec
             .roles
             .iter()
@@ -636,6 +781,12 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             target_desc
         );
         println!("# Swarm limits: {}", format_swarm_limits_summary(&spec));
+        if !mcp_dry_plan.summary_lines.is_empty() {
+            println!("# MCP servers:");
+            for line in &mcp_dry_plan.summary_lines {
+                println!("#   - {line}");
+            }
+        }
         println!("# Comms server (logs to {})", commdir.display());
         println!("{}", comms_plan.invocation.format_shell_command());
 
@@ -697,7 +848,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     }
 
     let mut checked_images: BTreeSet<String> = BTreeSet::new();
-    let mut checked_targets: BTreeSet<(String, bool)> = BTreeSet::new();
+    let mut checked_targets: BTreeSet<(String, bool, bool)> = BTreeSet::new();
     let mut commands_to_check: Vec<&str> = vec![spec.coordinator.command.as_str()];
     for role in &spec.roles {
         commands_to_check.push(role.command.as_str());
@@ -707,11 +858,16 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     }
     for cmd in commands_to_check {
         if let Some(target) = resolve_docker_target(&config, cmd, &base_overrides)? {
-            if checked_targets.insert((target.image.clone(), target.block_local_network)) {
-                ensure_docker_image_ready_for(
+            if checked_targets.insert((
+                target.image.clone(),
+                target.block_local_network,
+                target.require_pi,
+            )) {
+                ensure_docker_image_ready_with_pi(
                     &target.image,
                     target.block_local_network,
                     true,
+                    target.require_pi,
                     Some(&config_path),
                 )?;
                 checked_images.insert(target.image);
@@ -721,6 +877,12 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     let comms_backend = args.backend.unwrap_or(config.backend);
     if comms_backend == BackendKind::Docker && !checked_images.contains(&config.docker.image) {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
+    }
+
+    let staged_mcp =
+        prepare_mcp_forwarding_with_pi_host(&resolved_mcp, host_pi_mcp.as_ref(), &ctx)?;
+    if let Some(ref mcp) = staged_mcp {
+        mcp.apply_to_overrides(&mut base_overrides);
     }
 
     let mut git_guard = SwarmGitGuard::new_dynamic(repo.clone(), target_branch.clone());
@@ -745,6 +907,11 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         "[ai swarm]   limits: {}",
         format_swarm_limits_summary(&spec)
     );
+    if let Some(ref mcp) = staged_mcp {
+        for line in mcp.summary_lines() {
+            let _ = writeln!(log_writer, "[ai swarm]   mcp server: {line}");
+        }
+    }
     let _ = writeln!(
         log_writer,
         "[ai swarm]   git repository: {} (base: {})",
@@ -985,6 +1152,8 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             Err(err)
         }
     };
+
+    drop(staged_mcp);
 
     let token_report = usage_tracker.build_report();
     match outcome {
@@ -1350,6 +1519,13 @@ fn run_review(args: ReviewArgs) -> Result<()> {
 
     let ctx = HostContext::from_current_env()?;
     let project = load_project(&args.project, &ctx.home)?;
+    let review_command = args
+        .command
+        .as_deref()
+        .or(project.coordinator.command.as_deref())
+        .unwrap_or(DEFAULT_REVIEW_AGENT)
+        .to_string();
+    validate_agent_command(&review_command)?;
     let name = match args.name {
         Some(n) => {
             validate_agent_name(&n)?;
@@ -1368,13 +1544,14 @@ fn run_review(args: ReviewArgs) -> Result<()> {
 
     let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
     let ctx = ctx.with_workdir(&project.cwd)?;
-    let staged_creds = if !args.dry_run {
+    let review_tool = ToolName::from_command(&review_command);
+    let staged_creds = if review_tool == ToolName::Agy && !args.dry_run {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
         None
     };
 
-    let base_overrides = InvocationOverrides {
+    let mut base_overrides = InvocationOverrides {
         backend: args.backend,
         docker_image: None,
         docker_container_name: None,
@@ -1386,10 +1563,48 @@ fn run_review(args: ReviewArgs) -> Result<()> {
             .map(|c| c.seed_copies())
             .unwrap_or_default(),
         extra_env: BTreeMap::new(),
+        ..InvocationOverrides::default()
+    };
+
+    let mcp_backend = args
+        .backend
+        .or_else(|| {
+            config
+                .commands
+                .get(&review_command)
+                .and_then(|c| c.backend)
+        })
+        .unwrap_or(config.backend);
+    let mcp_block_local_network = resolve_docker_target(&config, &review_command, &base_overrides)?
+        .is_some_and(|t| t.block_local_network);
+    let resolved_mcp = resolve_mcp_servers(
+        &project.mcp_servers,
+        &ctx,
+        mcp_backend,
+        mcp_block_local_network,
+    )?;
+    let host_pi_mcp = if review_tool == ToolName::Pi {
+        let exclude_names: BTreeSet<String> =
+            resolved_mcp.iter().map(|s| s.name.clone()).collect();
+        resolve_host_pi_mcp_passthrough(
+            &ctx,
+            mcp_backend,
+            mcp_block_local_network,
+            next_mcp_tunnel_port(&resolved_mcp),
+            &exclude_names,
+        )?
+    } else {
+        None
     };
 
     let inspector = GitReviewInspector;
     if args.dry_run {
+        let mcp_dry_plan = plan_mcp_forwarding_dry_run_with_pi_host(
+            &resolved_mcp,
+            host_pi_mcp.as_ref(),
+            &ctx,
+        );
+        mcp_dry_plan.apply_to_overrides(&mut base_overrides);
         let placeholder_sock_dir = allocate_socket_dir_path(&ctx);
         let comms_plan = build_comms_server_plan(
             &config,
@@ -1400,7 +1615,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
             &ctx,
         )?;
         let opts = ReviewOptions {
-            command: DEFAULT_REVIEW_AGENT.to_string(),
+            command: review_command,
             name: name.clone(),
             comms_socket_dir: placeholder_sock_dir,
             focus,
@@ -1409,6 +1624,12 @@ fn run_review(args: ReviewArgs) -> Result<()> {
             overrides: base_overrides,
         };
         let invocation = build_first_review_invocation(&config, &opts, &ctx, &inspector)?;
+        if !mcp_dry_plan.summary_lines.is_empty() {
+            println!("# MCP servers:");
+            for line in &mcp_dry_plan.summary_lines {
+                println!("#   - {line}");
+            }
+        }
         println!("# Comms server (logs to {})", commdir.display());
         println!("{}", comms_plan.invocation.format_shell_command());
         println!("\n# Review agent '{}'", name);
@@ -1417,11 +1638,12 @@ fn run_review(args: ReviewArgs) -> Result<()> {
     }
 
     let mut checked_images: BTreeSet<String> = BTreeSet::new();
-    if let Some(target) = resolve_docker_target(&config, DEFAULT_REVIEW_AGENT, &base_overrides)? {
-        ensure_docker_image_ready_for(
+    if let Some(target) = resolve_docker_target(&config, &review_command, &base_overrides)? {
+        ensure_docker_image_ready_with_pi(
             &target.image,
             target.block_local_network,
             true,
+            target.require_pi,
             Some(&config_path),
         )?;
         checked_images.insert(target.image);
@@ -1431,7 +1653,18 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
+    let staged_mcp =
+        prepare_mcp_forwarding_with_pi_host(&resolved_mcp, host_pi_mcp.as_ref(), &ctx)?;
+    if let Some(ref mcp) = staged_mcp {
+        mcp.apply_to_overrides(&mut base_overrides);
+    }
+
     let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
+    if let Some(ref mcp) = staged_mcp {
+        for line in mcp.summary_lines() {
+            let _ = writeln!(log_writer, "[ai review]   mcp server: {line}");
+        }
+    }
     let comms_guard = start_comms_server_with_log(
         &config,
         args.backend,
@@ -1441,7 +1674,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         Box::new(log_writer.clone()),
     )?;
     let opts = ReviewOptions {
-        command: DEFAULT_REVIEW_AGENT.to_string(),
+        command: review_command,
         name,
         comms_socket_dir: comms_guard.socket_dir().to_path_buf(),
         focus,
@@ -1459,6 +1692,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
     )?;
     drop(comms_guard);
+    drop(staged_mcp);
 
     let report = format_review_report(&result);
     println!("\n{report}");
@@ -1914,6 +2148,7 @@ mod tests {
         };
         assert_eq!(rev.project, PathBuf::from("project.yaml"));
         assert!(rev.name.is_none());
+        assert!(rev.command.is_none());
         assert!(rev.focus.is_empty());
         assert!(rev.base.is_none());
         assert!(rev.output.is_none());
@@ -1937,6 +2172,8 @@ mod tests {
             "/tmp/review.log",
             "--name",
             "sec_reviewer",
+            "--command",
+            "pi",
             "my-proj.yaml",
             "check",
             "error",
@@ -1953,6 +2190,7 @@ mod tests {
         assert_eq!(rev.output, Some(PathBuf::from("/tmp/review.md")));
         assert_eq!(rev.log_file, Some(PathBuf::from("/tmp/review.log")));
         assert_eq!(rev.name.as_deref(), Some("sec_reviewer"));
+        assert_eq!(rev.command.as_deref(), Some("pi"));
         assert_eq!(rev.project, PathBuf::from("my-proj.yaml"));
         assert_eq!(rev.focus, vec!["check", "error", "handling"]);
 

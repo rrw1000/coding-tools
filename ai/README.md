@@ -8,7 +8,7 @@ CLI toolkit for AI workflows, including running configured CLI commands inside a
 cargo build --release
 ```
 
-The compiled binary is at `target/release/ai`.
+The compiled binaries are at `target/release/ai` and `target/release/ai-mcp-ssh`.
 
 ## `ai build` and `ai rebuild`
 
@@ -22,7 +22,7 @@ ai rebuild
 ai rebuild --ubuntu 26.04
 ```
 
-- `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains, captive Chromium + Playwright (`playwright`, `@playwright/test`, `chromium`/`google-chrome` wrapper, `/usr/local/bin/webcheck`, ImageMagick, `xvfb`, fonts, `jq`) for visual web-app verification, the `/usr/local/sbin/isolate-net-init` firewall helper, and the inter-agent communication server (`/usr/local/sbin/isolate-comms-server`) + CLI (`/usr/local/bin/comms`) pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
+- `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains, the Pi coding agent (`@earendil-works/pi-coding-agent`, invoked as `pi`), captive Chromium + Playwright (`playwright`, `@playwright/test`, `chromium`/`google-chrome` wrapper, `/usr/local/bin/webcheck`, ImageMagick, `xvfb`, fonts, `jq`) for visual web-app verification, OpenJDK 17 + Android SDK (API 35 platform, `build-tools`, `adb`, headless Android `emulator`, pre-baked `isolate_pixel` AVD, and `/usr/local/bin/android-emu`) for observing and testing Android apps, the `/usr/local/sbin/isolate-net-init` firewall helper, and the inter-agent communication server (`/usr/local/sbin/isolate-comms-server`) + CLI (`/usr/local/bin/comms`) pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
 - `ai rebuild` forcibly rebuilds the `isolate` image from scratch (`docker build --no-cache --pull -t isolate -`), pulling the latest Ubuntu base image and installing fresh toolchains and captive browser binaries.
 - If `ai isolate`, `ai agent`, `ai swarm`, or `ai review` is run with the Docker backend before the `isolate` image exists (or if an older `isolate` image lacks local-network isolation or the communication server), it exits with an error advising you to run `ai build` or `ai rebuild`. If a configured non-`isolate` image lacks `/usr/local/sbin/isolate-net-init` (for example, from an older `~/.config/ai/isolate.yaml`), it exits with an error suggesting you delete the old config file and try again (without deleting it automatically).
 
@@ -42,6 +42,7 @@ docker:
   image: isolate
   block_local_network: true
   shm_size: 512m
+  enable_kvm: true
   dns:
     - 1.1.1.1
     - 8.8.8.8
@@ -79,6 +80,35 @@ commands:
       - COLORTERM
       - LANG
       - LC_ALL
+  pi:
+    bin: pi
+    container_bin: /usr/local/bin/pi
+    mount_host_bin: false
+    workdir_access: read_write
+    writable_home: true
+    mounts:
+      - source: ~/.pi/agent
+        target: ~/.pi/agent
+        copy: true
+        optional: true
+      - source: ~/.config/gcloud/application_default_credentials.json
+        target: ~/.config/gcloud/application_default_credentials.json
+        copy: true
+        optional: true
+      - source: /etc/ssl/certs/ca-certificates.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        readonly: true
+        optional: true
+    passthrough_env:
+      - TERM
+      - COLORTERM
+      - LANG
+      - LC_ALL
+      - ANTHROPIC_API_KEY
+      - OPENAI_API_KEY
+      - GEMINI_API_KEY
+      - OPENROUTER_API_KEY
+      - PI_CODING_AGENT_DIR
   bash:
     bin: /bin/bash
     workdir_access: read_write
@@ -107,9 +137,11 @@ commands:
 ```bash
 ai isolate <DIR> <COMMAND> [ARGS...]
 ai isolate . agy [ARGS...]
+ai isolate . pi [ARGS...]
 ai isolate /path/to/project bash [ARGS...]
 ai isolate --list
 ai isolate --dry-run . agy --help
+ai isolate --dry-run . pi --help
 ai isolate --backend bwrap --dry-run . agy
 ```
 
@@ -117,14 +149,16 @@ Notes:
 - Arguments after `<COMMAND>` are passed verbatim to `<COMMAND>` (including `--help` and `--version`).
 - By default (`docker.block_local_network: true`), containers run `/usr/local/sbin/isolate-net-init` inside the container's network namespace to block outbound connections to the host machine and all local/private/link-local/CGNAT/multicast networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`, `100.64.0.0/10`, `169.254.0.0/16`, `fc00::/7`, `fe80::/10`, Docker bridge subnets/gateways, and any public IPs assigned directly to the host) while allowing public internet access and using public DNS (`1.1.1.1`, `8.8.8.8`), then drop all privileges and capabilities via `setpriv` before `exec`ing `<COMMAND>`. If firewall setup fails, container startup fails closed.
 - When running `agy` (via `ai isolate`, `ai agent`, `ai swarm`, or `ai review`), the container receives an ephemeral writable `$HOME` (`tmpfs`), and host config/credentials (`~/.gemini/config`, `~/.gemini/antigravity-cli`, `~/.config/antigravity`, `~/.config/gcloud/application_default_credentials.json`, plus `GEMINI_API_KEY` / `GOOGLE_API_KEY` / `AGY_ADC_AUTH` / `GOOGLE_APPLICATION_CREDENTIALS`) are staged read-only and copied into `$HOME` at container startup so `agy` cannot modify the host home directory directly. If the host stores `agy`'s OAuth token in the Linux Secret Service keyring (GNOME Keyring / KWallet) rather than on disk, `ai` automatically extracts it on the host into a temporary `0600` file under `$XDG_RUNTIME_DIR` (cleaned up on exit) and copies it into the container's `~/.gemini/antigravity-cli/` at startup.
+- When running `pi` (the Pi coding agent, `@earendil-works/pi-coding-agent`, via `ai isolate`, `ai agent --command pi`, `ai swarm ... pi`, `ai review --command pi`, or `command: pi` in `project.yaml`), the container receives an ephemeral writable `$HOME` (`tmpfs`), executes the pre-installed `/usr/local/bin/pi` from the `isolate` Docker image (or resolves host `pi` from `PATH` under `--backend bwrap`), copies `~/.pi/agent` (and `$PI_CODING_AGENT_DIR` / `GOOGLE_APPLICATION_CREDENTIALS` if set) read-only at startup without modifying host `$HOME`, and forwards standard provider API key environment variables (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, `GEMINI_API_KEY`, `OPENROUTER_API_KEY`, etc.). Any host-configured HTTP MCP servers in `~/.pi/agent/mcp.json` (including `${VAR}` / `$env:VAR` header interpolation and loopback/LAN endpoints) are automatically staged (`0600`) and tunneled over `/run/isolate-mcp` while keeping `docker.block_local_network: true` enforced.
 - **Visual web-app verification inside the container**: The `isolate` image pre-installs Playwright (`playwright` and `@playwright/test` globally with `NODE_PATH=/usr/local/lib/node_modules`), a captive Chromium browser (`PLAYWRIGHT_BROWSERS_PATH=/usr/local/share/ms-playwright`, wrapped for `--cap-drop=ALL --security-opt=no-new-privileges:true` and aliased at `chromium` / `google-chrome` / `chrome` with `CHROME_BIN` and `PUPPETEER_EXECUTABLE_PATH`), `docker.shm_size: 512m`, fonts (`fonts-liberation`, `fonts-dejavu-core`, `fonts-noto-color-emoji`), ImageMagick (`compare`, `identify`), `xvfb-run`, `jq`, and the `/usr/local/bin/webcheck` helper (`webcheck capture`, `webcheck diff`, `webcheck doctor`). Loopback (`127.0.0.1`/`localhost`) inside the container is allowed while host/LAN access remains blocked, so agents can start local dev servers or serve static directories, capture desktop/mobile screenshots, inspect console/network/broken-image/overflow errors, and view screenshots directly.
+- **Android app emulation & observation inside the container**: The `isolate` image pre-installs OpenJDK 17, the Android SDK (`ANDROID_HOME=/usr/local/android-sdk`), `adb`, `emulator`, API 35 platform & build-tools, a Google APIs system image matching the container architecture (`x86_64` or `arm64-v8a`), a pre-baked Pixel AVD template (`isolate_pixel` under `/usr/local/share/android-avd`), and `/usr/local/bin/android-emu` (`start`, `stop`, `install`, `screenshot`, `ui-dump`, `tap`, `swipe`, `text`, `key`, `logcat`, `doctor`). By default (`docker.enable_kvm: true`), if the host user has read/write access to `/dev/kvm`, `ai` automatically passes `--device /dev/kvm:/dev/kvm` and the host `kvm` group into the container for hardware-accelerated emulation; on hosts without `/dev/kvm`, `android-emu` falls back to software emulation (`-no-accel`) automatically.
 - On Ubuntu 24.04+, `bwrap` may fail if `kernel.apparmor_restrict_unprivileged_userns=1` is active; `docker` is the default backend for this reason.
 
 ## `ai agent`
 
 Runs a single AI coding agent autonomously inside an isolated container directly against a target directory, without needing a project YAML file or communication server.
 
-Currently only `agy` is supported as an agent command (the default; passing `--command bash` or another command exits with an error).
+Both `agy` (default) and `pi` are supported as agent commands (passing `--command bash` or another command exits with an error).
 
 ### Usage
 
@@ -133,6 +167,7 @@ ai agent [OPTIONS] <DIR> <PROMPT...>
 ai agent . "Add unit tests for the parser"
 ai agent /path/to/repo fix the login bug
 ai agent --command agy --max-iterations 5 . "Refactor error handling"
+ai agent --command pi . "Add unit tests for the parser"
 ai agent --readonly . "Audit error handling and summarize findings"
 ai agent --dry-run . "Add unit tests"
 ai agent --no-prompt --log-file /tmp/agent.log . "Add unit tests"
@@ -142,7 +177,7 @@ ai agent --backend bwrap . "Add unit tests"
 ### How it works
 
 1. Reuses `~/.config/ai/isolate.yaml` and `ai isolate`'s container isolation (`isolate` Docker image, tmpfs `$HOME`, staged config/credential copies, `<DIR>` mount, `--readonly`, `--backend`, `--config`).
-2. Runs `agy` non-interactively (`--dangerously-skip-permissions --output-format stream-json --print <prompt>`) up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and prior summaries into each iteration.
+2. Runs the agent non-interactively (`agy --dangerously-skip-permissions --output-format stream-json --print <prompt>` or `pi --mode json --no-session --print <prompt>`) up to `--max-iterations` (default: 10), feeding host-side `git status` / `git diff --stat` and prior summaries into each iteration.
 3. Streams a live per-iteration activity log prefixed with `[ai agent]` to `stderr` (and optionally `--log-file <PATH>`), including per-invocation token usage (`input`, `output`, `thinking`, `cache_read`, and `total` tokens).
 4. Displays the working-tree diff summary and prepared commit message, saves the message to `<git-dir>/AI_AGENT_COMMIT_MSG`, and (in an interactive terminal without `--no-prompt`) asks for approval before staging and committing under `<DIR>`.
 
@@ -210,7 +245,7 @@ agents:
   - `max_total_agents`: optional maximum total number of worker agent starts allowed across the entire swarm run.
 - Optional `coordinator:` stanza:
   - `name`: coordinator agent name (default: `coordinator`; must not collide with any worker role name).
-  - `command`: coordinator command (default: `agy`).
+  - `command`: coordinator command (default: `agy`; supported: `agy`, `pi`).
   - `max_iterations`: maximum number of coordinator turns (default: `20`; overridable via `ai swarm --coordinator-max-iterations <N>`).
   - `prompt`: optional extra coordination instructions appended to the coordinator prompt.
 - If `name` is omitted in a hand-written YAML file, it defaults to a sanitized form of the file stem (or parent directory for `project.yaml`).
@@ -218,18 +253,27 @@ agents:
   - `name`: worker role name (must be unique and not collide with `coordinator.name`).
   - `count` (alias `max_concurrent`): maximum concurrent instances of this role allowed to run at once (default: `1`).
   - `max_total`: optional maximum total starts of this role across the entire swarm run.
-  - `command`: agent command to run (default: `agy`).
+  - `command`: agent command to run (default: `agy`; supported: `agy`, `pi`).
   - `prompt`: role-specific prompt (combined with the top-level `prompt` when both are set).
   - `readonly`: mount `cwd` read-only for this role (default: `false`; enforced strictly by the host).
   - `max_iterations`: optional per-role cap on iterations per worker instance (default: `--max-iterations`).
 - Omitting `agents:` (or setting `agents: []`) defines a single worker role using the top-level `name` and `prompt` (`count: 1`).
+- Optional `mcp_servers:` stanza forwards API-key-authenticated Streamable HTTP MCP servers mechanically to every agent (including the coordinator, worker roles, merge-resolution agents, and `ai review`):
+  - `name`: unique MCP server identifier written into `mcp_config.json`.
+  - `url`: `http://` or `https://` Streamable HTTP MCP endpoint (e.g. `http://127.0.0.1:8765/mcp` or `https://mcp.example.com/mcp`).
+  - `api_key_env`: name of the host environment variable that holds the API key when `ai swarm` (or `ai review`) is invoked; `ai` exits with an error if the variable is unset or empty.
+  - `auth_header`: optional HTTP header name carrying the API key (default: `Authorization`).
+  - `auth_prefix`: optional prefix prepended to the API key in `auth_header` (default: `"Bearer "` when `auth_header` is `Authorization`, or `""` for custom headers like `X-API-Key`).
+  - `headers`: optional map of extra static HTTP headers.
+  - `description`: optional non-secret description surfaced to agents alongside the server name.
+  - **Mechanical credential forwarding & network isolation**: On invocation, `ai` reads each `api_key_env` on the host, merges the server entries into private `0600` staged MCP config files (cleaned up on exit), and copies them into `~/.gemini/config/mcp_config.json` (for `agy`) and `~/.pi/agent/mcp.json` (or `$PI_CODING_AGENT_DIR/mcp.json`, for `pi`) inside every container at startup (never passing the key via the AI prompt, container CLI arguments, or `--dry-run` output). For Docker containers targeting host-local (`127.0.0.1`/`localhost`/`::1`) or private/host-blocked addresses, `ai` automatically bridges traffic through a host-side Unix-socket TCP tunnel mounted at `/run/isolate-mcp` so `docker.block_local_network: true` stays fully enforced.
 - `ai project new` refuses to overwrite an existing file unless `--force` is passed.
 
 ## `ai swarm`
 
 Runs a coordinator-managed swarm of AI coding agents autonomously inside isolated containers built from `~/.config/ai/isolate.yaml` for the project's `cwd`, coordinating code changes via per-agent git worktrees/branches (sharing the repository's `.git` object store) and routing inter-agent messages through a dedicated containerized communication server that progressively logs all communications into `<commdir>/comms.json`.
 
-`cwd` **must** be inside a git repository with at least one commit; `ai swarm` exits with an error if it is not. Currently only `agy` is supported as an agent command (using `bash` or other commands exits with an error).
+`cwd` **must** be inside a git repository with at least one commit; `ai swarm` exits with an error if it is not. Both `agy` and `pi` are supported as agent commands (including mixed swarms where different roles use `agy` and `pi`; using `bash` or other commands exits with an error).
 
 ### Usage
 
@@ -237,6 +281,7 @@ Runs a coordinator-managed swarm of AI coding agents autonomously inside isolate
 ai swarm <PROJECT> [COMMAND] [PROMPT...]
 ai swarm project.yaml
 ai swarm project.yaml agy
+ai swarm project.yaml pi
 ai swarm project.yaml agy "Override shared project prompt on the command line"
 ai swarm --name coder-2 solo-project.yaml
 ai swarm --branch feature/widgets project.yaml
@@ -258,7 +303,7 @@ ai swarm --backend bwrap project.yaml
 5. The coordinator manages worker lifetimes by emitting structured `start` and `stop` actions (plus a `<wait>` mode: `any`, `all`, `step`, or `none`) in `<ai_coordinator_status>`.
 6. **Programmatic limit enforcement**: Before starting any worker, the host orchestrator validates the request independently of the coordinator against all project limits (allowed roles, global & per-role concurrency caps, global & per-role total-start caps, per-role `max_iterations` cap, `readonly` immutability, and unique/non-reserved agent names). Any action that would exceed a limit is rejected and reported back to the coordinator on its next turn.
 7. For each approved `start`, the host dynamically creates an isolated temporary git worktree + branch (`swarm/<run-id>/<agent-name>`) branched from `HEAD` for writable roles (or mounts the repository read-only for `readonly: true` roles) and spawns the worker container concurrently. For each `stop`, the host immediately cancels and terminates the worker's running container (`docker stop` / signal kill), frees its active concurrency slot, and marks it stopped.
-8. Streams a live activity log for the coordinator, workers, and comms server to `stderr` (and optionally `--log-file <PATH>`), prefixed with `[ai swarm:<name>]`, including per-invocation token usage from `agy --output-format stream-json`.
+8. Streams a live activity log for the coordinator, workers, and comms server to `stderr` (and optionally `--log-file <PATH>`), prefixed with `[ai swarm:<name>]`, including per-invocation token usage from `agy --output-format stream-json` or `pi --mode json`.
 9. Stops the communication server cleanly once the coordinator finishes (`<done>true</done>` with no running workers), auto-commits any leftover uncommitted edits in completed writable worktrees onto their branches, and removes temporary worktrees (pruning empty branches with no commits).
 10. If `branch` is configured in `<PROJECT>` (or passed via `--branch <BRANCH>`) and the coordinator succeeds, merges all **completed** worker branches with commits into that target branch inside a temporary merge worktree (excluding stopped or failed worker branches; creating the target branch from the swarm base commit if it does not yet exist):
     - Attempts a fast host-side `git merge` for each branch first.
@@ -269,13 +314,14 @@ ai swarm --backend bwrap project.yaml
 
 ## `ai review`
 
-Invokes the `agy` agent inside the same isolated container infrastructure used by `ai swarm` to perform a code review for **style, logic, and security** issues, with the project's `cwd` mounted **read-only** so the reviewer cannot modify your working tree and connected to the containerized communication server so all reviewer messages are logged progressively to `<commdir>/comms.json`.
+Invokes the `agy` (default) or `pi` agent inside the same isolated container infrastructure used by `ai swarm` to perform a code review for **style, logic, and security** issues, with the project's `cwd` mounted **read-only** so the reviewer cannot modify your working tree and connected to the containerized communication server so all reviewer messages are logged progressively to `<commdir>/comms.json`.
 
 ### Usage
 
 ```bash
 ai review <PROJECT> [FOCUS...]
 ai review project.yaml
+ai review --command pi project.yaml
 ai review --name reviewer-1 project.yaml
 ai review --base main project.yaml
 ai review --base HEAD~1 project.yaml "focus on concurrency and error handling"
@@ -293,3 +339,31 @@ ai review --backend bwrap project.yaml
    - Without `--base`: reviews uncommitted working tree changes if dirty, the latest commit (`HEAD`) if the working tree is clean, or the directory directly if not in a git repository.
 4. Streams live per-iteration progress (including per-invocation token usage) to `stderr` (and optionally `--log-file <PATH>`) while iterating up to `--max-iterations` (default: 3) until the reviewer emits a structured `<ai_review_status>` block with `<done>true</done>`, `<verdict>` (`approve`, `comment`, or `request_changes`), `<summary>`, and style/logic/security `<findings>`.
 5. Stops the communication server, prints the formatted review report (including total token usage) to `stdout`, and optionally saves it to `--output <PATH>`.
+
+## `ai-mcp-ssh` (Example SSH MCP Server)
+
+Built alongside `ai`, `ai-mcp-ssh` is an example API-key-authenticated Streamable HTTP MCP server that runs on the host and executes commands on a remote machine over SSH (exposing the `ssh_exec` tool) using a configured SSH private key file, username, and IP address/host.
+
+### Usage
+
+```bash
+export AI_MCP_SSH_API_KEY="$(openssl rand -hex 32)"
+ai-mcp-ssh \
+  --key ~/.ssh/id_ed25519 \
+  --user ubuntu \
+  --host 192.0.2.10 \
+  --listen 127.0.0.1:8765 \
+  --api-key-env AI_MCP_SSH_API_KEY
+```
+
+Then configure it in `project.yaml`:
+
+```yaml
+mcp_servers:
+  - name: remote-ssh
+    url: http://127.0.0.1:8765/mcp
+    api_key_env: AI_MCP_SSH_API_KEY
+    description: Execute commands on the remote test host via SSH
+```
+
+And invoke `ai swarm project.yaml` with `AI_MCP_SSH_API_KEY` exported in your shell. Both the coordinator and all worker agents receive the authenticated MCP configuration mechanically and can invoke `ssh_exec` without having access to the host SSH private key or general LAN access.

@@ -6,7 +6,8 @@ use std::fs;
 use std::path::Path;
 use std::sync::Mutex;
 
-/// Token usage counters reported by an `agy` invocation (`--output-format stream-json` or `json`).
+/// Token usage counters reported by an agent invocation (`agy --output-format stream-json`/`json`
+/// or `pi --mode json`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     #[serde(default)]
@@ -65,32 +66,37 @@ impl fmt::Display for TokenUsage {
     }
 }
 
-/// Parsed output of a single `agy` invocation.
+/// Parsed output of a single agent invocation (`agy` or `pi`).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct AgyInvocationOutput {
-    /// Assistant response text extracted from `stream-json` / `json` (or raw plain-text stdout).
+    /// Assistant response text extracted from `agy` `stream-json`/`json`, `pi --mode json`,
+    /// or raw plain-text stdout.
     pub text: String,
     /// Token usage reported for this invocation, if any.
     pub usage: Option<TokenUsage>,
-    /// Conversation ID emitted by `agy`, if present.
+    /// Conversation or session ID emitted by the agent, if present.
     pub conversation_id: Option<String>,
-    /// Duration reported by `agy`, if present.
+    /// Duration reported by the agent, if present.
     pub duration_seconds: Option<f64>,
-    /// Number of model turns reported by `agy`, if present.
+    /// Number of model turns reported by the agent, if present.
     pub num_turns: Option<u64>,
-    /// Error message reported inside `agy`'s JSON stream, if present.
+    /// Error message reported inside the agent's JSON stream, if present.
     pub error: Option<String>,
 }
 
-/// Streaming parser for `agy --output-format stream-json` (with automatic fallback for
-/// `--output-format json` and plain-text output).
+/// Alias for [`AgyInvocationOutput`] representing parsed output from any supported agent (`agy` or `pi`).
+pub type AgentInvocationOutput = AgyInvocationOutput;
+
+/// Streaming parser for `agy --output-format stream-json` (and `--output-format json`),
+/// `pi --mode json` JSONL event streams, and plain-text output.
 ///
 /// Feeds assistant response lines to callers in real time as `text_delta` chunks arrive while
-/// extracting `TokenUsage` from the final `result` event (falling back to the sum of per-step
-/// `step_update` usages if an invocation terminates or is cancelled before emitting `result`).
+/// extracting `TokenUsage` from completion events (falling back to per-step / per-message usages
+/// if an invocation terminates or is cancelled early).
 #[derive(Debug, Default)]
 pub struct AgyStreamParser {
     saw_json_protocol: bool,
+    saw_pi_protocol: bool,
     saw_any_line: bool,
     emitted_any_delta: bool,
     line_buf: String,
@@ -99,11 +105,20 @@ pub struct AgyStreamParser {
     result_usage: Option<TokenUsage>,
     step_usage: BTreeMap<u64, TokenUsage>,
     anonymous_step_usage: Vec<TokenUsage>,
+    pi_assistant_texts: Vec<String>,
+    pi_accumulated_usage: TokenUsage,
+    pi_has_usage: bool,
+    pi_recorded_assistant_messages: u64,
+    pi_saw_assistant_msg_end_in_turn: bool,
+    pi_needs_newline_before_delta: bool,
     conversation_id: Option<String>,
     duration_seconds: Option<f64>,
     num_turns: Option<u64>,
     error: Option<String>,
 }
+
+/// Alias for [`AgyStreamParser`] supporting both `agy` and `pi` JSON event streams.
+pub type AgentStreamParser = AgyStreamParser;
 
 impl AgyStreamParser {
     /// Creates a fresh streaming parser for a single `agy` invocation.
@@ -161,11 +176,18 @@ impl AgyStreamParser {
                 for line in resp.lines() {
                     on_text_line(line);
                 }
+            } else if self.saw_pi_protocol && !self.pi_assistant_texts.is_empty() {
+                let joined = self.pi_assistant_texts.join("\n");
+                for line in joined.lines() {
+                    on_text_line(line);
+                }
             }
         }
 
         let usage = if let Some(u) = self.result_usage {
             Some(u)
+        } else if self.pi_has_usage {
+            Some(self.pi_accumulated_usage)
         } else if !self.step_usage.is_empty() || !self.anonymous_step_usage.is_empty() {
             let mut sum = TokenUsage::default();
             for u in self.step_usage.values() {
@@ -184,18 +206,27 @@ impl AgyStreamParser {
                 Some(resp) if !resp.is_empty() => resp,
                 Some(_) if !self.accumulated_text.is_empty() => self.accumulated_text,
                 Some(resp) => resp,
+                None if !self.accumulated_text.is_empty() => self.accumulated_text,
+                None if self.saw_pi_protocol && !self.pi_assistant_texts.is_empty() => {
+                    self.pi_assistant_texts.join("\n")
+                }
                 None => self.accumulated_text,
             }
         } else {
             raw_stdout.to_string()
         };
 
+        let num_turns = self.num_turns.or_else(|| {
+            (self.saw_pi_protocol && self.pi_recorded_assistant_messages > 0)
+                .then_some(self.pi_recorded_assistant_messages)
+        });
+
         AgyInvocationOutput {
             text,
             usage,
             conversation_id: self.conversation_id,
             duration_seconds: self.duration_seconds,
-            num_turns: self.num_turns,
+            num_turns,
             error: self.error,
         }
     }
@@ -290,6 +321,14 @@ impl AgyStreamParser {
             return true;
         }
 
+        // Pi `--mode json` JSONL event stream:
+        // `{"type":"session"|"agent_start"|"turn_start"|"message_start"|"message_update"|"message_end"|"turn_end"|"agent_end"|...}`
+        if let Some(pi_type) = map.get("type").and_then(serde_json::Value::as_str) {
+            if self.try_handle_pi_event(pi_type, map, on_text_line) {
+                return true;
+            }
+        }
+
         // Single-object `--output-format json` payload:
         // `{"conversation_id":"...","status":"SUCCESS","response":"...","usage":{...}}`
         let looks_like_single_json = (map.contains_key("response") || map.contains_key("usage"))
@@ -303,6 +342,210 @@ impl AgyStreamParser {
         }
 
         false
+    }
+
+    fn try_handle_pi_event<F>(
+        &mut self,
+        pi_type: &str,
+        map: &serde_json::Map<String, serde_json::Value>,
+        on_text_line: &mut F,
+    ) -> bool
+    where
+        F: FnMut(&str),
+    {
+        let recognized = match pi_type {
+            "session" => {
+                self.saw_pi_protocol
+                    || map.contains_key("id")
+                    || map.contains_key("version")
+                    || map.contains_key("cwd")
+            }
+            "agent_start"
+            | "agent_end"
+            | "turn_start"
+            | "turn_end"
+            | "message_start"
+            | "message_update"
+            | "message_end"
+            | "tool_execution_start"
+            | "tool_execution_update"
+            | "tool_execution_end"
+            | "auto_compaction_start"
+            | "auto_compaction_end"
+            | "auto_retry_start"
+            | "auto_retry_end"
+            | "extension_error" => true,
+            _ => false,
+        };
+        if !recognized {
+            return false;
+        }
+
+        self.saw_json_protocol = true;
+        self.saw_pi_protocol = true;
+
+        match pi_type {
+            "session" => {
+                if let Some(id) = map.get("id").and_then(serde_json::Value::as_str) {
+                    if self.conversation_id.is_none() && !id.is_empty() {
+                        self.conversation_id = Some(id.to_string());
+                    }
+                }
+            }
+            "turn_start" => {
+                self.pi_saw_assistant_msg_end_in_turn = false;
+            }
+            "message_update" => {
+                if let Some(ame) = map
+                    .get("assistantMessageEvent")
+                    .and_then(serde_json::Value::as_object)
+                {
+                    let sub_type = ame
+                        .get("type")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("");
+                    match sub_type {
+                        "text_delta" => {
+                            if let Some(delta) = ame.get("delta").and_then(serde_json::Value::as_str)
+                            {
+                                if self.pi_needs_newline_before_delta {
+                                    self.pi_needs_newline_before_delta = false;
+                                    if !delta.starts_with('\n')
+                                        && !self.accumulated_text.ends_with('\n')
+                                    {
+                                        self.accumulated_text.push('\n');
+                                    }
+                                }
+                                self.push_text_delta(delta, on_text_line);
+                            }
+                        }
+                        "error" => {
+                            let err_msg = ame
+                                .get("error")
+                                .and_then(serde_json::Value::as_object)
+                                .and_then(|e| {
+                                    e.get("errorMessage")
+                                        .or_else(|| e.get("message"))
+                                        .and_then(serde_json::Value::as_str)
+                                })
+                                .or_else(|| ame.get("errorMessage").and_then(serde_json::Value::as_str))
+                                .or_else(|| ame.get("reason").and_then(serde_json::Value::as_str));
+                            if let Some(err) = err_msg {
+                                if !err.trim().is_empty() {
+                                    self.error = Some(err.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "message_end" => {
+                if let Some(msg) = map.get("message").and_then(serde_json::Value::as_object) {
+                    if msg.get("role").and_then(serde_json::Value::as_str) == Some("assistant") {
+                        if !self.line_buf.is_empty() {
+                            let trailing =
+                                self.line_buf.trim_end_matches(['\r', '\n']).to_string();
+                            self.line_buf.clear();
+                            on_text_line(&trailing);
+                        }
+                        if !self.accumulated_text.is_empty() {
+                            self.pi_needs_newline_before_delta = true;
+                        }
+                        self.pi_saw_assistant_msg_end_in_turn = true;
+                        self.pi_recorded_assistant_messages += 1;
+                        self.ingest_pi_assistant_message(msg);
+                    }
+                }
+            }
+            "turn_end" => {
+                if !self.pi_saw_assistant_msg_end_in_turn {
+                    if let Some(msg) = map.get("message").and_then(serde_json::Value::as_object) {
+                        if msg.get("role").and_then(serde_json::Value::as_str) == Some("assistant") {
+                            self.pi_recorded_assistant_messages += 1;
+                            self.ingest_pi_assistant_message(msg);
+                        }
+                    }
+                }
+                self.pi_saw_assistant_msg_end_in_turn = false;
+            }
+            "agent_end" => {
+                if let Some(msgs) = map.get("messages").and_then(serde_json::Value::as_array) {
+                    if self.pi_recorded_assistant_messages == 0 {
+                        for m in msgs {
+                            if let Some(obj) = m.as_object() {
+                                if obj.get("role").and_then(serde_json::Value::as_str)
+                                    == Some("assistant")
+                                {
+                                    self.pi_recorded_assistant_messages += 1;
+                                    self.ingest_pi_assistant_message(obj);
+                                }
+                            }
+                        }
+                    } else if self.error.is_none() {
+                        for m in msgs.iter().rev() {
+                            if let Some(obj) = m.as_object() {
+                                if obj.get("role").and_then(serde_json::Value::as_str)
+                                    == Some("assistant")
+                                {
+                                    self.extract_pi_error(obj);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            "extension_error" if self.error.is_none() => {
+                if let Some(err) = map
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .or_else(|| map.get("message").and_then(serde_json::Value::as_str))
+                {
+                    if !err.trim().is_empty() {
+                        self.error = Some(err.to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        true
+    }
+
+    fn ingest_pi_assistant_message(
+        &mut self,
+        msg: &serde_json::Map<String, serde_json::Value>,
+    ) {
+        if let Some(usage_val) = msg.get("usage") {
+            if let Some(usage) = parse_pi_usage_value(usage_val) {
+                self.pi_accumulated_usage.add_assign(&usage);
+                self.pi_has_usage = true;
+            }
+        }
+        let text = extract_pi_message_text(msg);
+        if !text.is_empty() {
+            self.pi_assistant_texts.push(text);
+        }
+        self.extract_pi_error(msg);
+    }
+
+    fn extract_pi_error(&mut self, msg: &serde_json::Map<String, serde_json::Value>) {
+        if let Some(err) = msg
+            .get("errorMessage")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| msg.get("error").and_then(serde_json::Value::as_str))
+        {
+            if !err.trim().is_empty() {
+                self.error = Some(err.to_string());
+                return;
+            }
+        }
+        if msg.get("stopReason").and_then(serde_json::Value::as_str) == Some("error")
+            && self.error.is_none()
+        {
+            self.error = Some("pi stopped with stopReason=error".to_string());
+        }
     }
 
     fn ingest_result_fields(&mut self, obj: &serde_json::Map<String, serde_json::Value>) {
@@ -369,9 +612,104 @@ fn parse_usage_value(val: &serde_json::Value) -> Option<TokenUsage> {
         .map(TokenUsage::normalized)
 }
 
-/// Convenience helper for parsing complete `agy` stdout without live streaming callbacks.
+fn parse_pi_usage_value(val: &serde_json::Value) -> Option<TokenUsage> {
+    let obj = val.as_object()?;
+    let has_any = obj.contains_key("input")
+        || obj.contains_key("input_tokens")
+        || obj.contains_key("inputTokens")
+        || obj.contains_key("output")
+        || obj.contains_key("output_tokens")
+        || obj.contains_key("outputTokens")
+        || obj.contains_key("totalTokens")
+        || obj.contains_key("total_tokens")
+        || obj.contains_key("cacheRead")
+        || obj.contains_key("cache_read")
+        || obj.contains_key("reasoning");
+    if !has_any {
+        return None;
+    }
+
+    let input = obj
+        .get("input")
+        .or_else(|| obj.get("input_tokens"))
+        .or_else(|| obj.get("inputTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let output = obj
+        .get("output")
+        .or_else(|| obj.get("output_tokens"))
+        .or_else(|| obj.get("outputTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let thinking = obj
+        .get("reasoning")
+        .or_else(|| obj.get("thinking"))
+        .or_else(|| obj.get("thinking_tokens"))
+        .or_else(|| obj.get("reasoningTokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_read = obj
+        .get("cacheRead")
+        .or_else(|| obj.get("cache_read"))
+        .or_else(|| obj.get("cache_read_tokens"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let cache_write = obj
+        .get("cacheWrite")
+        .or_else(|| obj.get("cache_write"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    let mut total = obj
+        .get("totalTokens")
+        .or_else(|| obj.get("total_tokens"))
+        .or_else(|| obj.get("total"))
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+
+    if total == 0 && (input > 0 || output > 0 || cache_read > 0 || cache_write > 0) {
+        total = input
+            .saturating_add(output)
+            .saturating_add(cache_read)
+            .saturating_add(cache_write);
+    }
+
+    Some(TokenUsage {
+        input_tokens: input,
+        output_tokens: output,
+        thinking_tokens: thinking,
+        cache_read_tokens: cache_read,
+        total_tokens: total,
+    })
+}
+
+fn extract_pi_message_text(msg: &serde_json::Map<String, serde_json::Value>) -> String {
+    match msg.get("content") {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(serde_json::Value::Array(blocks)) => {
+            let mut out = String::new();
+            for block in blocks {
+                if let Some(obj) = block.as_object() {
+                    if obj.get("type").and_then(serde_json::Value::as_str) == Some("text") {
+                        if let Some(text) = obj.get("text").and_then(serde_json::Value::as_str) {
+                            out.push_str(text);
+                        }
+                    }
+                }
+            }
+            out
+        }
+        _ => String::new(),
+    }
+}
+
+/// Convenience helper for parsing complete `agy` or `pi` stdout without live streaming callbacks.
 pub fn parse_agy_output(raw_stdout: &str) -> AgyInvocationOutput {
     AgyStreamParser::new().finish(raw_stdout, |_| {})
+}
+
+/// Convenience alias for [`parse_agy_output`] supporting both `agy` and `pi` stdout formats.
+pub fn parse_agent_output(raw_stdout: &str) -> AgentInvocationOutput {
+    parse_agy_output(raw_stdout)
 }
 
 /// Outcome status of a single recorded agent invocation.

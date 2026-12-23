@@ -4,10 +4,12 @@ use ai::isolate::config::{
     DEFAULT_DOCKER_SHM_SIZE, DEFAULT_ISOLATE_IMAGE,
 };
 use ai::isolate::image::{
-    generate_dockerfile, plan_image_build, ISOLATE_BROWSER_LABEL, ISOLATE_CHROME_WRAPPER_PATH,
-    ISOLATE_CHROME_WRAPPER_SCRIPT, ISOLATE_NET_INIT_LABEL, ISOLATE_NET_INIT_PATH,
-    ISOLATE_NET_INIT_SCRIPT, ISOLATE_WEBCHECK_CLI_PATH, ISOLATE_WEBCHECK_CLI_SCRIPT,
-    PLAYWRIGHT_BROWSERS_PATH,
+    generate_dockerfile, plan_image_build, ANDROID_AVD_TEMPLATE_DIR, ANDROID_DEFAULT_API_LEVEL,
+    ANDROID_DEFAULT_AVD_NAME, ANDROID_HOME_PATH, ISOLATE_ANDROID_EMU_CLI_PATH,
+    ISOLATE_ANDROID_EMU_CLI_SCRIPT, ISOLATE_ANDROID_LABEL, ISOLATE_BROWSER_LABEL,
+    ISOLATE_CHROME_WRAPPER_PATH, ISOLATE_CHROME_WRAPPER_SCRIPT, ISOLATE_NET_INIT_LABEL,
+    ISOLATE_NET_INIT_PATH, ISOLATE_NET_INIT_SCRIPT, ISOLATE_WEBCHECK_CLI_PATH,
+    ISOLATE_WEBCHECK_CLI_SCRIPT, PLAYWRIGHT_BROWSERS_PATH,
 };
 use ai::isolate::runner::{
     build_invocation, is_statically_blocked_ipv4, is_statically_blocked_ipv6, resolve_docker_image,
@@ -67,6 +69,7 @@ fn make_ctx(tmp: &Path, is_tty: bool) -> (HostContext, PathBuf, PathBuf) {
         path_env: Some(bin_dir.into_os_string()),
         env_vars,
         host_non_private_ips: Vec::new(),
+        kvm_gid: None,
     };
     (ctx, home, agy_bin)
 }
@@ -1927,4 +1930,367 @@ module.exports = {{
     assert_eq!(diff_json["diffPixels"], 25);
     assert_eq!(diff_json["diffPercent"], 0.5);
     assert!(img_diff.exists());
+}
+
+#[test]
+fn docker_kvm_passthrough_and_net_init_extra_group() {
+    let tmp = TempDir::new("kvm-passthrough");
+    let (mut ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+    ctx.kvm_gid = Some(108);
+
+    // 1. Default config with `enable_kvm: true` passes `/dev/kvm` and `--extra-group 108` to isolate-net-init.
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    assert!(cfg.docker.enable_kvm);
+    let inv = build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--device", "/dev/kvm:/dev/kvm"]));
+    assert!(inv.args.windows(2).any(|w| w == ["--extra-group", "108"]));
+    assert!(!inv.args.contains(&"--group-add".to_string()));
+
+    // 2. With `block_local_network: false`, Docker passes `--group-add 108` alongside `--user`.
+    let no_net_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+docker:
+  block_local_network: false
+  enable_kvm: true
+commands:
+  bash:
+    bin: /bin/bash
+"#,
+    )
+    .unwrap();
+    let no_net_inv =
+        build_invocation(&no_net_cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(no_net_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--device", "/dev/kvm:/dev/kvm"]));
+    assert!(no_net_inv
+        .args
+        .windows(2)
+        .any(|w| w == ["--group-add", "108"]));
+    assert!(!no_net_inv.args.contains(&"--extra-group".to_string()));
+
+    // 3. Opting out with `enable_kvm: false` omits `/dev/kvm` and group forwarding.
+    let no_kvm_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+docker:
+  enable_kvm: false
+commands:
+  bash:
+    bin: /bin/bash
+"#,
+    )
+    .unwrap();
+    let no_kvm_inv =
+        build_invocation(&no_kvm_cfg, "bash", &[], &InvocationOverrides::default(), &ctx).unwrap();
+    assert!(!no_kvm_inv.args.contains(&"/dev/kvm:/dev/kvm".to_string()));
+    assert!(!no_kvm_inv.args.contains(&"--extra-group".to_string()));
+    assert!(!no_kvm_inv.args.contains(&"--group-add".to_string()));
+
+    // 4. Verify `isolate-net-init --extra-group 108` invokes `setpriv --groups=1000,108` (without --clear-groups).
+    let net_init_path = tmp.path().join("isolate-net-init");
+    fs::write(&net_init_path, ISOLATE_NET_INIT_SCRIPT).unwrap();
+    fs::set_permissions(&net_init_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let fake_bin = tmp.path().join("fake-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let setpriv_log = tmp.path().join("setpriv.log");
+    for (name, body) in [
+        ("ip", "#!/bin/sh\nexit 0\n".to_string()),
+        ("nft", "#!/bin/sh\ncat >/dev/null\nexit 0\n".to_string()),
+        (
+            "setpriv",
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\nexit 0\n",
+                setpriv_log.display()
+            ),
+        ),
+    ] {
+        let p = fake_bin.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let out = Command::new(&net_init_path)
+        .env("PATH", format!("{}:/usr/bin:/bin", fake_bin.display()))
+        .args([
+            "1000",
+            "1000",
+            "--extra-group",
+            "108",
+            "--",
+            "/bin/true",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let sp = fs::read_to_string(&setpriv_log).unwrap();
+    assert!(
+        sp.contains("--reuid=1000 --regid=1000 --groups=1000,108 --inh-caps=-all"),
+        "unexpected setpriv args: {sp}"
+    );
+    assert!(!sp.contains("--clear-groups"));
+}
+
+#[test]
+fn dockerfile_includes_android_sdk_emulator_avd_and_android_emu_cli() {
+    let tmp = TempDir::new("android-image");
+    let df = generate_dockerfile("ubuntu:26.04");
+
+    assert!(df.contains(&format!("{ISOLATE_ANDROID_LABEL}=\"1\"")));
+    assert!(df.contains(&format!("ANDROID_HOME={ANDROID_HOME_PATH}")));
+    assert!(df.contains(&format!("ANDROID_SDK_ROOT={ANDROID_HOME_PATH}")));
+    assert!(df.contains(&format!(
+        "ANDROID_AVD_TEMPLATE_DIR={ANDROID_AVD_TEMPLATE_DIR}"
+    )));
+    assert!(df.contains(&format!("ANDROID_DEFAULT_AVD={ANDROID_DEFAULT_AVD_NAME}")));
+    for pkg in [
+        "openjdk-17-jdk-headless",
+        "libgl1",
+        "libglu1-mesa",
+        "libnss3",
+        "libpulse0",
+        "libxcomposite1",
+        "libxcursor1",
+        "libxi6",
+        "libxkbfile1",
+        "libxtst6",
+    ] {
+        assert!(df.contains(pkg), "expected apt package '{pkg}' in Dockerfile");
+    }
+    assert!(df.contains("dl.google.com/android/repository/repository2-3.xml"));
+    assert!(df.contains(&format!("\"platforms;android-{ANDROID_DEFAULT_API_LEVEL}\"")));
+    assert!(df.contains(&format!(
+        "\"build-tools;{ANDROID_DEFAULT_API_LEVEL}.0.0\""
+    )));
+    assert!(df.contains(&format!(
+        "\"system-images;android-{ANDROID_DEFAULT_API_LEVEL};google_apis;${{android_abi}}\""
+    )));
+    assert!(df.contains("avdmanager create avd"));
+    assert!(df.contains("hw.gpu.mode=swiftshader_indirect"));
+    assert!(df.contains(ISOLATE_ANDROID_EMU_CLI_PATH));
+
+    // Render `android-emu` CLI directly from Dockerfile and validate syntax.
+    let emu_cli_path = tmp.path().join("android-emu");
+    let snippet = extract_dockerfile_printf_block(&df, ISOLATE_ANDROID_EMU_CLI_PATH)
+        .replace(ISOLATE_ANDROID_EMU_CLI_PATH, &emu_cli_path.display().to_string());
+    let render = Command::new("/bin/sh")
+        .args(["-c", &snippet])
+        .output()
+        .unwrap();
+    assert!(
+        render.status.success(),
+        "failed to render android-emu: {}",
+        String::from_utf8_lossy(&render.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&emu_cli_path).unwrap(),
+        ISOLATE_ANDROID_EMU_CLI_SCRIPT
+    );
+
+    if Command::new("node").arg("--version").output().is_err() {
+        return;
+    }
+
+    let check = Command::new("node")
+        .args(["--check", emu_cli_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        check.status.success(),
+        "node --check failed: {}",
+        String::from_utf8_lossy(&check.stderr)
+    );
+
+    // Prepare fake AVD template + fake `adb`/`emulator`/`java`/`sdkmanager`/`avdmanager`.
+    let template_dir = tmp.path().join("avd-template");
+    let avd_dir = template_dir.join(format!("{ANDROID_DEFAULT_AVD_NAME}.avd"));
+    fs::create_dir_all(&avd_dir).unwrap();
+    fs::write(
+        template_dir.join(format!("{ANDROID_DEFAULT_AVD_NAME}.ini")),
+        format!(
+            "avd.ini.encoding=UTF-8\npath={}\npath.rel=avd/{ANDROID_DEFAULT_AVD_NAME}.avd\ntarget=android-35\n",
+            avd_dir.display()
+        ),
+    )
+    .unwrap();
+    fs::write(avd_dir.join("config.ini"), "hw.gpu.mode=swiftshader_indirect\n").unwrap();
+
+    let writable_avd_home = tmp.path().join("writable-avd");
+    let fake_bin = tmp.path().join("fake-android-bin");
+    fs::create_dir_all(&fake_bin).unwrap();
+    let adb_log = tmp.path().join("adb.log");
+    let emu_log = tmp.path().join("emu-args.log");
+    let booted_flag = tmp.path().join("booted");
+
+    let write_fake = |name: &str, body: &str| {
+        let p = fake_bin.join(name);
+        fs::write(&p, body).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_fake("java", "#!/bin/sh\necho 'openjdk 17'\n");
+    write_fake("sdkmanager", "#!/bin/sh\necho 'sdkmanager ok'\n");
+    write_fake("avdmanager", "#!/bin/sh\necho 'avdmanager ok'\n");
+    write_fake(
+        "emulator",
+        &format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" > {}\ntouch {}\nsleep 30\n",
+            emu_log.display(),
+            booted_flag.display()
+        ),
+    );
+    write_fake(
+        "adb",
+        &format!(
+            r#"#!/bin/sh
+printf '%s\n' "$*" >> {adb_log}
+if [ "$1" = "start-server" ]; then
+    exit 0
+fi
+if [ "$1" = "devices" ]; then
+    echo "List of devices attached"
+    if [ -f {booted} ]; then
+        echo "emulator-5556	device"
+    fi
+    exit 0
+fi
+if [ "$1" = "-s" ]; then
+    shift 2
+fi
+case "$*" in
+    "shell getprop sys.boot_completed")
+        if [ -f {booted} ]; then echo "1"; else echo "0"; fi
+        exit 0
+        ;;
+    "exec-out screencap -p")
+        printf 'FAKE_ANDROID_PNG'
+        exit 0
+        ;;
+    "shell uiautomator dump /sdcard/window_dump.xml")
+        echo "UI hierchary dumped to: /sdcard/window_dump.xml"
+        exit 0
+        ;;
+    "exec-out cat /sdcard/window_dump.xml")
+        printf '<hierarchy><node text="Hello Android" bounds="[0,0][1080,2400]"/></hierarchy>\n'
+        exit 0
+        ;;
+    "shell pidof -s com.example.app")
+        echo "4242"
+        exit 0
+        ;;
+    "logcat -d -t 50 --pid=4242")
+        echo "I/ExampleApp( 4242): Activity started"
+        exit 0
+        ;;
+    "emu kill")
+        rm -f {booted}
+        exit 0
+        ;;
+esac
+exit 0
+"#,
+            adb_log = adb_log.display(),
+            booted = booted_flag.display(),
+        ),
+    );
+
+    let existing_path = std::env::var("PATH").unwrap_or_default();
+    let path_env = format!("{}:{existing_path}", fake_bin.display());
+
+    let run_emu = |args: &[&str]| {
+        Command::new("node")
+            .env("PATH", &path_env)
+            .env("ANDROID_HOME", tmp.path())
+            .env("ANDROID_AVD_TEMPLATE_DIR", &template_dir)
+            .env("ANDROID_AVD_HOME", &writable_avd_home)
+            .arg(&emu_cli_path)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    // 1. `doctor --json`
+    let doc_out = run_emu(&["doctor", "--json"]);
+    assert!(
+        doc_out.status.success(),
+        "doctor stderr: {}",
+        String::from_utf8_lossy(&doc_out.stderr)
+    );
+    let doc_json: serde_json::Value = serde_json::from_slice(&doc_out.stdout).unwrap();
+    assert_eq!(doc_json["ok"], true);
+    assert_eq!(doc_json["avdTemplateReady"], true);
+
+    // 2. `start` copies AVD template to writable AVD home, rewrites path=, boots, disables animations.
+    let start_out = run_emu(&["start", "--port", "5556", "--timeout", "10"]);
+    assert!(
+        start_out.status.success(),
+        "start stderr: {}",
+        String::from_utf8_lossy(&start_out.stderr)
+    );
+    assert!(String::from_utf8_lossy(&start_out.stdout).contains("emulator-5556"));
+    let copied_ini =
+        fs::read_to_string(writable_avd_home.join(format!("{ANDROID_DEFAULT_AVD_NAME}.ini")))
+            .unwrap();
+    assert!(copied_ini.contains(&format!(
+        "path={}",
+        writable_avd_home
+            .join(format!("{ANDROID_DEFAULT_AVD_NAME}.avd"))
+            .display()
+    )));
+    let emu_args = fs::read_to_string(&emu_log).unwrap();
+    assert!(emu_args.contains("-no-window"));
+    assert!(emu_args.contains("-gpu swiftshader_indirect"));
+    assert!(emu_args.contains("-port 5556"));
+
+    // 3. `install`, `screenshot`, `ui-dump`, `tap`, `text`, `key`, `logcat`, `stop`.
+    let fake_apk = tmp.path().join("app-debug.apk");
+    fs::write(&fake_apk, "APK").unwrap();
+    let inst_out = run_emu(&[
+        "install",
+        fake_apk.to_str().unwrap(),
+        "--launch",
+        "com.example.app",
+    ]);
+    assert!(inst_out.status.success());
+
+    let shot_out_path = tmp.path().join("shots/screen.png");
+    let shot_out = run_emu(&["screenshot", "--out", shot_out_path.to_str().unwrap()]);
+    assert!(shot_out.status.success());
+    assert_eq!(fs::read(&shot_out_path).unwrap(), b"FAKE_ANDROID_PNG");
+
+    let ui_out_path = tmp.path().join("shots/ui.xml");
+    let ui_out = run_emu(&["ui-dump", "--out", ui_out_path.to_str().unwrap()]);
+    assert!(ui_out.status.success());
+    assert!(fs::read_to_string(&ui_out_path)
+        .unwrap()
+        .contains("Hello Android"));
+
+    assert!(run_emu(&["tap", "540", "1200"]).status.success());
+    assert!(run_emu(&["text", "hello world"]).status.success());
+    assert!(run_emu(&["key", "KEYCODE_HOME"]).status.success());
+
+    let logcat_out = run_emu(&["logcat", "--package", "com.example.app", "--lines", "50"]);
+    assert!(logcat_out.status.success());
+    assert!(String::from_utf8_lossy(&logcat_out.stdout).contains("Activity started"));
+
+    let stop_out = run_emu(&["stop", "--port", "5556"]);
+    assert!(stop_out.status.success());
+
+    let adb_history = fs::read_to_string(&adb_log).unwrap();
+    assert!(adb_history.contains("settings put global window_animation_scale 0"));
+    assert!(adb_history.contains("install -r -g"));
+    assert!(adb_history.contains("monkey -p com.example.app"));
+    assert!(adb_history.contains("shell input tap 540 1200"));
+    assert!(adb_history.contains("shell input text hello%sworld"));
+    assert!(adb_history.contains("shell input keyevent KEYCODE_HOME"));
+    assert!(adb_history.contains("-s emulator-5556 emu kill"));
 }
