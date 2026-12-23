@@ -660,7 +660,19 @@ fn resolve_project_path(raw: &str, base_dir: &Path, home: &Path) -> Result<PathB
 pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read project file '{}'", path.display()))?;
-    let cfg: ProjectConfig = serde_yaml::from_str(&raw)
+    load_project_from_str(&raw, path, home)
+}
+
+/// Parses and resolves an `ai` project YAML document from an in-memory string `raw`,
+/// resolving relative `cwd` and `commdir` paths relative to `source_path`'s parent directory
+/// and expanding leading `~` using `home`.
+pub fn load_project_from_str(
+    raw: &str,
+    source_path: &Path,
+    home: &Path,
+) -> Result<ResolvedProject> {
+    let path = source_path;
+    let cfg: ProjectConfig = serde_yaml::from_str(raw)
         .with_context(|| format!("failed to parse project YAML at '{}'", path.display()))?;
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new(""));
@@ -775,7 +787,7 @@ pub fn render_default_project_yaml(
     format!(
         concat!(
             "# AI project configuration\n",
-            "# Run with: ai swarm <this-file>   or   ai review <this-file>\n",
+            "# Run with: ai swarm <this-file> <branch>   or   ai review <this-file>\n",
             "\n",
             "name: {name_yaml}\n",
             "cwd: {cwd_yaml}\n",

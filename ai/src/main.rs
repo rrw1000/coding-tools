@@ -3,9 +3,11 @@ use ai::swarm::coordinator::{
     run_coordinated_swarm_with_log_and_tracker, CoordinatedSwarmOptions, ManagedAgentState,
 };
 use ai::swarm::git::{
-    ensure_git_repository, merge_swarm_branches, stage_and_commit, validate_branch_name,
-    write_commit_message, BranchMergeMethod, GitRepoInfo, GitReviewInspector, GitWorktreeInspector,
-    SwarmBranchOutcome, SwarmGitGuard, SwarmGitPlan, SwarmMergeOutcome,
+    collect_swarm_project_history, commit_swarm_project_yaml, create_reswarm_branch_in_repo,
+    ensure_git_repository, init_reswarm_dest_repo, merge_swarm_branches, resolve_git_commit,
+    stage_and_commit, validate_branch_name, write_commit_message, BranchMergeMethod, GitRepoInfo,
+    GitReviewInspector, GitWorktreeInspector, SwarmBranchOutcome, SwarmGitGuard, SwarmGitPlan,
+    SwarmMergeOutcome, SwarmProjectCommitOutcome, SWARM_PROJECT_REL_PATH,
 };
 use ai::swarm::{
     build_first_invocation, run_agent_loop_with_log, run_merge_agent_loop_with_log_and_tracker,
@@ -17,6 +19,7 @@ use ai::comms::{
     allocate_socket_dir_path, build_comms_server_plan, start_comms_server_with_log,
     COMMS_LOG_FILENAME,
 };
+use ai::console::{should_use_color, ConsoleLogger, LogSource};
 use ai::isolate::config::{
     default_config_path, ensure_default_config, load_config, BackendKind, Config, ToolName,
     WorkdirAccess,
@@ -35,8 +38,8 @@ use ai::mcp::{
     MCP_TUNNEL_BASE_PORT,
 };
 use ai::project::{
-    create_project_file, load_project, NewProjectOptions, ResolvedAgentInstance,
-    DEFAULT_AGENT_COMMAND,
+    create_project_file, load_project, load_project_from_str, NewProjectOptions,
+    ResolvedAgentInstance, ResolvedProject, DEFAULT_AGENT_COMMAND,
 };
 use ai::review::{
     build_first_review_invocation, format_review_report, run_review_loop_with_log, ReviewOptions,
@@ -48,7 +51,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
 
 /// CLI toolkit for AI workflows, including isolated command execution.
 #[derive(Debug, Parser)]
@@ -78,6 +80,9 @@ pub enum Commands {
 
     /// Run a swarm of one or more autonomous AI coding agents inside isolated containers
     Swarm(SwarmArgs),
+
+    /// Replay historical `.swarm/project.yaml` commits from git history to recreate software
+    Reswarm(ReswarmArgs),
 
     /// Run an AI code review for style, logic, and security issues inside a read-only isolated container
     Review(ReviewArgs),
@@ -249,13 +254,13 @@ pub struct SwarmArgs {
     #[arg(long, value_name = "NAME")]
     pub name: Option<String>,
 
-    /// Override the target git branch to merge completed swarm work into (created if it does not exist)
-    #[arg(long, value_name = "BRANCH")]
-    pub branch: Option<String>,
-
     /// Path to project YAML file defining cwd, commdir, prompt, and optional agents composition
     #[arg(value_name = "PROJECT")]
     pub project: PathBuf,
+
+    /// Git branch to commit `.swarm/project.yaml` onto and merge completed swarm work into (created from HEAD if it does not exist)
+    #[arg(value_name = "BRANCH")]
+    pub branch: String,
 
     /// Optional agent command override (defaults to per-agent command in project YAML, or 'agy'; supported: 'agy', 'pi')
     #[arg(value_name = "COMMAND")]
@@ -264,6 +269,69 @@ pub struct SwarmArgs {
     /// Optional task prompt overriding the shared prompt defined in the project YAML
     #[arg(value_name = "PROMPT", num_args = 0..)]
     pub prompt: Vec<String>,
+}
+
+#[derive(Debug, Args)]
+pub struct ReswarmArgs {
+    /// Path to configuration YAML file (default: ~/.config/ai/isolate.yaml)
+    #[arg(short, long, value_name = "PATH")]
+    pub config: Option<PathBuf>,
+
+    /// Override the container backend (docker or bwrap)
+    #[arg(long, value_enum)]
+    pub backend: Option<BackendKind>,
+
+    /// Print the historical `.swarm/project.yaml` replay plan without modifying git or running containers
+    #[arg(long)]
+    pub dry_run: bool,
+
+    /// Source git repository containing `.swarm/project.yaml` history (default: .)
+    #[arg(long, default_value = ".", value_name = "DIR")]
+    pub source: PathBuf,
+
+    /// Git ref/branch in the source repository whose `.swarm/project.yaml` history to replay (default: HEAD)
+    #[arg(long, default_value = "HEAD", value_name = "REF")]
+    pub from: String,
+
+    /// Git commit/ref to start the recreated branch from (default: parent of the first `.swarm/project.yaml` commit, or an empty initial commit)
+    #[arg(long, value_name = "REF")]
+    pub base: Option<String>,
+
+    /// Optional directory to initialize as a fresh git repository and recreate the software into
+    #[arg(long, value_name = "DIR")]
+    pub dest: Option<PathBuf>,
+
+    /// Optional directory for inter-agent comms logs during replay (defaults to a temporary directory outside the repo)
+    #[arg(long, value_name = "DIR")]
+    pub commdir: Option<PathBuf>,
+
+    /// Optional agent command override applied to all replayed swarms ('agy' or 'pi')
+    #[arg(long, value_name = "COMMAND")]
+    pub command: Option<String>,
+
+    /// Maximum number of autonomous iterations per worker agent before stopping
+    #[arg(long, default_value_t = DEFAULT_MAX_ITERATIONS, value_name = "N")]
+    pub max_iterations: usize,
+
+    /// Maximum number of coordinator turns before stopping (default: coordinator.max_iterations or 20)
+    #[arg(long, value_name = "N")]
+    pub coordinator_max_iterations: Option<usize>,
+
+    /// Skip interactive prompts
+    #[arg(long)]
+    pub no_prompt: bool,
+
+    /// Also write the combined replay activity log to a file
+    #[arg(long, value_name = "PATH")]
+    pub log_file: Option<PathBuf>,
+
+    /// Also write the combined JSON token usage report to a file when reswarm terminates
+    #[arg(long, value_name = "PATH")]
+    pub token_report: Option<PathBuf>,
+
+    /// Target git branch to create and merge recreated swarm steps into
+    #[arg(value_name = "BRANCH")]
+    pub branch: String,
 }
 
 #[derive(Debug, Args)]
@@ -578,14 +646,26 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         overrides,
     };
 
-    let mut log_writer = DualWriter::new(args.log_file.as_deref())?;
+    let mut log_writer = ConsoleLogger::new(args.log_file.as_deref(), should_use_color())?;
+    let err_logger = log_writer.clone();
     let result = run_agent_loop_with_log(
         &config,
         &opts,
         &ctx,
         &inspector,
         &mut log_writer,
-        |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+        |inv, on_line| {
+            let mut err_sink = err_logger.writer_for_source(LogSource::Agent("agent".to_string()));
+            inv.run_capturing_output_with_cbs(
+                |line| on_line(line),
+                |err_line| {
+                    if !err_line.trim().is_empty() {
+                        let _ = writeln!(err_sink, "[ai agent]   [stderr] {err_line}");
+                        let _ = err_sink.flush();
+                    }
+                },
+            )
+        },
     )?;
     drop(staged_mcp);
 
@@ -617,62 +697,71 @@ fn run_agent(args: AgentArgs) -> Result<()> {
     )
 }
 
-fn run_swarm(args: SwarmArgs) -> Result<()> {
-    if args.max_iterations == 0 {
-        bail!("--max-iterations must be at least 1");
-    }
-    if let Some(0) = args.coordinator_max_iterations {
-        bail!("--coordinator-max-iterations must be at least 1");
-    }
+struct SwarmExecutionParams<'a> {
+    config: &'a Config,
+    config_path: &'a Path,
+    backend: Option<BackendKind>,
+    dry_run: bool,
+    max_iterations: usize,
+    coordinator_max_iterations: Option<usize>,
+    log_file: Option<&'a Path>,
+    project: &'a ResolvedProject,
+    raw_project_yaml: &'a str,
+    target_branch: &'a str,
+    project_commit_message: Option<String>,
+    cli_command: Option<&'a str>,
+    cli_prompt: Option<&'a str>,
+    cli_name: Option<&'a str>,
+    host_ctx: &'a HostContext,
+    log_writer: Option<&'a mut ConsoleLogger>,
+    usage_tracker: &'a TokenUsageTracker,
+}
 
-    let cli_prompt = if !args.prompt.is_empty() {
-        let joined = args.prompt.join(" ");
-        if joined.trim().is_empty() {
-            bail!("PROMPT cannot be empty");
-        }
-        Some(joined)
-    } else {
-        None
-    };
+fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
+    let SwarmExecutionParams {
+        config,
+        config_path,
+        backend,
+        dry_run,
+        max_iterations,
+        coordinator_max_iterations,
+        log_file,
+        project,
+        raw_project_yaml,
+        target_branch,
+        project_commit_message,
+        cli_command,
+        cli_prompt,
+        cli_name,
+        host_ctx,
+        log_writer,
+        usage_tracker,
+    } = params;
 
-    let ctx = HostContext::from_current_env()?;
-    let project = load_project(&args.project, &ctx.home)?;
-    let target_branch = match args.branch.as_deref() {
-        Some(b) => {
-            let trimmed = b.trim();
-            validate_branch_name(trimmed).context("invalid --branch value")?;
-            Some(trimmed.to_string())
-        }
-        None => project.branch.clone(),
-    };
+    validate_branch_name(target_branch)?;
     let spec = project.resolve_swarm_spec(
-        args.command.as_deref(),
-        cli_prompt.as_deref(),
-        args.name.as_deref(),
-        args.max_iterations,
-        args.coordinator_max_iterations,
+        cli_command,
+        cli_prompt,
+        cli_name,
+        max_iterations,
+        coordinator_max_iterations,
     )?;
     let (commdir, _) = resolve_commdir(&project.commdir)?;
-
-    let (config, config_path) = load_or_init_config(args.config.as_deref(), &ctx.home)?;
-    let ctx = ctx.with_workdir(&project.cwd)?;
+    let ctx = host_ctx.clone().with_workdir(&project.cwd)?;
     // Swarms coordinate via per-agent git worktrees/branches sharing `.git`; require a git repo.
     let repo = ensure_git_repository(&ctx.cwd)?;
 
-    let merge_command = args
-        .command
-        .as_deref()
-        .unwrap_or(spec.coordinator.command.as_str());
+    let merge_command = cli_command.unwrap_or(spec.coordinator.command.as_str());
     let swarm_uses_tool = |target_tool: ToolName| {
         ToolName::from_command(&spec.coordinator.command) == target_tool
             || spec
                 .roles
                 .iter()
                 .any(|r| ToolName::from_command(&r.command) == target_tool)
-            || (target_branch.is_some() && ToolName::from_command(merge_command) == target_tool)
+            || ToolName::from_command(merge_command) == target_tool
     };
     let uses_pi = swarm_uses_tool(ToolName::Pi);
-    let needs_agy_creds = !args.dry_run && swarm_uses_tool(ToolName::Agy);
+    let needs_agy_creds = !dry_run && swarm_uses_tool(ToolName::Agy);
     let staged_creds = if needs_agy_creds {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
@@ -680,7 +769,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     };
 
     let mut base_overrides = InvocationOverrides {
-        backend: args.backend,
+        backend,
         docker_image: None,
         docker_container_name: None,
         workdir_access: None,
@@ -694,8 +783,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         ..InvocationOverrides::default()
     };
 
-    let mcp_backend = args
-        .backend
+    let mcp_backend = backend
         .or_else(|| {
             config
                 .commands
@@ -707,7 +795,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     for cmd in std::iter::once(spec.coordinator.command.as_str())
         .chain(spec.roles.iter().map(|r| r.command.as_str()))
     {
-        if let Some(target) = resolve_docker_target(&config, cmd, &base_overrides)? {
+        if let Some(target) = resolve_docker_target(config, cmd, &base_overrides)? {
             if target.block_local_network {
                 mcp_block_local_network = true;
                 break;
@@ -736,7 +824,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
 
     let inspector = GitWorktreeInspector;
 
-    if args.dry_run {
+    if dry_run {
         let mcp_dry_plan = plan_mcp_forwarding_dry_run_with_pi_host(
             &resolved_mcp,
             host_pi_mcp.as_ref(),
@@ -756,11 +844,11 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             })
             .collect();
         let git_plan = SwarmGitPlan::build(repo, &preview_instances)
-            .with_target_branch(target_branch.clone());
+            .with_target_branch(Some(target_branch.to_string()));
         let placeholder_sock_dir = allocate_socket_dir_path(&ctx);
         let comms_plan = build_comms_server_plan(
-            &config,
-            args.backend,
+            config,
+            backend,
             None,
             &commdir,
             &placeholder_sock_dir,
@@ -770,15 +858,17 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             Some(b) => format!("{} ({})", git_plan.repo.base_head_short, b),
             None => git_plan.repo.base_head_short.clone(),
         };
-        let target_desc = match &target_branch {
-            Some(tb) => format!(", target branch: {tb}"),
-            None => String::new(),
-        };
         println!(
-            "# Swarm git repo: {} (base: {}{})",
+            "# Swarm git repo: {} (base: {}, target branch: {})",
             git_plan.repo.repo_root.display(),
             base_desc,
-            target_desc
+            target_branch
+        );
+        println!(
+            "# Swarm project commit: {} -> {} on branch '{}'",
+            project.path.display(),
+            SWARM_PROJECT_REL_PATH,
+            target_branch
         );
         println!("# Swarm limits: {}", format_swarm_limits_summary(&spec));
         if !mcp_dry_plan.summary_lines.is_empty() {
@@ -796,7 +886,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             base_overrides: base_overrides.clone(),
         };
         let coord_inv =
-            build_first_coordinator_invocation(&config, &coord_opts, &git_plan, &ctx)?;
+            build_first_coordinator_invocation(config, &coord_opts, &git_plan, &ctx)?;
         println!(
             "\n# Coordinator '{}' [read-only] (max_iterations: {})",
             spec.coordinator.name, spec.coordinator.max_iterations
@@ -833,7 +923,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
                 max_iterations: inst.max_iterations,
                 overrides,
             };
-            let invocation = build_first_invocation(&config, &opts, &agent_ctx, &inspector)?;
+            let invocation = build_first_invocation(config, &opts, &agent_ctx, &inspector)?;
             let total_tag = match role.max_total {
                 Some(mt) => format!(", max_total: {mt}"),
                 None => String::new(),
@@ -853,11 +943,9 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     for role in &spec.roles {
         commands_to_check.push(role.command.as_str());
     }
-    if target_branch.is_some() {
-        commands_to_check.push(merge_command);
-    }
+    commands_to_check.push(merge_command);
     for cmd in commands_to_check {
-        if let Some(target) = resolve_docker_target(&config, cmd, &base_overrides)? {
+        if let Some(target) = resolve_docker_target(config, cmd, &base_overrides)? {
             if checked_targets.insert((
                 target.image.clone(),
                 target.block_local_network,
@@ -868,15 +956,15 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
                     target.block_local_network,
                     true,
                     target.require_pi,
-                    Some(&config_path),
+                    Some(config_path),
                 )?;
                 checked_images.insert(target.image);
             }
         }
     }
-    let comms_backend = args.backend.unwrap_or(config.backend);
+    let comms_backend = backend.unwrap_or(config.backend);
     if comms_backend == BackendKind::Docker && !checked_images.contains(&config.docker.image) {
-        ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
+        ensure_docker_image_ready_for(&config.docker.image, false, true, Some(config_path))?;
     }
 
     let staged_mcp =
@@ -885,15 +973,38 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         mcp.apply_to_overrides(&mut base_overrides);
     }
 
-    let mut git_guard = SwarmGitGuard::new_dynamic(repo.clone(), target_branch.clone());
-    let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
+    // First action on the target branch: copy project.yaml verbatim to `.swarm/project.yaml`
+    // and commit it on `target_branch` so swarm workers branch from it and `.swarm/project.yaml`
+    // history can later be replayed with `ai reswarm`.
+    let project_commit = commit_swarm_project_yaml(
+        &repo,
+        target_branch,
+        raw_project_yaml,
+        project_commit_message.as_deref(),
+    )?;
+    let swarm_repo = repo.with_base_head(
+        project_commit.commit_sha.clone(),
+        project_commit.commit_short.clone(),
+    );
+
+    let mut owned_logger;
+    let log_writer: &mut ConsoleLogger = match log_writer {
+        Some(existing) => existing,
+        None => {
+            owned_logger = ConsoleLogger::new(log_file, should_use_color())?;
+            &mut owned_logger
+        }
+    };
+
+    let mut git_guard =
+        SwarmGitGuard::create_dynamic(swarm_repo.clone(), Some(target_branch.to_string()))?;
     let comms_guard = start_comms_server_with_log(
-        &config,
-        args.backend,
+        config,
+        backend,
         None,
         &commdir,
         &ctx,
-        Box::new(log_writer.clone()),
+        Box::new(log_writer.writer_for_source(LogSource::Comms)),
     )?;
     let comms_socket_dir = comms_guard.socket_dir().to_path_buf();
 
@@ -915,17 +1026,38 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     let _ = writeln!(
         log_writer,
         "[ai swarm]   git repository: {} (base: {})",
-        repo.repo_root.display(),
-        repo.base_head_short
+        swarm_repo.repo_root.display(),
+        swarm_repo.base_head_short
     );
-    if let Some(ref tb) = target_branch {
-        let _ = writeln!(log_writer, "[ai swarm]   target branch: {tb}");
+    let _ = writeln!(log_writer, "[ai swarm]   target branch: {target_branch}");
+    if project_commit.committed {
+        let branch_kind = if project_commit.branch_created {
+            "new branch"
+        } else {
+            "existing branch"
+        };
+        let _ = writeln!(
+            log_writer,
+            "[ai swarm]   committed {} onto {} '{}' ({}, from {})",
+            SWARM_PROJECT_REL_PATH,
+            branch_kind,
+            project_commit.branch,
+            project_commit.commit_short,
+            project_commit.previous_head_short
+        );
+    } else {
+        let _ = writeln!(
+            log_writer,
+            "[ai swarm]   {} already up to date on branch '{}' ({})",
+            SWARM_PROJECT_REL_PATH, project_commit.branch, project_commit.commit_short
+        );
     }
     if repo.initially_dirty {
         let _ = writeln!(
             log_writer,
-            "[ai swarm]   note: host working tree has uncommitted changes; agent worktrees branch from HEAD ({})",
-            repo.base_head_short
+            "[ai swarm]   note: host working tree has uncommitted changes; agent worktrees branch from {} ({})",
+            target_branch,
+            swarm_repo.base_head_short
         );
     }
     let _ = writeln!(
@@ -940,18 +1072,30 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
         comms_socket_dir,
         base_overrides: base_overrides.clone(),
     };
-    let usage_tracker = TokenUsageTracker::new();
 
+    let runner_log = log_writer.clone();
     let run_result = run_coordinated_swarm_with_log_and_tracker(
-        &config,
+        config,
         &coord_opts,
         &ctx,
         &mut git_guard,
         &inspector,
-        &mut log_writer,
-        &usage_tracker,
-        |_agent_name, inv, cancel, on_line| {
-            inv.run_capturing_stdout_cancellable_with_line_cb(cancel, |line| on_line(line))
+        log_writer,
+        usage_tracker,
+        |agent_name, inv, cancel, on_line| {
+            let mut err_sink =
+                runner_log.writer_for_source(LogSource::Agent(agent_name.to_string()));
+            let prefix = format!("[ai swarm:{agent_name}]");
+            inv.run_capturing_output_cancellable_with_cbs(
+                cancel,
+                |line| on_line(line),
+                |err_line| {
+                    if !err_line.trim().is_empty() {
+                        let _ = writeln!(err_sink, "{prefix}   [stderr] {err_line}");
+                        let _ = err_sink.flush();
+                    }
+                },
+            )
         },
     );
     drop(comms_guard);
@@ -1078,60 +1222,43 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
                 .map(|a| a.name.as_str())
                 .collect();
 
-            if target_branch.is_some() {
-                let mergeable_outcomes: Vec<SwarmBranchOutcome> = branch_outcomes
-                    .iter()
-                    .filter(|b| completed_names.contains(b.agent_name.as_str()))
-                    .cloned()
-                    .collect();
-                let excluded_kept: Vec<&SwarmBranchOutcome> = branch_outcomes
-                    .iter()
-                    .filter(|b| b.kept && !completed_names.contains(b.agent_name.as_str()))
-                    .collect();
+            let mergeable_outcomes: Vec<SwarmBranchOutcome> = branch_outcomes
+                .iter()
+                .filter(|b| completed_names.contains(b.agent_name.as_str()))
+                .cloned()
+                .collect();
+            let excluded_kept: Vec<&SwarmBranchOutcome> = branch_outcomes
+                .iter()
+                .filter(|b| b.kept && !completed_names.contains(b.agent_name.as_str()))
+                .collect();
 
-                let merge_res = complete_swarm_git_outcome(
-                    &config,
-                    merge_command,
-                    args.max_iterations,
-                    &base_overrides,
-                    &ctx,
-                    &inspector,
-                    &repo,
-                    &commdir,
-                    target_branch.as_deref(),
-                    &mergeable_outcomes,
-                    args.log_file.as_deref(),
-                    &mut log_writer,
-                    &usage_tracker,
-                );
+            let merge_res = complete_swarm_git_outcome(
+                config,
+                merge_command,
+                max_iterations,
+                &base_overrides,
+                &ctx,
+                &inspector,
+                &swarm_repo,
+                &commdir,
+                target_branch,
+                &project_commit,
+                &mergeable_outcomes,
+                log_file,
+                log_writer,
+                usage_tracker,
+            );
 
-                if merge_res.is_ok() && !excluded_kept.is_empty() {
-                    println!("\nNon-completed worker branches excluded from target merge (preserved for inspection):");
-                    for b in excluded_kept {
-                        println!(
-                            "  - '{}': branch '{}' ({} commit(s))",
-                            b.agent_name, b.branch, b.commit_count
-                        );
-                    }
+            if merge_res.is_ok() && !excluded_kept.is_empty() {
+                println!("\nNon-completed worker branches excluded from target merge (preserved for inspection):");
+                for b in excluded_kept {
+                    println!(
+                        "  - '{}': branch '{}' ({} commit(s))",
+                        b.agent_name, b.branch, b.commit_count
+                    );
                 }
-                merge_res
-            } else {
-                complete_swarm_git_outcome(
-                    &config,
-                    merge_command,
-                    args.max_iterations,
-                    &base_overrides,
-                    &ctx,
-                    &inspector,
-                    &repo,
-                    &commdir,
-                    None,
-                    &branch_outcomes,
-                    args.log_file.as_deref(),
-                    &mut log_writer,
-                    &usage_tracker,
-                )
             }
+            merge_res
         }
         Err(err) => {
             let all_agents: BTreeSet<String> = git_guard
@@ -1143,10 +1270,10 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
             let branch_outcomes = git_guard.finalize_with_skip_auto_commit(&[], &all_agents);
             if branch_outcomes.iter().any(|b| b.kept) {
                 print_swarm_git_summary(
-                    &repo,
+                    &swarm_repo,
                     &commdir,
                     &branch_outcomes,
-                    args.log_file.as_deref(),
+                    log_file,
                 );
             }
             Err(err)
@@ -1154,10 +1281,339 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     };
 
     drop(staged_mcp);
+    outcome
+}
+
+fn run_swarm(args: SwarmArgs) -> Result<()> {
+    if args.max_iterations == 0 {
+        bail!("--max-iterations must be at least 1");
+    }
+    if let Some(0) = args.coordinator_max_iterations {
+        bail!("--coordinator-max-iterations must be at least 1");
+    }
+    let target_branch = args.branch.trim();
+    validate_branch_name(target_branch).context("invalid BRANCH argument")?;
+
+    let cli_prompt = if !args.prompt.is_empty() {
+        let joined = args.prompt.join(" ");
+        if joined.trim().is_empty() {
+            bail!("PROMPT cannot be empty");
+        }
+        Some(joined)
+    } else {
+        None
+    };
+
+    let host_ctx = HostContext::from_current_env()?;
+    let raw_project_yaml = fs::read_to_string(&args.project).with_context(|| {
+        format!("failed to read project file '{}'", args.project.display())
+    })?;
+    let project = load_project_from_str(&raw_project_yaml, &args.project, &host_ctx.home)?;
+    let (config, config_path) = load_or_init_config(args.config.as_deref(), &host_ctx.home)?;
+    let usage_tracker = TokenUsageTracker::new();
+
+    if args.dry_run {
+        return execute_swarm_run(SwarmExecutionParams {
+            config: &config,
+            config_path: &config_path,
+            backend: args.backend,
+            dry_run: true,
+            max_iterations: args.max_iterations,
+            coordinator_max_iterations: args.coordinator_max_iterations,
+            log_file: args.log_file.as_deref(),
+            project: &project,
+            raw_project_yaml: &raw_project_yaml,
+            target_branch,
+            project_commit_message: None,
+            cli_command: args.command.as_deref(),
+            cli_prompt: cli_prompt.as_deref(),
+            cli_name: args.name.as_deref(),
+            host_ctx: &host_ctx,
+            log_writer: None,
+            usage_tracker: &usage_tracker,
+        });
+    }
+
+    let mut log_writer = ConsoleLogger::new(args.log_file.as_deref(), should_use_color())?;
+    let outcome = execute_swarm_run(SwarmExecutionParams {
+        config: &config,
+        config_path: &config_path,
+        backend: args.backend,
+        dry_run: false,
+        max_iterations: args.max_iterations,
+        coordinator_max_iterations: args.coordinator_max_iterations,
+        log_file: args.log_file.as_deref(),
+        project: &project,
+        raw_project_yaml: &raw_project_yaml,
+        target_branch,
+        project_commit_message: None,
+        cli_command: args.command.as_deref(),
+        cli_prompt: cli_prompt.as_deref(),
+        cli_name: args.name.as_deref(),
+        host_ctx: &host_ctx,
+        log_writer: Some(&mut log_writer),
+        usage_tracker: &usage_tracker,
+    });
 
     let token_report = usage_tracker.build_report();
     match outcome {
         Ok(()) => {
+            emit_swarm_token_report(&token_report, args.token_report.as_deref())?;
+            Ok(())
+        }
+        Err(err) => {
+            if let Err(report_err) =
+                emit_swarm_token_report(&token_report, args.token_report.as_deref())
+            {
+                eprintln!("Warning: failed to emit swarm token usage report: {report_err:#}");
+            }
+            Err(err)
+        }
+    }
+}
+
+fn run_reswarm(args: ReswarmArgs) -> Result<()> {
+    if args.max_iterations == 0 {
+        bail!("--max-iterations must be at least 1");
+    }
+    if let Some(0) = args.coordinator_max_iterations {
+        bail!("--coordinator-max-iterations must be at least 1");
+    }
+    if let Some(cmd) = args.command.as_deref() {
+        validate_agent_command(cmd)?;
+    }
+    let target_branch = args.branch.trim();
+    validate_branch_name(target_branch).context("invalid BRANCH argument")?;
+
+    let host_ctx = HostContext::from_current_env()?;
+    let (config, config_path) = load_or_init_config(args.config.as_deref(), &host_ctx.home)?;
+
+    let source_repo = ensure_git_repository(&args.source)?;
+    let history = collect_swarm_project_history(&source_repo.repo_root, &args.from)?;
+
+    let resolved_base: Option<(String, String)> = match args.base.as_deref() {
+        Some(base_ref) => Some(resolve_git_commit(&source_repo.repo_root, base_ref)?),
+        None => history
+            .default_base_commit
+            .clone()
+            .zip(history.default_base_commit_short.clone()),
+    };
+
+    // Parse and validate every historical `.swarm/project.yaml` upfront before mutating git.
+    let mut parsed_steps = Vec::with_capacity(history.entries.len());
+    for (idx, entry) in history.entries.iter().enumerate() {
+        let step_num = idx + 1;
+        let virtual_path = PathBuf::from(format!(
+            "{}:{}",
+            entry.commit_short, SWARM_PROJECT_REL_PATH
+        ));
+        let parsed = load_project_from_str(&entry.yaml_content, &virtual_path, &host_ctx.home)
+            .with_context(|| {
+                format!(
+                    "failed to parse historical '{}' at step {}/{} (commit {})",
+                    SWARM_PROJECT_REL_PATH,
+                    step_num,
+                    history.entries.len(),
+                    entry.commit_short
+                )
+            })?;
+        let spec = parsed
+            .resolve_swarm_spec(
+                args.command.as_deref(),
+                None,
+                None,
+                args.max_iterations,
+                args.coordinator_max_iterations,
+            )
+            .with_context(|| {
+                format!(
+                    "invalid swarm spec in '{}' at step {}/{} (commit {})",
+                    SWARM_PROJECT_REL_PATH,
+                    step_num,
+                    history.entries.len(),
+                    entry.commit_short
+                )
+            })?;
+        parsed_steps.push((entry, parsed, spec));
+    }
+
+    let base_desc = match &resolved_base {
+        Some((_, short)) => short.clone(),
+        None => "empty initial commit".to_string(),
+    };
+    let target_desc = match &args.dest {
+        Some(dest) => format!("fresh repository at '{}'", dest.display()),
+        None => format!("in-repo at '{}'", source_repo.repo_root.display()),
+    };
+
+    if args.dry_run {
+        println!(
+            "# Reswarm source repo: {} (from: {})",
+            source_repo.repo_root.display(),
+            args.from
+        );
+        println!(
+            "# Reswarm target: {} (branch: {}, base: {})",
+            target_desc, target_branch, base_desc
+        );
+        println!(
+            "# Historical {} steps: {}",
+            SWARM_PROJECT_REL_PATH,
+            parsed_steps.len()
+        );
+        for (idx, (entry, _proj, spec)) in parsed_steps.iter().enumerate() {
+            let prompt_preview = spec
+                .project_goal
+                .as_deref()
+                .map(|g| g.lines().next().unwrap_or_default().trim())
+                .unwrap_or("(per-role prompts)");
+            println!(
+                "#   {}. {} - {} | {} | prompt: {}",
+                idx + 1,
+                entry.commit_short,
+                entry.subject,
+                format_swarm_limits_summary(spec),
+                prompt_preview
+            );
+        }
+        return Ok(());
+    }
+
+    let base_sha = resolved_base.as_ref().map(|(sha, _)| sha.as_str());
+    let target_repo = match &args.dest {
+        Some(dest_dir) => {
+            init_reswarm_dest_repo(&source_repo.repo_root, dest_dir, target_branch, base_sha)?
+        }
+        None => {
+            create_reswarm_branch_in_repo(&source_repo.repo_root, target_branch, base_sha)?;
+            source_repo.clone()
+        }
+    };
+
+    let comms_root = match &args.commdir {
+        Some(dir) => {
+            fs::create_dir_all(dir).with_context(|| {
+                format!("failed to create reswarm commdir '{}'", dir.display())
+            })?;
+            dir.clone()
+        }
+        None => {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "ai-reswarm-comms-{}-{nanos}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir).with_context(|| {
+                format!(
+                    "failed to create temporary reswarm commdir '{}'",
+                    dir.display()
+                )
+            })?;
+            dir
+        }
+    };
+
+    let mut log_writer = ConsoleLogger::new(args.log_file.as_deref(), should_use_color())?;
+    let usage_tracker = TokenUsageTracker::new();
+    let total_steps = parsed_steps.len();
+
+    let _ = writeln!(
+        log_writer,
+        "[ai reswarm] Replaying {} historical {} commit(s) from '{}' ({}) onto branch '{}' ({}, base: {})",
+        total_steps,
+        SWARM_PROJECT_REL_PATH,
+        source_repo.repo_root.display(),
+        args.from,
+        target_branch,
+        target_desc,
+        base_desc
+    );
+    let _ = log_writer.flush();
+
+    let mut overall_outcome: Result<()> = Ok(());
+    for (idx, (entry, mut project, _spec)) in parsed_steps.into_iter().enumerate() {
+        let step_num = idx + 1;
+        let step_commdir = comms_root.join(format!("step-{step_num:02}-{}", entry.commit_short));
+        fs::create_dir_all(&step_commdir).with_context(|| {
+            format!(
+                "failed to create step commdir '{}'",
+                step_commdir.display()
+            )
+        })?;
+        project.cwd = target_repo.repo_root.clone();
+        project.commdir = step_commdir;
+
+        let _ = writeln!(
+            log_writer,
+            "\n[ai reswarm] === Step {step_num}/{total_steps}: replaying {} from {} ({}) ===",
+            SWARM_PROJECT_REL_PATH, entry.commit_short, entry.subject
+        );
+        let _ = log_writer.flush();
+
+        let commit_msg = format!(
+            "reswarm({step_num}/{total_steps}): replay {SWARM_PROJECT_REL_PATH} from {}",
+            entry.commit_short
+        );
+
+        let step_res = execute_swarm_run(SwarmExecutionParams {
+            config: &config,
+            config_path: &config_path,
+            backend: args.backend,
+            dry_run: false,
+            max_iterations: args.max_iterations,
+            coordinator_max_iterations: args.coordinator_max_iterations,
+            log_file: args.log_file.as_deref(),
+            project: &project,
+            raw_project_yaml: &entry.yaml_content,
+            target_branch,
+            project_commit_message: Some(commit_msg),
+            cli_command: args.command.as_deref(),
+            cli_prompt: None,
+            cli_name: None,
+            host_ctx: &host_ctx,
+            log_writer: Some(&mut log_writer),
+            usage_tracker: &usage_tracker,
+        })
+        .with_context(|| {
+            format!(
+                "reswarm failed at step {step_num}/{total_steps} (commit {})",
+                entry.commit_short
+            )
+        });
+
+        if let Err(err) = step_res {
+            overall_outcome = Err(err);
+            break;
+        }
+    }
+
+    let token_report = usage_tracker.build_report();
+    match overall_outcome {
+        Ok(()) => {
+            let final_head_short = resolve_git_commit(&target_repo.repo_root, target_branch)
+                .map(|(_, short)| short)
+                .unwrap_or_else(|_| target_branch.to_string());
+            let repo_esc = shell_escape(&target_repo.repo_root.to_string_lossy());
+            let target_esc = shell_escape(target_branch);
+            println!(
+                "\n=== Reswarm Completed ({} {} replayed onto '{}') ===",
+                total_steps,
+                if total_steps == 1 { "step" } else { "steps" },
+                target_branch
+            );
+            println!(
+                "Repository: {} (branch '{}' at {})",
+                target_repo.repo_root.display(),
+                target_branch,
+                final_head_short
+            );
+            println!(
+                "Inspect: git -C {repo_esc} log --oneline {target_esc}"
+            );
+            println!("Comms logs root: {}", comms_root.display());
             emit_swarm_token_report(&token_report, args.token_report.as_deref())?;
             Ok(())
         }
@@ -1193,24 +1649,44 @@ fn complete_swarm_git_outcome(
     inspector: &GitWorktreeInspector,
     repo: &GitRepoInfo,
     commdir: &Path,
-    target_branch: Option<&str>,
+    target: &str,
+    project_commit: &SwarmProjectCommitOutcome,
     branch_outcomes: &[SwarmBranchOutcome],
     log_file: Option<&Path>,
-    log_writer: &mut SharedDualWriter,
+    log_writer: &mut ConsoleLogger,
     usage_tracker: &TokenUsageTracker,
 ) -> Result<()> {
-    let Some(target) = target_branch else {
-        print_swarm_git_summary(repo, commdir, branch_outcomes, log_file);
-        return Ok(());
-    };
-
     let kept: Vec<SwarmBranchOutcome> = branch_outcomes.iter().filter(|b| b.kept).cloned().collect();
     if kept.is_empty() {
-        println!("\n=== Swarm Git Branches (base: {}) ===", repo.base_head_short);
-        println!("(no new commits were produced by any agent; skipping merge into '{target}')");
+        let action = if project_commit.branch_created {
+            "created"
+        } else {
+            "updated"
+        };
+        let repo_esc = shell_escape(&repo.repo_root.to_string_lossy());
+        let target_esc = shell_escape(target);
+        println!(
+            "\n=== Swarm Git Merge (target: {}, {}) ===",
+            target, action
+        );
+        if project_commit.committed {
+            println!(
+                "Committed {} on '{}' ({}); no additional worker commits were produced.",
+                SWARM_PROJECT_REL_PATH, target, project_commit.commit_short
+            );
+        } else {
+            println!(
+                "Branch '{}' is at {} (no new worker commits were produced).",
+                target, project_commit.commit_short
+            );
+        }
         for b in branch_outcomes.iter().filter(|b| !b.kept) {
             println!("\n- '{}': no commits (temporary branch removed)", b.agent_name);
         }
+        println!(
+            "\nReview: git -C {repo_esc} diff {}..{target_esc}",
+            project_commit.previous_head_short
+        );
         println!("\nComms log file: {}", commdir.join(COMMS_LOG_FILENAME).display());
         if let Some(log_path) = log_file {
             println!("Saved activity log to: {}", log_path.display());
@@ -1243,6 +1719,9 @@ fn complete_swarm_git_outcome(
             max_iterations,
             overrides: base_overrides.clone(),
         };
+        let merge_label = format!("merge:{}", conflict.agent_name);
+        let merge_prefix = format!("[ai swarm:{merge_label}]");
+        let merge_err_logger = log_writer.clone();
         run_merge_agent_loop_with_log_and_tracker(
             config,
             &merge_opts,
@@ -1250,12 +1729,31 @@ fn complete_swarm_git_outcome(
             inspector,
             log_writer,
             Some(usage_tracker),
-            |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+            |inv, on_line| {
+                let mut err_sink =
+                    merge_err_logger.writer_for_source(LogSource::Agent(merge_label.clone()));
+                inv.run_capturing_output_cancellable_with_cbs(
+                    None,
+                    |line| on_line(line),
+                    |err_line| {
+                        if !err_line.trim().is_empty() {
+                            let _ = writeln!(err_sink, "{merge_prefix}   [stderr] {err_line}");
+                            let _ = err_sink.flush();
+                        }
+                    },
+                )
+            },
         )
     });
 
     match merge_result {
-        Ok(merge_outcome) => {
+        Ok(mut merge_outcome) => {
+            // Reflect the branch creation state and pre-swarm base from before `.swarm/project.yaml`
+            // was committed so the reported summary and PR diff span the entire swarm run.
+            merge_outcome.branch_created = project_commit.branch_created;
+            merge_outcome.previous_head = project_commit.previous_head.clone();
+            merge_outcome.previous_head_short = project_commit.previous_head_short.clone();
+
             let action = if merge_outcome.branch_created {
                 "created"
             } else {
@@ -1271,6 +1769,7 @@ fn complete_swarm_git_outcome(
                 repo,
                 commdir,
                 &merge_outcome,
+                project_commit,
                 branch_outcomes,
                 log_file,
             );
@@ -1291,6 +1790,7 @@ fn print_swarm_merge_summary(
     repo: &GitRepoInfo,
     commdir: &Path,
     merge_outcome: &SwarmMergeOutcome,
+    project_commit: &SwarmProjectCommitOutcome,
     branch_outcomes: &[SwarmBranchOutcome],
     log_file: Option<&Path>,
 ) {
@@ -1307,11 +1807,17 @@ fn print_swarm_merge_summary(
         merge_outcome.target_branch, action
     );
     println!(
-        "Target branch '{}' is now at {} (was {}).",
+        "Target branch '{}' is now at {} (was {}), ready for a PR.",
         merge_outcome.target_branch,
         merge_outcome.final_head_short,
         merge_outcome.previous_head_short
     );
+    if project_commit.committed {
+        println!(
+            "Recorded {} at commit {}.",
+            SWARM_PROJECT_REL_PATH, project_commit.commit_short
+        );
+    }
 
     for m in &merge_outcome.merged_branches {
         let commit_label = if m.commit_count == 1 {
@@ -1659,7 +2165,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         mcp.apply_to_overrides(&mut base_overrides);
     }
 
-    let mut log_writer = SharedDualWriter::new(args.log_file.as_deref())?;
+    let mut log_writer = ConsoleLogger::new(args.log_file.as_deref(), should_use_color())?;
     if let Some(ref mcp) = staged_mcp {
         for line in mcp.summary_lines() {
             let _ = writeln!(log_writer, "[ai review]   mcp server: {line}");
@@ -1671,11 +2177,11 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         None,
         &commdir,
         &ctx,
-        Box::new(log_writer.clone()),
+        Box::new(log_writer.writer_for_source(LogSource::Comms)),
     )?;
     let opts = ReviewOptions {
         command: review_command,
-        name,
+        name: name.clone(),
         comms_socket_dir: comms_guard.socket_dir().to_path_buf(),
         focus,
         base_ref: args.base,
@@ -1683,13 +2189,27 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         overrides: base_overrides,
     };
 
+    let mut review_agent_log = log_writer.writer_for_source(LogSource::Agent(name.clone()));
+    let review_err_logger = log_writer.clone();
     let result = run_review_loop_with_log(
         &config,
         &opts,
         &ctx,
         &inspector,
-        &mut log_writer,
-        |inv, on_line| inv.run_capturing_stdout_with_line_cb(|line| on_line(line)),
+        &mut review_agent_log,
+        |inv, on_line| {
+            let mut err_sink =
+                review_err_logger.writer_for_source(LogSource::Agent(name.clone()));
+            inv.run_capturing_output_with_cbs(
+                |line| on_line(line),
+                |err_line| {
+                    if !err_line.trim().is_empty() {
+                        let _ = writeln!(err_sink, "[ai review]   [stderr] {err_line}");
+                        let _ = err_sink.flush();
+                    }
+                },
+            )
+        },
     )?;
     drop(comms_guard);
     drop(staged_mcp);
@@ -1721,85 +2241,6 @@ fn run_review(args: ReviewArgs) -> Result<()> {
     Ok(())
 }
 
-struct DualWriter {
-    stderr: io::Stderr,
-    file: Option<fs::File>,
-}
-
-impl DualWriter {
-    fn new(log_file: Option<&Path>) -> Result<Self> {
-        let file = match log_file {
-            Some(path) => {
-                if let Some(parent) = path.parent() {
-                    if !parent.as_os_str().is_empty() {
-                        fs::create_dir_all(parent).with_context(|| {
-                            format!("failed to create log directory '{}'", parent.display())
-                        })?;
-                    }
-                }
-                let f = fs::File::create(path).with_context(|| {
-                    format!("failed to create agent log file '{}'", path.display())
-                })?;
-                Some(f)
-            }
-            None => None,
-        };
-        Ok(Self {
-            stderr: io::stderr(),
-            file,
-        })
-    }
-}
-
-impl Write for DualWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.stderr.write_all(buf)?;
-        if let Some(file) = &mut self.file {
-            file.write_all(buf)?;
-        }
-        Ok(buf.len())
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        self.stderr.flush()?;
-        if let Some(file) = &mut self.file {
-            file.flush()?;
-        }
-        Ok(())
-    }
-}
-
-#[derive(Clone)]
-struct SharedDualWriter {
-    inner: Arc<Mutex<DualWriter>>,
-}
-
-impl SharedDualWriter {
-    fn new(log_file: Option<&Path>) -> Result<Self> {
-        Ok(Self {
-            inner: Arc::new(Mutex::new(DualWriter::new(log_file)?)),
-        })
-    }
-}
-
-impl Write for SharedDualWriter {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        let mut guard = self
-            .inner
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        guard.flush()
-    }
-}
-
 fn prompt_for_commit_approval() -> Result<bool> {
     print!("\nApprove and commit these changes? [y/N]: ");
     io::stdout().flush()?;
@@ -1823,6 +2264,7 @@ fn main() -> Result<()> {
         Commands::Agent(args) => run_agent(args),
         Commands::Project(args) => run_project(args),
         Commands::Swarm(args) => run_swarm(args),
+        Commands::Reswarm(args) => run_reswarm(args),
         Commands::Review(args) => run_review(args),
     }
 }
@@ -2038,27 +2480,29 @@ mod tests {
     }
 
     #[test]
-    fn parses_swarm_project_optional_command_and_optional_prompt() {
-        let cli = Cli::try_parse_from(["ai", "swarm", "project.yaml"]).unwrap();
+    fn parses_swarm_project_branch_optional_command_and_optional_prompt() {
+        let cli = Cli::try_parse_from(["ai", "swarm", "project.yaml", "feature/my-pr"]).unwrap();
         let Commands::Swarm(swarm) = cli.command else {
             panic!("expected swarm subcommand");
         };
         assert_eq!(swarm.project, PathBuf::from("project.yaml"));
+        assert_eq!(swarm.branch, "feature/my-pr");
         assert!(swarm.command.is_none());
         assert!(swarm.prompt.is_empty());
         assert!(swarm.name.is_none());
-        assert!(swarm.branch.is_none());
         assert!(swarm.token_report.is_none());
         assert_eq!(swarm.max_iterations, DEFAULT_MAX_ITERATIONS);
         assert!(swarm.coordinator_max_iterations.is_none());
         assert!(!swarm.dry_run);
         assert!(!swarm.no_prompt);
 
-        let cli = Cli::try_parse_from(["ai", "swarm", "project.yaml", "agy"]).unwrap();
+        let cli =
+            Cli::try_parse_from(["ai", "swarm", "project.yaml", "feature/my-pr", "agy"]).unwrap();
         let Commands::Swarm(swarm) = cli.command else {
             panic!("expected swarm subcommand");
         };
         assert_eq!(swarm.project, PathBuf::from("project.yaml"));
+        assert_eq!(swarm.branch, "feature/my-pr");
         assert_eq!(swarm.command.as_deref(), Some("agy"));
         assert!(swarm.prompt.is_empty());
 
@@ -2079,9 +2523,8 @@ mod tests {
             "/tmp/tokens.json",
             "--name",
             "worker_a",
-            "--branch",
-            "feature/swarm-out",
             "my-proj.yaml",
+            "feature/swarm-out",
             "agy",
             "fix",
             "the",
@@ -2099,21 +2542,95 @@ mod tests {
         assert_eq!(swarm.max_iterations, 4);
         assert_eq!(swarm.coordinator_max_iterations, Some(12));
         assert_eq!(swarm.name.as_deref(), Some("worker_a"));
-        assert_eq!(swarm.branch.as_deref(), Some("feature/swarm-out"));
         assert_eq!(swarm.project, PathBuf::from("my-proj.yaml"));
+        assert_eq!(swarm.branch, "feature/swarm-out");
         assert_eq!(swarm.command.as_deref(), Some("agy"));
         assert_eq!(swarm.prompt, vec!["fix", "the", "bug"]);
 
         // `--ubuntu` is no longer a swarm option (it moved to `build` / `rebuild`).
-        assert!(
-            Cli::try_parse_from(["ai", "swarm", "--ubuntu", "24.04", "project.yaml", "agy"])
-                .is_err()
-        );
+        assert!(Cli::try_parse_from([
+            "ai",
+            "swarm",
+            "--ubuntu",
+            "24.04",
+            "project.yaml",
+            "feat",
+            "agy"
+        ])
+        .is_err());
     }
 
     #[test]
-    fn swarm_requires_project() {
+    fn swarm_requires_project_and_branch() {
         assert!(Cli::try_parse_from(["ai", "swarm"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "swarm", "project.yaml"]).is_err());
+    }
+
+    #[test]
+    fn parses_reswarm_subcommand() {
+        assert!(Cli::try_parse_from(["ai", "reswarm"]).is_err());
+
+        let cli = Cli::try_parse_from(["ai", "reswarm", "recreated-v2"]).unwrap();
+        let Commands::Reswarm(rs) = cli.command else {
+            panic!("expected reswarm subcommand");
+        };
+        assert_eq!(rs.branch, "recreated-v2");
+        assert_eq!(rs.source, PathBuf::from("."));
+        assert_eq!(rs.from, "HEAD");
+        assert!(rs.base.is_none());
+        assert!(rs.dest.is_none());
+        assert!(rs.commdir.is_none());
+        assert!(rs.command.is_none());
+        assert!(!rs.dry_run);
+
+        let cli = Cli::try_parse_from([
+            "ai",
+            "reswarm",
+            "--dry-run",
+            "--backend",
+            "bwrap",
+            "--source",
+            "/tmp/src-repo",
+            "--from",
+            "main",
+            "--base",
+            "abc1234",
+            "--dest",
+            "/tmp/fresh-repo",
+            "--commdir",
+            "/tmp/reswarm-comms",
+            "--command",
+            "pi",
+            "--max-iterations",
+            "6",
+            "--coordinator-max-iterations",
+            "10",
+            "--log-file",
+            "/tmp/reswarm.log",
+            "--token-report",
+            "/tmp/reswarm-tokens.json",
+            "recreate/main",
+        ])
+        .unwrap();
+        let Commands::Reswarm(rs) = cli.command else {
+            panic!("expected reswarm subcommand");
+        };
+        assert!(rs.dry_run);
+        assert_eq!(rs.backend, Some(BackendKind::Bwrap));
+        assert_eq!(rs.source, PathBuf::from("/tmp/src-repo"));
+        assert_eq!(rs.from, "main");
+        assert_eq!(rs.base.as_deref(), Some("abc1234"));
+        assert_eq!(rs.dest, Some(PathBuf::from("/tmp/fresh-repo")));
+        assert_eq!(rs.commdir, Some(PathBuf::from("/tmp/reswarm-comms")));
+        assert_eq!(rs.command.as_deref(), Some("pi"));
+        assert_eq!(rs.max_iterations, 6);
+        assert_eq!(rs.coordinator_max_iterations, Some(10));
+        assert_eq!(rs.log_file, Some(PathBuf::from("/tmp/reswarm.log")));
+        assert_eq!(
+            rs.token_report,
+            Some(PathBuf::from("/tmp/reswarm-tokens.json"))
+        );
+        assert_eq!(rs.branch, "recreate/main");
     }
 
     #[test]
@@ -2136,6 +2653,8 @@ mod tests {
         assert_eq!(err_agent_h.kind(), ErrorKind::DisplayHelp);
         let err_swarm_h = Cli::try_parse_from(["ai", "swarm", "--help"]).unwrap_err();
         assert_eq!(err_swarm_h.kind(), ErrorKind::DisplayHelp);
+        let err_reswarm_h = Cli::try_parse_from(["ai", "reswarm", "--help"]).unwrap_err();
+        assert_eq!(err_reswarm_h.kind(), ErrorKind::DisplayHelp);
         let err_review_h = Cli::try_parse_from(["ai", "review", "--help"]).unwrap_err();
         assert_eq!(err_review_h.kind(), ErrorKind::DisplayHelp);
     }

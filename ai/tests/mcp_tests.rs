@@ -717,7 +717,7 @@ mcp_servers:
     let missing_out = Command::new(ai_bin)
         .env("HOME", &home)
         .env_remove("MY_SWARM_SSH_KEY")
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap()])
+        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/mcp-test"])
         .output()
         .unwrap();
     assert!(!missing_out.status.success());
@@ -732,7 +732,7 @@ mcp_servers:
     let dry_out = Command::new(ai_bin)
         .env("HOME", &home)
         .env("MY_SWARM_SSH_KEY", secret_key)
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap()])
+        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/mcp-test"])
         .output()
         .unwrap();
     assert!(
@@ -928,7 +928,7 @@ req.end();
         .env("HOME", &home)
         .env("PATH", &test_path)
         .env("MY_SWARM_SSH_KEY", secret_key)
-        .args(["swarm", "--no-prompt", project_yaml.to_str().unwrap()])
+        .args(["swarm", "--no-prompt", project_yaml.to_str().unwrap(), "feature/mcp-test"])
         .output()
         .unwrap();
 

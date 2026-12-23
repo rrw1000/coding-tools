@@ -209,7 +209,7 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     let non_git_swarm = Command::new(bin)
         .env("HOME", &home)
         .current_dir(tmp.path())
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap()])
+        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/demo"])
         .output()
         .unwrap();
     assert!(!non_git_swarm.status.success());
@@ -249,7 +249,7 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     let swarm_dry = Command::new(bin)
         .env("HOME", &home)
         .current_dir(tmp.path())
-        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap()])
+        .args(["swarm", "--dry-run", project_yaml.to_str().unwrap(), "feature/demo"])
         .output()
         .unwrap();
     assert!(
@@ -265,7 +265,8 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
         .split_once("# Worker role 'coder'")
         .expect("expected # Worker role 'coder' section after coordinator");
     assert!(comms_section.contains("# Swarm git repo:"));
-    assert!(comms_section.contains("target branch: main"));
+    assert!(comms_section.contains("target branch: feature/demo"));
+    assert!(comms_section.contains(".swarm/project.yaml on branch 'feature/demo'"));
     assert!(comms_section.contains("# Swarm limits: max_concurrent=2, max_total=6"));
     assert!(comms_section.contains("--network none"));
     assert!(comms_section.contains(&format!(
@@ -279,7 +280,7 @@ fn cli_project_new_feeds_directly_into_swarm_and_review_dry_run() {
     assert!(coord_section.contains(":/run/isolate-comms"));
     assert!(coord_section.contains("ISOLATE_AGENT_NAME=coordinator"));
     assert!(coord_section.contains("ISOLATE_SWARM_ROLE=coordinator"));
-    assert!(coord_section.contains("ISOLATE_SWARM_TARGET_BRANCH=main"));
+    assert!(coord_section.contains("ISOLATE_SWARM_TARGET_BRANCH=feature/demo"));
     assert!(coord_section.contains(DEFAULT_COORDINATOR_PROMPT));
     assert!(coord_section.contains(&format!(
         "-v {}:{}:ro",

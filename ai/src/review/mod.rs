@@ -11,7 +11,7 @@ use crate::isolate::runner::{
     COMMS_SOCKET_CONTAINER_PATH,
 };
 use crate::mcp::{render_mcp_prompt_section, McpServerPromptInfo};
-use crate::usage::{AgyStreamParser, TokenUsage};
+use crate::usage::{AgentStreamLine, AgyStreamParser, TokenUsage};
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::fmt;
@@ -505,9 +505,15 @@ where
         let mut status_filter = StatusBlockLineFilter::new(REVIEW_OPEN_TAG, REVIEW_CLOSE_TAG);
         let run_out = {
             let mut on_line = |line: &str| {
-                parser.push_line(line, |text_line| {
-                    if let Some(visible) = status_filter.filter_line(text_line) {
-                        let _ = writeln!(log, "[ai review]   [iter {iteration}] {visible}");
+                parser.push_line_events(line, |event| match event {
+                    AgentStreamLine::Text(text_line) => {
+                        if let Some(visible) = status_filter.filter_line(text_line) {
+                            let _ = writeln!(log, "[ai review]   [iter {iteration}] {visible}");
+                            let _ = log.flush();
+                        }
+                    }
+                    AgentStreamLine::Activity(activity) => {
+                        let _ = writeln!(log, "[ai review]   [iter {iteration}] {activity}");
                         let _ = log.flush();
                     }
                 });

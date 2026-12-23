@@ -1015,6 +1015,7 @@ req.end();
             "--token-report",
             token_report_file.to_str().unwrap(),
             project_yaml.to_str().unwrap(),
+            "feature/pi-mcp",
         ])
         .output()
         .unwrap();

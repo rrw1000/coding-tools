@@ -638,6 +638,7 @@ exit 1
             "--token-report",
             token_report_file.to_str().unwrap(),
             project_file.to_str().unwrap(),
+            "feature/merged-tokens",
         ])
         .output()
         .unwrap();
@@ -784,6 +785,7 @@ exit 1
             "--token-report",
             token_report_file.to_str().unwrap(),
             project_file.to_str().unwrap(),
+            "feature/token-error",
         ])
         .output()
         .unwrap();
