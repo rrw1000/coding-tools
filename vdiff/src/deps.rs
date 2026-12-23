@@ -147,6 +147,8 @@ pub fn analyze_dependencies_with_sources(
         }
     }
 
+    let local_rust_crates = collect_local_rust_crates(files, full_sources);
+
     let mut raw_edges: Vec<RawEdge> = Vec::new();
 
     // 2. Language-aware import / module / include edges
@@ -172,7 +174,14 @@ pub fn analyze_dependencies_with_sources(
             }
         }
 
-        let import_edges = extract_import_edges(from_idx, file, &lines_with_hunk, files, &path_to_idx);
+        let import_edges = extract_import_edges(
+            from_idx,
+            file,
+            &lines_with_hunk,
+            files,
+            &path_to_idx,
+            &local_rust_crates,
+        );
         raw_edges.extend(import_edges);
     }
 
@@ -545,9 +554,10 @@ fn extract_import_edges(
     lines: &[(String, Option<usize>)],
     all_files: &[FileDiff],
     path_to_idx: &HashMap<&str, usize>,
+    local_rust_crates: &HashMap<String, String>,
 ) -> Vec<RawEdge> {
     match file.language.as_str() {
-        "rust" => extract_rust_edges(from_idx, file, lines, all_files),
+        "rust" => extract_rust_edges(from_idx, file, lines, all_files, local_rust_crates),
         "javascript" | "jsx" | "typescript" | "tsx" => {
             extract_js_ts_edges(from_idx, file, lines, path_to_idx)
         }
@@ -563,6 +573,7 @@ fn extract_rust_edges(
     file: &FileDiff,
     lines: &[(String, Option<usize>)],
     all_files: &[FileDiff],
+    local_rust_crates: &HashMap<String, String>,
 ) -> Vec<RawEdge> {
     let mut edges = Vec::new();
     let dir = parent_dir(&file.path);
@@ -596,7 +607,7 @@ fn extract_rust_edges(
         // `use crate::foo::bar...` or `pub use crate::foo...` or inline `crate::foo::bar`
         for path_seg in extract_rust_use_targets(trimmed) {
             if let Some((target_idx, label)) =
-                resolve_rust_path_target(&path_seg, dir, crate_src_root, all_files)
+                resolve_rust_path_target(&path_seg, dir, crate_src_root, all_files, local_rust_crates)
             {
                 if target_idx != from_idx {
                     edges.push(RawEdge {
@@ -726,11 +737,86 @@ fn resolve_rust_child_module(
     None
 }
 
+fn is_std_rust_crate(name: &str) -> bool {
+    matches!(name, "std" | "core" | "alloc" | "proc_macro" | "test")
+}
+
+fn collect_local_rust_crates(
+    all_files: &[FileDiff],
+    full_sources: Option<&HashMap<String, String>>,
+) -> HashMap<String, String> {
+    let mut crates = HashMap::new();
+
+    // 1. Infer from `<pkg>/src/...` directory layout
+    for f in all_files {
+        if let Some(src_root) = find_rust_src_root(&f.path) {
+            if let Some(pkg_dir) = src_root.strip_suffix("/src") {
+                if let Some(dir_name) = pkg_dir.rsplit('/').next() {
+                    let crate_ident = dir_name.replace('-', "_");
+                    if !crate_ident.is_empty() && !is_std_rust_crate(&crate_ident) {
+                        crates.insert(crate_ident, src_root.to_string());
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Parse `[package]` / `[lib]` names from any `Cargo.toml` present in diff or full_sources
+    for f in all_files {
+        if basename(&f.path) != "Cargo.toml" {
+            continue;
+        }
+        let dir = parent_dir(&f.path);
+        let src_root = if dir.is_empty() {
+            "src".to_string()
+        } else {
+            format!("{dir}/src")
+        };
+
+        let mut toml_lines: Vec<&str> = Vec::new();
+        if let Some(src) = full_sources.and_then(|m| m.get(&f.path)) {
+            toml_lines.extend(src.lines());
+        } else {
+            for hunk in &f.hunks {
+                for line in &hunk.lines {
+                    if line.kind != LineKind::Deleted {
+                        toml_lines.push(&line.content);
+                    }
+                }
+            }
+        }
+
+        let mut section = "";
+        for raw_line in toml_lines {
+            let line = raw_line.split('#').next().unwrap_or(raw_line).trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                section = &line[1..line.len() - 1];
+                continue;
+            }
+            if section == "package" || section == "lib" {
+                if let Some((key, val)) = line.split_once('=') {
+                    if key.trim() == "name" {
+                        if let Some(name) = extract_first_quoted(val.trim()) {
+                            let crate_ident = name.replace('-', "_");
+                            if !crate_ident.is_empty() && !is_std_rust_crate(&crate_ident) {
+                                crates.insert(crate_ident, src_root.clone());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    crates
+}
+
 fn resolve_rust_path_target(
     use_path: &str,
     dir: &str,
     crate_src_root: Option<&str>,
     all_files: &[FileDiff],
+    local_rust_crates: &HashMap<String, String>,
 ) -> Option<(usize, String)> {
     let segs: Vec<&str> = use_path
         .split("::")
@@ -745,28 +831,13 @@ fn resolve_rust_path_target(
         "super" => (parent_dir(dir).to_string(), &segs[1..]),
         "self" => (dir.to_string(), &segs[1..]),
         crate_name => {
-            // Integration tests (`tests/*.rs`) import library crate via `use mycrate::module::...`
-            let mut root = crate_src_root.map(|s| s.to_string()).unwrap_or_default();
-            if root.is_empty() {
-                // Infer `<pkg>/src` or `src` from changed files
-                for f in all_files {
-                    if let Some(src_root) = find_rust_src_root(&f.path) {
-                        if src_root == "src"
-                            || src_root
-                                .strip_suffix("/src")
-                                .map(|p| p.rsplit('/').next() == Some(crate_name))
-                                .unwrap_or(false)
-                        {
-                            root = src_root.to_string();
-                            break;
-                        }
-                    }
-                }
-            }
-            if root.is_empty() {
+            if is_std_rust_crate(crate_name) {
                 return None;
             }
-            (root, &segs[1..])
+            // Only resolve non-`crate`/`super`/`self` paths when `segs[0]` matches an actual
+            // local crate name (e.g. integration tests importing the local library crate).
+            let root = local_rust_crates.get(crate_name)?;
+            (root.clone(), &segs[1..])
         }
     };
 
@@ -794,7 +865,7 @@ fn resolve_rust_path_target(
         }
     }
 
-    // Also match crate root `lib.rs` if importing top-level item from crate
+    // Also match crate root `lib.rs` if importing a top-level item from a verified local crate
     if segs[0] != "crate" && segs[0] != "super" && segs[0] != "self" {
         let lib_path = if base_dir.is_empty() {
             "lib.rs".to_string()
@@ -1040,8 +1111,13 @@ fn extract_go_edges(
 ) -> Vec<RawEdge> {
     let mut edges = Vec::new();
     let mut in_import_block = false;
+    let mut prev_hunk: Option<Option<usize>> = None;
 
     for (line, hunk_opt) in lines {
+        if prev_hunk != Some(*hunk_opt) {
+            in_import_block = false;
+            prev_hunk = Some(*hunk_opt);
+        }
         let trimmed = strip_line_comment(line, "//").trim();
         let mut from_hunks = BTreeSet::new();
         if let Some(h) = hunk_opt {
@@ -1370,6 +1446,7 @@ fn is_noise_symbol(sym: &str) -> bool {
             | "handle"
             | "render"
             | "setup"
+            | "find"
     )
 }
 

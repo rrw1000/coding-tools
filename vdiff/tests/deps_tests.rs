@@ -179,3 +179,135 @@ new file mode 100644
         .iter()
         .any(|e| e.from == "native/math.c" && e.to == "native/math.h" && e.kind == EdgeKind::Import));
 }
+
+#[test]
+fn does_not_create_false_rust_edges_for_external_crates_to_lib_rs() {
+    let raw = r#"diff --git a/vdiff/Cargo.toml b/vdiff/Cargo.toml
+new file mode 100644
+--- /dev/null
++++ b/vdiff/Cargo.toml
+@@ -0,0 +1,3 @@
++[package]
++name = "vdiff"
++version = "0.1.0"
+diff --git a/vdiff/src/lib.rs b/vdiff/src/lib.rs
+new file mode 100644
+--- /dev/null
++++ b/vdiff/src/lib.rs
+@@ -0,0 +1,2 @@
++pub fn top_helper() -> usize { 1 }
+diff --git a/vdiff/src/cli.rs b/vdiff/src/cli.rs
+new file mode 100644
+--- /dev/null
++++ b/vdiff/src/cli.rs
+@@ -0,0 +1,5 @@
++use std::collections::HashMap;
++use serde::Serialize;
++use anyhow::Result;
++use clap::Parser;
++pub struct CliArgs { pub count: usize }
+diff --git a/vdiff/tests/integration.rs b/vdiff/tests/integration.rs
+new file mode 100644
+--- /dev/null
++++ b/vdiff/tests/integration.rs
+@@ -0,0 +1,4 @@
++use std::path::Path;
++use vdiff::top_helper;
++fn run_check() { let _ = top_helper(); }
+"#;
+
+    let files = parse_unified_diff(raw);
+    let analysis = analyze_dependencies(&files);
+    let all_edges: Vec<_> = analysis
+        .sections
+        .iter()
+        .flat_map(|s| s.edges.iter())
+        .collect();
+
+    // cli.rs only imports external crates (std, serde, anyhow, clap) — must NOT link to lib.rs
+    assert!(
+        !all_edges
+            .iter()
+            .any(|e| e.from == "vdiff/src/cli.rs" && e.to == "vdiff/src/lib.rs"),
+        "cli.rs must not get bogus external-crate edge to lib.rs, got: {all_edges:?}"
+    );
+    // cli.rs should remain standalone
+    assert!(analysis
+        .sections
+        .iter()
+        .any(|s| s.kind == SectionKind::Standalone && s.files[0].path == "vdiff/src/cli.rs"));
+
+    // Local crate import `use vdiff::top_helper` in integration test SHOULD link to vdiff/src/lib.rs
+    assert!(
+        all_edges
+            .iter()
+            .any(|e| e.from == "vdiff/tests/integration.rs"
+                && e.to == "vdiff/src/lib.rs"
+                && e.kind == EdgeKind::Import),
+        "local crate import should still link integration test to lib.rs"
+    );
+}
+
+#[test]
+fn ignores_noise_symbol_find_and_resets_go_import_block_between_sections() {
+    let raw = r#"diff --git a/src/uf.rs b/src/uf.rs
+new file mode 100644
+--- /dev/null
++++ b/src/uf.rs
+@@ -0,0 +1,4 @@
++pub struct UnionFind;
++impl UnionFind {
++    pub fn find(&mut self, x: usize) -> usize { x }
++}
+diff --git a/src/parser.rs b/src/parser.rs
+new file mode 100644
+--- /dev/null
++++ b/src/parser.rs
+@@ -0,0 +1,3 @@
++pub fn locate_marker(s: &str) -> Option<usize> {
++    s.find("marker")
++}
+diff --git a/pkg/util/util.go b/pkg/util/util.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/util/util.go
+@@ -0,0 +1,2 @@
++package util
++func Helper() {}
+diff --git a/cmd/main.go b/cmd/main.go
+--- a/cmd/main.go
++++ b/cmd/main.go
+@@ -10,2 +10,3 @@ func main() {
++    msg := "pkg/util"
++    _ = msg
+ }
+"#;
+
+    let files = parse_unified_diff(raw);
+    let mut full_sources = HashMap::new();
+    // Full source ends with an unclosed `import (` (e.g. malformed/truncated) — must not bleed into hunks!
+    full_sources.insert(
+        "cmd/main.go".to_string(),
+        "package main\nimport (\n\t\"fmt\"\n".to_string(),
+    );
+
+    let analysis = analyze_dependencies_with_sources(&files, Some(&full_sources));
+    let all_edges: Vec<_> = analysis
+        .sections
+        .iter()
+        .flat_map(|s| s.edges.iter())
+        .collect();
+
+    assert!(
+        !all_edges
+            .iter()
+            .any(|e| e.from == "src/parser.rs" && e.to == "src/uf.rs"),
+        "str::find must not falsely couple parser.rs to uf.rs"
+    );
+    assert!(
+        !all_edges
+            .iter()
+            .any(|e| e.from == "cmd/main.go" && e.to == "pkg/util/util.go"),
+        "unclosed Go import block in full source must not bleed into diff hunks"
+    );
+}

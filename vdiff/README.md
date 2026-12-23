@@ -71,8 +71,14 @@ OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_MODEL=qwen2.5-coder vdiff HEAD
 - `src/deps.rs` — Language-aware dependency graph extraction and Union-Find disjoint connected-component partitioning.
 - `src/agent.rs` — Async `agy` / `pi` coding agent runner with JSON, NDJSON stream-json, and markdown fallback parsing.
 - `src/openai.rs` — OpenAI-compatible client for hierarchical summaries (`Functionality` & `Implementation Strategy`) and multi-turn diff Q&A with context budgeting and secret redaction.
-- `src/server.rs` — Axum HTTP API and embedded static asset server with strict CSP and security headers.
+- `src/server.rs` — Axum HTTP API and embedded static asset server with `Host`/`Origin`/`Sec-Fetch-Site` DNS-rebinding & CSRF protection, request body & concurrency limits, `Cache-Control: no-store`, and strict CSP.
 - `assets/` — Self-contained HTML, CSS, and pure-DOM JavaScript frontend (zero `innerHTML` on untrusted content).
+
+## Security & Hardening
+
+- **Git safety**: All `git` subprocesses run without a shell using `--no-pager`, `--end-of-options`, `--no-ext-diff`, `--no-textconv`, explicit `a/`/`b/` prefixes (`-c diff.noprefix=false -c diff.mnemonicPrefix=false`), and bounded stdout/stderr/blob reads.
+- **Coding agent sandboxing**: `agy` runs with `--mode plan --sandbox --disable-slash-commands --output-format text --print`, and `pi` runs with `--tools read,grep,find,ls --no-session --print`. Diff content is wrapped in `<untrusted_diff>` delimiters, capped below 90 KiB for CLI argv safety, and executed in its own Unix process group so timeouts terminate grandchild processes cleanly.
+- **HTTP & API hardening**: Enforces `Host` allowlisting (loopback + configured `--host`), `Origin`/`Sec-Fetch-Site` checks, `Content-Type: application/json` or `X-Vdiff-Request: 1` on `POST /api/*`, 64 KiB API body limits, `/api/ask` concurrency semaphore, validated `--openai-base-url` (http/https only, no redirects), and automatic API key scrubbing in error messages and debug output.
 
 ## Running Tests
 

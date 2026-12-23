@@ -1,3 +1,4 @@
+use crate::agent::find_path_with_boundary;
 use crate::cli::DEFAULT_OPENAI_BASE_URL;
 use crate::deps::{format_dependency_outline, DependencyAnalysis};
 use crate::diff::{FileDiff, LineKind};
@@ -5,7 +6,7 @@ use crate::git::LoadedDiff;
 use crate::tree::format_tree_outline;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::Utc;
-use reqwest::Client;
+use reqwest::{redirect, Client, Url};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
@@ -13,6 +14,48 @@ use std::time::Duration;
 
 const MAX_SUMMARY_DIFF_CHARS: usize = 55_000;
 const MAX_ASK_DIFF_CHARS: usize = 45_000;
+const MAX_OPENAI_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Validate `--openai-base-url` (must be http/https, no userinfo, no query string, no fragment).
+pub fn validate_openai_base_url(raw: &str) -> Result<Url> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("OpenAI base URL must not be empty");
+    }
+    let url = Url::parse(trimmed)
+        .with_context(|| format!("invalid OpenAI base URL '{trimmed}'"))?;
+    match url.scheme() {
+        "http" | "https" => {}
+        other => bail!("unsupported OpenAI base URL scheme '{other}' (only http and https are allowed)"),
+    }
+    if url.host().is_none() {
+        bail!("OpenAI base URL must include a valid host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("OpenAI base URL must not contain embedded userinfo credentials");
+    }
+    if url.query().is_some() {
+        bail!("OpenAI base URL must not contain a query string");
+    }
+    if url.fragment().is_some() {
+        bail!("OpenAI base URL must not contain a URL fragment");
+    }
+    Ok(url)
+}
+
+fn is_loopback_url_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    let trimmed = host.trim_start_matches('[').trim_end_matches(']');
+    trimmed
+        .parse::<std::net::IpAddr>()
+        .map(|ip| ip.is_loopback())
+        .unwrap_or(false)
+}
 
 /// Configuration for the OpenAI-compatible chat completions API.
 #[derive(Clone)]
@@ -175,7 +218,16 @@ pub struct OpenAiClient {
 
 impl OpenAiClient {
     pub fn new(config: OpenAiConfig) -> Result<Self> {
+        let parsed_url = validate_openai_base_url(&config.base_url)?;
+        if parsed_url.scheme() == "http" && config.has_api_key() && !is_loopback_url_host(&parsed_url) {
+            eprintln!(
+                "vdiff warning: sending OPENAI_API_KEY over unencrypted non-loopback HTTP ({})",
+                config.base_url.trim()
+            );
+        }
+
         let http = Client::builder()
+            .redirect(redirect::Policy::none())
             .timeout(Duration::from_secs(120))
             .build()
             .context("failed to initialize HTTP client")?;
@@ -184,6 +236,21 @@ impl OpenAiClient {
 
     pub fn config(&self) -> &OpenAiConfig {
         &self.config
+    }
+
+    /// Scrub the configured API key from any string returned to callers or UI.
+    pub fn scrub_secret(&self, text: &str) -> String {
+        if let Some(key) = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|k| !k.is_empty())
+        {
+            text.replace(key, "<redacted>")
+        } else {
+            text.to_string()
+        }
     }
 
     /// Generate a structured hierarchical diff summary with "Functionality" and "Implementation Strategy" sections.
@@ -356,19 +423,43 @@ impl OpenAiClient {
             req = req.bearer_auth(key);
         }
 
-        let resp = req
-            .send()
-            .await
-            .with_context(|| format!("failed to contact OpenAI-compatible endpoint '{url}'"))?;
+        let mut resp = req.send().await.map_err(|err| {
+            anyhow!(
+                "failed to contact OpenAI-compatible endpoint '{}': {}",
+                self.scrub_secret(&url),
+                self.scrub_secret(&err.to_string())
+            )
+        })?;
 
         let status = resp.status();
-        let resp_text = resp
-            .text()
-            .await
-            .context("failed to read response body from OpenAI-compatible API")?;
+        if let Some(len) = resp.content_length() {
+            if len > MAX_OPENAI_RESPONSE_BYTES as u64 {
+                bail!(
+                    "OpenAI-compatible API response exceeded maximum size of {} bytes",
+                    MAX_OPENAI_RESPONSE_BYTES
+                );
+            }
+        }
+
+        let mut body_bytes = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(|err| {
+            anyhow!(
+                "failed to read response body from OpenAI-compatible API: {}",
+                self.scrub_secret(&err.to_string())
+            )
+        })? {
+            if body_bytes.len().saturating_add(chunk.len()) > MAX_OPENAI_RESPONSE_BYTES {
+                bail!(
+                    "OpenAI-compatible API response exceeded maximum size of {} bytes",
+                    MAX_OPENAI_RESPONSE_BYTES
+                );
+            }
+            body_bytes.extend_from_slice(&chunk);
+        }
+        let resp_text = String::from_utf8_lossy(&body_bytes).into_owned();
 
         if !status.is_success() {
-            // Try to extract structured error message cleanly without ever echoing request headers/keys
+            // Extract structured error message cleanly and scrub any accidental secret echo
             let err_msg = serde_json::from_str::<serde_json::Value>(&resp_text)
                 .ok()
                 .and_then(|v| {
@@ -378,11 +469,19 @@ impl OpenAiClient {
                         .map(|s| s.to_string())
                 })
                 .unwrap_or_else(|| resp_text.chars().take(400).collect());
-            bail!("OpenAI-compatible API returned HTTP {}: {}", status.as_u16(), err_msg);
+            bail!(
+                "OpenAI-compatible API returned HTTP {}: {}",
+                status.as_u16(),
+                self.scrub_secret(&err_msg)
+            );
         }
 
-        let parsed: ChatCompletionResponse = serde_json::from_str(&resp_text)
-            .context("failed to decode JSON response from OpenAI-compatible API")?;
+        let parsed: ChatCompletionResponse = serde_json::from_str(&resp_text).map_err(|err| {
+            anyhow!(
+                "failed to decode JSON response from OpenAI-compatible API: {}",
+                self.scrub_secret(&err.to_string())
+            )
+        })?;
 
         let content = parsed
             .choices
@@ -632,6 +731,19 @@ pub fn parse_hierarchical_summary(
     }
 
     // Markdown fallback: split into Functionality and Implementation Strategy if headings exist
+    if let Some((overview, functionality, implementation_strategy)) =
+        parse_markdown_summary_sections(trimmed, valid_files)
+    {
+        return HierarchicalSummary {
+            overview,
+            functionality,
+            implementation_strategy,
+            model: model.to_string(),
+            generated_at,
+            raw_fallback: Some(trimmed.to_string()),
+        };
+    }
+
     let refs = extract_referenced_files(trimmed, valid_files, None);
     let overview = trimmed
         .lines()
@@ -663,6 +775,167 @@ pub fn parse_hierarchical_summary(
         generated_at,
         raw_fallback: Some(trimmed.to_string()),
     }
+}
+
+fn parse_markdown_summary_sections(
+    text: &str,
+    valid_files: &HashSet<&str>,
+) -> Option<(String, Vec<SummaryGroup>, Vec<SummaryGroup>)> {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum ActiveSection {
+        Preamble,
+        Functionality,
+        ImplementationStrategy,
+    }
+
+    let mut active = ActiveSection::Preamble;
+    let mut saw_func_heading = false;
+    let mut saw_impl_heading = false;
+    let mut preamble_lines: Vec<String> = Vec::new();
+    let mut func_lines: Vec<String> = Vec::new();
+    let mut impl_lines: Vec<String> = Vec::new();
+
+    for raw_line in text.lines() {
+        let trimmed = raw_line.trim();
+        let heading = trimmed
+            .strip_prefix("#### ")
+            .or_else(|| trimmed.strip_prefix("### "))
+            .or_else(|| trimmed.strip_prefix("## "))
+            .or_else(|| trimmed.strip_prefix("# "));
+
+        if let Some(h) = heading {
+            let lower = h.trim().to_ascii_lowercase();
+            if lower.contains("functionality") || lower.contains("functional") {
+                active = ActiveSection::Functionality;
+                saw_func_heading = true;
+                continue;
+            }
+            if lower.contains("implementation") || lower.contains("strategy") {
+                active = ActiveSection::ImplementationStrategy;
+                saw_impl_heading = true;
+                continue;
+            }
+        }
+
+        match active {
+            ActiveSection::Preamble => preamble_lines.push(raw_line.to_string()),
+            ActiveSection::Functionality => func_lines.push(raw_line.to_string()),
+            ActiveSection::ImplementationStrategy => impl_lines.push(raw_line.to_string()),
+        }
+    }
+
+    if !saw_func_heading && !saw_impl_heading {
+        return None;
+    }
+
+    let build_groups = |lines: &[String], default_title: &str| -> Vec<SummaryGroup> {
+        let body = lines.join("\n").trim().to_string();
+        if body.is_empty() {
+            return Vec::new();
+        }
+        let mut items = Vec::new();
+        let mut sub_title: Option<String> = None;
+        let mut sub_buf: Vec<String> = Vec::new();
+
+        let flush_sub = |title: &mut Option<String>, buf: &mut Vec<String>, out: &mut Vec<SummaryItem>| {
+            if let Some(t) = title.take() {
+                let detail = buf.join("\n").trim().to_string();
+                buf.clear();
+                let links = extract_referenced_files(&format!("{t}\n{detail}"), valid_files, None);
+                out.push(SummaryItem {
+                    title: t,
+                    detail,
+                    links,
+                    children: Vec::new(),
+                });
+            }
+        };
+
+        for line in lines {
+            let t = line.trim();
+            if let Some(h) = t
+                .strip_prefix("#### ")
+                .or_else(|| t.strip_prefix("### "))
+                .or_else(|| t.strip_prefix("## "))
+            {
+                flush_sub(&mut sub_title, &mut sub_buf, &mut items);
+                sub_title = Some(h.trim().to_string());
+            } else if sub_title.is_none() && (t.starts_with("- ") || t.starts_with("* ")) {
+                let bullet = t[2..].trim();
+                if !bullet.is_empty() {
+                    let links = extract_referenced_files(bullet, valid_files, None);
+                    let item_title: String = bullet.chars().take(80).collect();
+                    items.push(SummaryItem {
+                        title: item_title,
+                        detail: bullet.to_string(),
+                        links,
+                        children: Vec::new(),
+                    });
+                }
+            } else if sub_title.is_some() {
+                sub_buf.push(line.clone());
+            }
+        }
+        flush_sub(&mut sub_title, &mut sub_buf, &mut items);
+
+        let section_links = extract_referenced_files(&body, valid_files, None);
+        if items.is_empty() {
+            items.push(SummaryItem {
+                title: default_title.to_string(),
+                detail: body.clone(),
+                links: section_links.clone(),
+                children: Vec::new(),
+            });
+        }
+        let summary_line = lines
+            .iter()
+            .map(|l| l.trim())
+            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('-') && !l.starts_with('*'))
+            .unwrap_or(default_title)
+            .to_string();
+
+        vec![SummaryGroup {
+            title: default_title.to_string(),
+            summary: summary_line,
+            links: section_links,
+            items,
+        }]
+    };
+
+    let all_refs = extract_referenced_files(text, valid_files, None);
+    let mut functionality = build_groups(&func_lines, "Functionality");
+    if functionality.is_empty() {
+        functionality.push(SummaryGroup {
+            title: "Functionality".to_string(),
+            summary: "See linked files for functional changes.".to_string(),
+            links: all_refs.clone(),
+            items: Vec::new(),
+        });
+    }
+
+    let mut implementation_strategy = build_groups(&impl_lines, "Implementation Strategy");
+    if implementation_strategy.is_empty() {
+        implementation_strategy.push(SummaryGroup {
+            title: "Implementation Strategy".to_string(),
+            summary: "See linked files for implementation details.".to_string(),
+            links: all_refs,
+            items: Vec::new(),
+        });
+    }
+
+    let overview = preamble_lines
+        .iter()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty() && !l.starts_with('#'))
+        .or_else(|| {
+            text.lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty() && !l.starts_with('#'))
+        })
+        .unwrap_or("Hierarchical summary extracted from model markdown output.")
+        .to_string();
+
+    Some((overview, functionality, implementation_strategy))
 }
 
 fn try_parse_summary_json(text: &str) -> Option<RawSummaryPayload> {
@@ -768,9 +1041,12 @@ pub fn extract_referenced_files(
     let mut found = Vec::new();
     let mut seen: BTreeSet<(String, Option<usize>)> = BTreeSet::new();
 
-    for path in &sorted_paths {
+    'outer: for path in &sorted_paths {
+        if path.is_empty() {
+            continue;
+        }
         let mut search = text;
-        while let Some(pos) = search.find(path) {
+        while let Some(pos) = find_path_with_boundary(search, path) {
             let after = &search[pos + path.len()..];
             let line = after
                 .strip_prefix(':')
@@ -788,9 +1064,9 @@ pub fn extract_referenced_files(
                 });
             }
             search = after;
-            // Avoid scanning huge repeated occurrences of same path
+            // Cap total extracted references across all paths
             if found.len() >= 20 {
-                break;
+                break 'outer;
             }
         }
     }

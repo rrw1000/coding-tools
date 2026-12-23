@@ -3,8 +3,16 @@ use crate::tree::{build_directory_tree, TreeNode};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+/// Maximum bytes read from `git diff` stdout (32 MiB) to avoid OOM on huge diffs.
+const MAX_GIT_DIFF_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum bytes read from auxiliary git metadata commands (4 MiB).
+const MAX_GIT_STDOUT_BYTES: usize = 4 * 1024 * 1024;
+/// Maximum bytes captured from git stderr (256 KiB).
+const MAX_GIT_STDERR_BYTES: usize = 256 * 1024;
 
 /// Git's canonical empty tree object hash, used as the diff base for root commits.
 pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
@@ -35,6 +43,7 @@ pub struct CommitInfo {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffMetadata {
     pub repo_name: String,
+    #[serde(skip_serializing, default)]
     pub repo_root: String,
     pub target_input: String,
     pub target_kind: TargetKind,
@@ -134,18 +143,28 @@ pub fn load_diff(repo_path: &Path, target: &str, explicit_base: Option<&str>) ->
         read_commit_range(&repo_root, &resolved.base_sha, &resolved.head_sha)?
     };
 
-    let raw_diff = run_git_lossy(
+    let raw_diff = run_git_bounded(
         &repo_root,
         &[
+            "-c",
+            "diff.noprefix=false",
+            "-c",
+            "diff.mnemonicPrefix=false",
             "diff",
             "--unified=3",
             "--find-renames",
+            "--find-copies",
             "--no-color",
             "--no-ext-diff",
+            "--no-textconv",
+            "--src-prefix=a/",
+            "--dst-prefix=b/",
+            "--end-of-options",
             &resolved.base_sha,
             &resolved.head_sha,
             "--",
         ],
+        MAX_GIT_DIFF_BYTES,
     )
     .context("failed to generate git diff")?;
 
@@ -192,15 +211,27 @@ pub fn load_head_sources(
             continue;
         }
         let spec = format!("{head_sha}:{}", file.path);
-        if let Ok(output) = Command::new("git")
-            .current_dir(repo_root)
-            .args(["show", &spec])
-            .output()
-        {
-            if output.status.success() && output.stdout.len() <= max_bytes_per_file {
-                if let Ok(text) = String::from_utf8(output.stdout) {
-                    sources.insert(file.path.clone(), text);
-                }
+        // Check blob size first with `git cat-file -s` so large files are never read into RAM.
+        let size_ok = run_git_bounded(
+            repo_root,
+            &["cat-file", "-s", "--end-of-options", &spec],
+            1024,
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|sz| sz <= max_bytes_per_file)
+        .unwrap_or(false);
+        if !size_ok {
+            continue;
+        }
+
+        if let Ok(bytes) = run_git_bytes_bounded(
+            repo_root,
+            &["cat-file", "blob", "--end-of-options", &spec],
+            max_bytes_per_file,
+        ) {
+            if let Ok(text) = String::from_utf8(bytes) {
+                sources.insert(file.path.clone(), text);
             }
         }
     }
@@ -247,12 +278,15 @@ fn resolve_target_range(
         let right = if right_raw.is_empty() { "HEAD" } else { right_raw };
         let left_sha = rev_parse_commit(repo_root, left)?;
         let right_sha = rev_parse_commit(repo_root, right)?;
-        let base_sha = git_merge_base(repo_root, &left_sha, &right_sha).unwrap_or(left_sha);
+        let (base_sha, base_label) = match git_merge_base(repo_root, &left_sha, &right_sha) {
+            Some(mb) => (mb, format!("merge-base({left}, {right})")),
+            None => (left_sha, left.to_string()),
+        };
         return Ok(ResolvedRange {
             kind: TargetKind::Range,
             base_sha,
             head_sha: right_sha,
-            base_label: format!("merge-base({left}, {right})"),
+            base_label,
             head_label: right.to_string(),
             is_root_commit: false,
         });
@@ -330,11 +364,20 @@ fn resolve_single_commit_diff(
 
 fn is_branch_ref(repo_root: &Path, name: &str) -> bool {
     let local = format!("refs/heads/{name}");
-    if run_git(repo_root, &["show-ref", "--verify", "--quiet", &local]).is_ok() {
+    if run_git(
+        repo_root,
+        &["show-ref", "--verify", "--quiet", "--end-of-options", &local],
+    )
+    .is_ok()
+    {
         return true;
     }
     let remote = format!("refs/remotes/{name}");
-    run_git(repo_root, &["show-ref", "--verify", "--quiet", &remote]).is_ok()
+    run_git(
+        repo_root,
+        &["show-ref", "--verify", "--quiet", "--end-of-options", &remote],
+    )
+    .is_ok()
 }
 
 fn find_default_base_branch(repo_root: &Path, target_branch: &str) -> Option<(String, String)> {
@@ -382,13 +425,13 @@ fn find_default_base_branch(repo_root: &Path, target_branch: &str) -> Option<(St
 
 fn rev_parse_commit(repo_root: &Path, ref_str: &str) -> Result<String> {
     let spec = format!("{ref_str}^{{commit}}");
-    let out = run_git(repo_root, &["rev-parse", "--verify", &spec])
+    let out = run_git(repo_root, &["rev-parse", "--verify", "--end-of-options", &spec])
         .with_context(|| format!("could not resolve git commit '{ref_str}'"))?;
     Ok(out.trim().to_string())
 }
 
 fn git_merge_base(repo_root: &Path, a: &str, b: &str) -> Option<String> {
-    run_git(repo_root, &["merge-base", a, b])
+    run_git(repo_root, &["merge-base", "--end-of-options", a, b])
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -396,18 +439,30 @@ fn git_merge_base(repo_root: &Path, a: &str, b: &str) -> Option<String> {
 
 fn read_commit_info(repo_root: &Path, sha: &str) -> Result<CommitInfo> {
     let fmt = "%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%b";
-    let out = run_git_lossy(repo_root, &["show", "-s", &format!("--format={fmt}"), sha])
-        .with_context(|| format!("failed to read commit metadata for '{sha}'"))?;
+    let out = run_git_lossy(
+        repo_root,
+        &["show", "-s", &format!("--format={fmt}"), "--end-of-options", sha],
+    )
+    .with_context(|| format!("failed to read commit metadata for '{sha}'"))?;
     parse_commit_record(&out)
         .ok_or_else(|| anyhow!("unexpected git show output for commit '{sha}'"))
 }
 
 fn read_commit_range(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result<Vec<CommitInfo>> {
+    if base_sha == head_sha {
+        return Ok(Vec::new());
+    }
     let range = format!("{base_sha}..{head_sha}");
     let fmt = "%H%x1f%h%x1f%s%x1f%an%x1f%ae%x1f%aI%x1f%b%x1e";
     let out = run_git_lossy(
         repo_root,
-        &["log", "--max-count=100", &format!("--format={fmt}"), &range],
+        &[
+            "log",
+            "--max-count=100",
+            &format!("--format={fmt}"),
+            "--end-of-options",
+            &range,
+        ],
     )?;
     let mut commits = Vec::new();
     for rec in out.split('\x1e') {
@@ -417,11 +472,6 @@ fn read_commit_range(repo_root: &Path, base_sha: &str, head_sha: &str) -> Result
         }
         if let Some(info) = parse_commit_record(trimmed) {
             commits.push(info);
-        }
-    }
-    if commits.is_empty() {
-        if let Ok(head_info) = read_commit_info(repo_root, head_sha) {
-            commits.push(head_info);
         }
     }
     Ok(commits)
@@ -452,18 +502,99 @@ fn short_sha(sha: &str) -> String {
 }
 
 fn run_git(repo_path: &Path, args: &[&str]) -> Result<String> {
-    let output = Command::new("git")
-        .current_dir(repo_path)
-        .args(args)
-        .output()
-        .with_context(|| format!("failed to execute git {:?}", args))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("git {} failed: {}", args.join(" "), stderr.trim());
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    run_git_bounded(repo_path, args, MAX_GIT_STDOUT_BYTES)
 }
 
 fn run_git_lossy(repo_path: &Path, args: &[&str]) -> Result<String> {
-    run_git(repo_path, args)
+    run_git_bounded(repo_path, args, MAX_GIT_STDOUT_BYTES)
+}
+
+fn run_git_bounded(repo_path: &Path, args: &[&str], max_stdout_bytes: usize) -> Result<String> {
+    let bytes = run_git_bytes_bounded(repo_path, args, max_stdout_bytes)?;
+    Ok(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+fn run_git_bytes_bounded(
+    repo_path: &Path,
+    args: &[&str],
+    max_stdout_bytes: usize,
+) -> Result<Vec<u8>> {
+    let mut child = Command::new("git")
+        .arg("--no-pager")
+        .current_dir(repo_path)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to execute git {:?}", args))?;
+
+    let mut stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture git stdout"))?;
+    let mut stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| anyhow!("failed to capture git stderr"))?;
+
+    let (stdout_res, stderr_res) = std::thread::scope(|s| {
+        let out_handle = s.spawn(move || -> std::io::Result<(Vec<u8>, bool)> {
+            let mut buf = Vec::new();
+            let limit = (max_stdout_bytes as u64).saturating_add(1);
+            (&mut stdout_pipe).take(limit).read_to_end(&mut buf)?;
+            let exceeded = buf.len() > max_stdout_bytes;
+            if exceeded {
+                buf.truncate(max_stdout_bytes);
+            }
+            drop(stdout_pipe);
+            Ok((buf, exceeded))
+        });
+
+        let err_handle = s.spawn(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = Vec::new();
+            (&mut stderr_pipe)
+                .take(MAX_GIT_STDERR_BYTES as u64)
+                .read_to_end(&mut buf)?;
+            // Drain any remaining stderr in a small buffer so the child never blocks on pipe writes.
+            let mut discard = [0u8; 4096];
+            while let Ok(n) = stderr_pipe.read(&mut discard) {
+                if n == 0 {
+                    break;
+                }
+            }
+            Ok(buf)
+        });
+
+        let out_r = out_handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("git stdout reader panicked")));
+        let err_r = err_handle
+            .join()
+            .unwrap_or_else(|_| Err(std::io::Error::other("git stderr reader panicked")));
+        (out_r, err_r)
+    });
+
+    let (stdout_bytes, stdout_exceeded) =
+        stdout_res.with_context(|| format!("failed reading stdout from git {:?}", args))?;
+    let stderr_bytes = stderr_res.unwrap_or_default();
+
+    if stdout_exceeded {
+        let _ = child.kill();
+        let _ = child.wait();
+        bail!(
+            "git {} output exceeded maximum allowed size of {} bytes",
+            args.join(" "),
+            max_stdout_bytes
+        );
+    }
+
+    let status = child
+        .wait()
+        .with_context(|| format!("failed waiting for git {:?}", args))?;
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&stderr_bytes);
+        bail!("git {} failed: {}", args.join(" "), stderr.trim());
+    }
+    Ok(stdout_bytes)
 }

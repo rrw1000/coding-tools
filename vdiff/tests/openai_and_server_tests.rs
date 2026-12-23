@@ -2,8 +2,11 @@ use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
+use clap::Parser;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::process::Command;
@@ -13,11 +16,14 @@ use tempfile::TempDir;
 use tokio::net::TcpListener;
 use tower::ServiceExt;
 use vdiff::agent::{AgentConfig, AgentStatus};
-use vdiff::cli::AgentKind;
+use vdiff::cli::{AgentKind, Cli};
 use vdiff::deps::analyze_dependencies;
 use vdiff::git::load_diff;
-use vdiff::openai::{AskRequest, ChatTurn, OpenAiClient, OpenAiConfig, SummaryStatus};
-use vdiff::server::{build_router, AppState};
+use vdiff::openai::{
+    extract_referenced_files, parse_hierarchical_summary, validate_openai_base_url, AskRequest,
+    ChatTurn, OpenAiClient, OpenAiConfig, SummaryStatus,
+};
+use vdiff::server::{build_router, format_server_url, AppState};
 
 fn git(repo: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -258,7 +264,13 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
     // 1. Embedded HTML + security headers
     let resp = router
         .clone()
-        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri("/")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -266,7 +278,13 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
         resp.headers().get(header::X_CONTENT_TYPE_OPTIONS).unwrap(),
         "nosniff"
     );
-    assert!(resp.headers().contains_key(header::CONTENT_SECURITY_POLICY));
+    let csp = resp
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(csp.contains("form-action 'self'"));
     let html_bytes = axum::body::to_bytes(resp.into_body(), usize::MAX).await.unwrap();
     let html = String::from_utf8(html_bytes.to_vec()).unwrap();
     assert!(html.contains("Raw Diff"));
@@ -281,6 +299,7 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
         .oneshot(
             Request::builder()
                 .uri("/assets/styles.css")
+                .header(header::HOST, "127.0.0.1:8080")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -293,6 +312,7 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
         .oneshot(
             Request::builder()
                 .uri("/assets/app.js")
+                .header(header::HOST, "127.0.0.1:8080")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -300,18 +320,23 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
         .unwrap();
     assert_eq!(js_resp.status(), StatusCode::OK);
 
-    // 3. GET /api/diff — verify structure and ensure API key is NEVER leaked
+    // 3. GET /api/diff — verify structure, Cache-Control: no-store, and ensure API key & repo_root are NEVER leaked
     let diff_resp = router
         .clone()
         .oneshot(
             Request::builder()
                 .uri("/api/diff")
+                .header(header::HOST, "127.0.0.1:8080")
                 .body(Body::empty())
                 .unwrap(),
         )
         .await
         .unwrap();
     assert_eq!(diff_resp.status(), StatusCode::OK);
+    assert_eq!(
+        diff_resp.headers().get(header::CACHE_CONTROL).unwrap(),
+        "no-store"
+    );
     let diff_body = String::from_utf8(
         axum::body::to_bytes(diff_resp.into_body(), usize::MAX)
             .await
@@ -321,6 +346,10 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
     .unwrap();
     assert!(!diff_body.contains(secret_key));
     let diff_json: Value = serde_json::from_str(&diff_body).unwrap();
+    assert!(
+        diff_json["metadata"].get("repo_root").is_none(),
+        "repo_root must not be exposed in GET /api/diff JSON"
+    );
     assert_eq!(diff_json["files"].as_array().unwrap().len(), 3);
     assert_eq!(diff_json["config"]["openai_configured"], true);
     assert_eq!(diff_json["config"]["agent_kind"], "agy");
@@ -331,6 +360,7 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
         .oneshot(
             Request::builder()
                 .uri("/api/dependencies")
+                .header(header::HOST, "127.0.0.1:8080")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -347,36 +377,59 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
     assert_eq!(deps_json["coupled_sections"], 1);
     assert_eq!(deps_json["standalone_sections"], 1);
 
-    // 5. POST /api/summary -> caches on second call, regenerates on force=true
+    // 5. POST /api/summary -> spawns background job (202), polls to ready, caches on second call, regenerates on force=true
     let sum1 = router
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/summary")
+                .header(header::HOST, "127.0.0.1:8080")
                 .header(header::CONTENT_TYPE, "application/json")
+                .header("x-vdiff-request", "1")
                 .body(Body::from("{}"))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(sum1.status(), StatusCode::OK);
-    let sum1_json: Value = serde_json::from_slice(
-        &axum::body::to_bytes(sum1.into_body(), usize::MAX)
+    assert_eq!(sum1.status(), StatusCode::ACCEPTED);
+
+    let mut sum_ready = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        let poll = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/summary")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
             .await
-            .unwrap(),
-    )
-    .unwrap();
-    assert_eq!(sum1_json["status"], "ready");
+            .unwrap();
+        let sum_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(poll.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if sum_json["status"] == "ready" {
+            sum_ready = true;
+            break;
+        }
+    }
+    assert!(sum_ready, "background summary job should transition to ready");
     assert_eq!(openai_calls.load(Ordering::SeqCst), 1);
 
-    // Cached call does not re-hit OpenAI
+    // Cached call returns 200 OK immediately and does not re-hit OpenAI
     let sum2 = router
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/summary")
+                .header(header::HOST, "127.0.0.1:8080")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"force":false}"#))
                 .unwrap(),
@@ -386,20 +439,46 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
     assert_eq!(sum2.status(), StatusCode::OK);
     assert_eq!(openai_calls.load(Ordering::SeqCst), 1);
 
-    // Forced regeneration hits OpenAI again
+    // Forced regeneration triggers a second background job (202) and hits OpenAI again
     let sum3 = router
         .clone()
         .oneshot(
             Request::builder()
                 .method("POST")
                 .uri("/api/summary")
+                .header(header::HOST, "127.0.0.1:8080")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"force":true}"#))
                 .unwrap(),
         )
         .await
         .unwrap();
-    assert_eq!(sum3.status(), StatusCode::OK);
+    assert_eq!(sum3.status(), StatusCode::ACCEPTED);
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        if openai_calls.load(Ordering::SeqCst) == 2 {
+            let poll = router
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri("/api/summary")
+                        .header(header::HOST, "127.0.0.1:8080")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let sum_json: Value = serde_json::from_slice(
+                &axum::body::to_bytes(poll.into_body(), usize::MAX)
+                    .await
+                    .unwrap(),
+            )
+            .unwrap();
+            if sum_json["status"] == "ready" {
+                break;
+            }
+        }
+    }
     assert_eq!(openai_calls.load(Ordering::SeqCst), 2);
 
     // 6. POST /api/ask
@@ -409,6 +488,7 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
             Request::builder()
                 .method("POST")
                 .uri("/api/ask")
+                .header(header::HOST, "127.0.0.1:8080")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     r#"{"question":"Explain multiply_values","focus_file":"src/calc.rs"}"#,
@@ -434,6 +514,8 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
             Request::builder()
                 .method("POST")
                 .uri("/api/agent-insights/run")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header("x-vdiff-request", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -449,6 +531,7 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
             .oneshot(
                 Request::builder()
                     .uri("/api/agent-insights")
+                    .header(header::HOST, "127.0.0.1:8080")
                     .body(Body::empty())
                     .unwrap(),
             )
@@ -498,6 +581,8 @@ async fn unconfigured_openai_returns_actionable_400() {
             Request::builder()
                 .method("POST")
                 .uri("/api/summary")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header("x-vdiff-request", "1")
                 .body(Body::empty())
                 .unwrap(),
         )
@@ -518,6 +603,7 @@ async fn unconfigured_openai_returns_actionable_400() {
             Request::builder()
                 .method("POST")
                 .uri("/api/ask")
+                .header(header::HOST, "127.0.0.1:8080")
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(r#"{"question":"hello"}"#))
                 .unwrap(),
@@ -525,4 +611,387 @@ async fn unconfigured_openai_returns_actionable_400() {
         .await
         .unwrap();
     assert_eq!(ask_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn enforces_host_origin_csrf_body_limit_and_ask_input_bounds() {
+    let repo = create_test_repo();
+    let diff = load_diff(repo.path(), "HEAD", None).unwrap();
+    let deps = analyze_dependencies(&diff.files);
+    let (base_url, _calls) = spawn_mock_openai_server().await;
+
+    let openai = OpenAiClient::new(OpenAiConfig {
+        api_key: None,
+        base_url,
+        model: "mock-model".to_string(),
+    })
+    .unwrap();
+    let agent_cfg = AgentConfig {
+        kind: None,
+        bin_override: None,
+        timeout_secs: 30,
+    };
+
+    let state = AppState::new_with_host(
+        diff,
+        deps,
+        repo.path().to_path_buf(),
+        openai,
+        agent_cfg,
+        Some("192.168.1.50"),
+    );
+    let router = build_router(state);
+
+    // 1. DNS rebinding: evil Host rejected with 403
+    let evil_host = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/diff")
+                .header(header::HOST, "evil.example:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(evil_host.status(), StatusCode::FORBIDDEN);
+
+    // Missing Host rejected with 403
+    let no_host = router
+        .clone()
+        .oneshot(Request::builder().uri("/api/diff").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(no_host.status(), StatusCode::FORBIDDEN);
+
+    // Allowed loopback IPv6 and configured non-loopback host succeed
+    for ok_host in ["[::1]:8080", "localhost:3000", "192.168.1.50:9000"] {
+        let resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::HOST, ok_host)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK, "expected host {ok_host} to pass");
+    }
+
+    // 2. Cross-site Sec-Fetch-Site and cross-origin Origin rejected with 403
+    let sfs_cross = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/diff")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header("sec-fetch-site", "cross-site")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sfs_cross.status(), StatusCode::FORBIDDEN);
+
+    let bad_origin = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/diff")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "https://attacker.invalid")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_origin.status(), StatusCode::FORBIDDEN);
+
+    let null_origin = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/diff")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::ORIGIN, "null")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(null_origin.status(), StatusCode::FORBIDDEN);
+
+    // 3. Simple cross-origin form/text POST without application/json or X-Vdiff-Request rejected
+    let text_post_summary = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/summary")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "text/plain")
+                .body(Body::from("{}"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(text_post_summary.status(), StatusCode::FORBIDDEN);
+
+    let bare_post_agent = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/agent-insights/run")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bare_post_agent.status(), StatusCode::FORBIDDEN);
+
+    // 4. Body limit (64 KiB) rejects oversized payload with 413
+    let huge_body = format!(r#"{{"question":"{}"}}"#, "a".repeat(70 * 1024));
+    let too_big = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ask")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(huge_body))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(too_big.status(), StatusCode::PAYLOAD_TOO_LARGE);
+
+    // 5. Question length cap (> 4000 chars) and invalid focus_file rejected with 400
+    let long_q = format!(r#"{{"question":"{}"}}"#, "q".repeat(4100));
+    let long_q_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ask")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(long_q))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(long_q_resp.status(), StatusCode::BAD_REQUEST);
+
+    let bad_focus_resp = router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("POST")
+                .uri("/api/ask")
+                .header(header::HOST, "127.0.0.1:8080")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    r#"{"question":"hi","focus_file":"../../etc/passwd"}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_focus_resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn post_summary_is_atomic_against_concurrent_calls_and_never_wedges_loading() {
+    let call_count = Arc::new(AtomicUsize::new(0));
+    let counter_clone = Arc::clone(&call_count);
+
+    // Slow mock OpenAI endpoint (250ms) so concurrent requests overlap in flight
+    let mock_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let counter = Arc::clone(&counter_clone);
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                Json(json!({
+                    "id": "chatcmpl-slow",
+                    "object": "chat.completion",
+                    "choices": [{
+                        "index": 0,
+                        "message": {
+                            "role": "assistant",
+                            "content": json!({
+                                "overview": "Completed after background task",
+                                "functionality": [{"title": "Calc", "summary": "Adds calc", "links": [], "items": []}],
+                                "implementation_strategy": [{"title": "Module", "summary": "Modular", "links": [], "items": []}]
+                            }).to_string()
+                        }
+                    }]
+                }))
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, mock_app).await.unwrap();
+    });
+
+    let repo = create_test_repo();
+    let diff = load_diff(repo.path(), "HEAD", None).unwrap();
+    let deps = analyze_dependencies(&diff.files);
+    let openai = OpenAiClient::new(OpenAiConfig {
+        api_key: None,
+        base_url: format!("http://{mock_addr}/v1"),
+        model: "slow-mock".to_string(),
+    })
+    .unwrap();
+    let state = AppState::new(
+        diff,
+        deps,
+        repo.path().to_path_buf(),
+        openai,
+        AgentConfig {
+            kind: None,
+            bin_override: None,
+            timeout_secs: 30,
+        },
+    );
+    let router = build_router(state);
+
+    // Fire 5 concurrent POST /api/summary requests simultaneously
+    let mut handles = Vec::new();
+    for _ in 0..5 {
+        let r = router.clone();
+        handles.push(tokio::spawn(async move {
+            r.oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/summary")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .header("x-vdiff-request", "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status()
+        }));
+    }
+    for h in handles {
+        assert_eq!(h.await.unwrap(), StatusCode::ACCEPTED);
+    }
+
+    // Even after all 5 HTTP requests returned/disconnected immediately, the background job completes
+    let mut became_ready = false;
+    for _ in 0..40 {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let poll = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/summary")
+                    .header(header::HOST, "127.0.0.1:8080")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let state_json: Value = serde_json::from_slice(
+            &axum::body::to_bytes(poll.into_body(), usize::MAX)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        if state_json["status"] == "ready" {
+            became_ready = true;
+            break;
+        }
+    }
+    assert!(became_ready, "summary must transition out of loading to ready");
+    // Atomic write-lock check must ensure ONLY ONE upstream OpenAI call was spawned
+    assert_eq!(call_count.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn validates_openai_url_scrubs_secrets_splits_markdown_and_formats_ipv6() {
+    // 1. OpenAI base URL validation
+    assert!(validate_openai_base_url("https://api.openai.com/v1").is_ok());
+    assert!(validate_openai_base_url("http://[::1]:8080/v1").is_ok());
+    assert!(validate_openai_base_url("ftp://example.com/v1").is_err());
+    assert!(validate_openai_base_url("file:///etc/passwd").is_err());
+    assert!(validate_openai_base_url("https://user:pass@api.openai.com/v1").is_err());
+    assert!(validate_openai_base_url("https://api.openai.com/v1?secret=1").is_err());
+    assert!(validate_openai_base_url("https://api.openai.com/v1#frag").is_err());
+
+    // 2. Cli manual Debug redacts openai_api_key
+    let secret = "sk-cli-secret-token-xyz";
+    let cli = Cli::try_parse_from(["vdiff", "HEAD", "--openai-api-key", secret]).unwrap();
+    let cli_dbg = format!("{cli:?}");
+    assert!(!cli_dbg.contains(secret));
+    assert!(cli_dbg.contains("<redacted>"));
+
+    // 3. Error scrubbing when upstream echoes API key in error body
+    let echoed_secret = "sk-echoed-upstream-secret-42";
+    let secret_for_route = echoed_secret.to_string();
+    let err_app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let s = secret_for_route.clone();
+            async move {
+                (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "error": { "message": format!("Invalid API key provided: {s}") }
+                    })),
+                )
+            }
+        }),
+    );
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let err_addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, err_app).await.unwrap();
+    });
+
+    let repo = create_test_repo();
+    let diff = load_diff(repo.path(), "HEAD", None).unwrap();
+    let deps = analyze_dependencies(&diff.files);
+    let client = OpenAiClient::new(OpenAiConfig {
+        api_key: Some(echoed_secret.to_string()),
+        base_url: format!("http://{err_addr}/v1"),
+        model: "test".to_string(),
+    })
+    .unwrap();
+    let err = client.generate_summary(&diff, &deps).await.unwrap_err().to_string();
+    assert!(!err.contains(echoed_secret), "API key leaked in error: {err}");
+    assert!(err.contains("<redacted>"));
+
+    // 4. Markdown fallback splits Functionality and Implementation Strategy headings + boundary checks
+    let valid = HashSet::from(["src/calc.rs", "src/lib.rs", ""]);
+    let md = "Executive overview line.\n\n## Functionality\n- Adds multiply helper in src/calc.rs:1\n\n## Implementation Strategy\n- Re-exports module in src/lib.rs:1 (not other/src/lib.rs)\n";
+    let summary = parse_hierarchical_summary(md, "m", &valid);
+    assert_eq!(summary.overview, "Executive overview line.");
+    assert!(summary.functionality[0]
+        .links
+        .iter()
+        .any(|l| l.path == "src/calc.rs" && l.line == Some(1)));
+    assert!(summary.implementation_strategy[0]
+        .links
+        .iter()
+        .any(|l| l.path == "src/lib.rs" && l.line == Some(1)));
+    // Empty path in valid_files does not loop or emit empty refs, and non-boundary path is ignored
+    let refs = extract_referenced_files("see other/src/calc.rs and src/calc.rs.bak", &valid, None);
+    assert!(refs.is_empty(), "expected no false boundary matches, got {refs:?}");
+
+    // 5. IPv4 & IPv6 URL formatting
+    let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 8080);
+    let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080);
+    assert_eq!(format_server_url(v4), "http://127.0.0.1:8080");
+    assert_eq!(format_server_url(v6), "http://[::1]:8080");
 }

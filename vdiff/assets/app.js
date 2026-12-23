@@ -17,6 +17,7 @@
     depFilter: "all",
     collapsedDepSections: new Set(),
     agentSeverityFilter: "all",
+    summaryPollTimer: null,
     agentPollTimer: null,
     chatMessages: [],
     askBusy: false,
@@ -52,7 +53,14 @@
   }
 
   async function apiFetch(url, options) {
-    const resp = await fetch(url, options);
+    const opts = options ? { ...options } : {};
+    const method = String(opts.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      const headers = new Headers(opts.headers || {});
+      headers.set("X-Vdiff-Request", "1");
+      opts.headers = headers;
+    }
+    const resp = await fetch(url, opts);
     const text = await resp.text();
     let data = null;
     try {
@@ -64,14 +72,23 @@
   }
 
   function initTheme() {
-    const saved = localStorage.getItem("vdiff-theme");
+    let saved = null;
+    try {
+      saved = localStorage.getItem("vdiff-theme");
+    } catch (_) {
+      saved = null;
+    }
     const theme = saved === "light" ? "light" : "dark";
     applyTheme(theme);
   }
 
   function applyTheme(theme) {
     document.documentElement.setAttribute("data-theme", theme);
-    localStorage.setItem("vdiff-theme", theme);
+    try {
+      localStorage.setItem("vdiff-theme", theme);
+    } catch (_) {
+      // Ignore storage failures (e.g., restricted/private browsing contexts)
+    }
     if (els.themeToggle) {
       els.themeToggle.textContent = theme === "dark" ? "Light" : "Dark";
     }
@@ -238,12 +255,22 @@
       els.summaryContent
         .querySelectorAll(".summary-tree-group, .summary-subitem")
         .forEach((n) => n.classList.remove("collapsed"));
+      els.summaryContent
+        .querySelectorAll(".collapse-chevron")
+        .forEach((c) => {
+          c.textContent = "▾";
+        });
     });
 
     els.summaryCollapseAll.addEventListener("click", () => {
       els.summaryContent
         .querySelectorAll(".summary-tree-group, .summary-subitem")
         .forEach((n) => n.classList.add("collapsed"));
+      els.summaryContent
+        .querySelectorAll(".collapse-chevron")
+        .forEach((c) => {
+          c.textContent = "▸";
+        });
     });
 
     // Agent controls
@@ -344,10 +371,11 @@
       });
 
       let scrollEl = card;
-      if (lineNumber && lineNumber > 0) {
+      const parsedLine = Number(lineNumber);
+      if (Number.isInteger(parsedLine) && parsedLine > 0) {
         const lineRow =
-          card.querySelector(`[data-new-line="${lineNumber}"]`) ||
-          card.querySelector(`[data-old-line="${lineNumber}"]`);
+          card.querySelector(`[data-new-line="${parsedLine}"]`) ||
+          card.querySelector(`[data-old-line="${parsedLine}"]`);
         if (lineRow) {
           lineRow.classList.add("line-target-highlight");
           scrollEl = lineRow;
@@ -375,12 +403,21 @@
 
   // === Initial Data Load ===
   async function loadAll() {
-    const [diffRes, depsRes, summaryRes, agentRes] = await Promise.all([
-      apiFetch("/api/diff"),
-      apiFetch("/api/dependencies"),
-      apiFetch("/api/summary"),
-      apiFetch("/api/agent-insights"),
-    ]);
+    let diffRes;
+    let depsRes;
+    let summaryRes;
+    let agentRes;
+    try {
+      [diffRes, depsRes, summaryRes, agentRes] = await Promise.all([
+        apiFetch("/api/diff"),
+        apiFetch("/api/dependencies"),
+        apiFetch("/api/summary"),
+        apiFetch("/api/agent-insights"),
+      ]);
+    } catch (err) {
+      els.commitSubject.textContent = `Failed to reach vdiff server: ${err?.message || "network error"}`;
+      return;
+    }
 
     if (diffRes.ok && diffRes.data) {
       state.diff = diffRes.data;
@@ -401,6 +438,7 @@
     if (summaryRes.ok && summaryRes.data) {
       state.summary = summaryRes.data;
       renderSummary();
+      ensureSummaryPolling();
     }
 
     if (agentRes.ok && agentRes.data) {
@@ -995,7 +1033,14 @@
       pos.set(f.path, { x, y, cx: x + nodeW / 2, cy: y + nodeH / 2 });
     });
 
-    // Draw edges behind nodes
+    // Draw edges behind nodes, curving/offsetting parallel and bidirectional edges
+    const dirTotals = new Map();
+    for (const edge of sec.edges) {
+      const dk = `${edge.from}\0${edge.to}`;
+      dirTotals.set(dk, (dirTotals.get(dk) || 0) + 1);
+    }
+    const dirSeen = new Map();
+
     for (const edge of sec.edges) {
       const a = pos.get(edge.from);
       const b = pos.get(edge.to);
@@ -1016,10 +1061,46 @@
         y2 = dy >= 0 ? b.y : b.y + nodeH;
       }
 
-      const mx = (x1 + x2) / 2;
-      const my = (y1 + y2) / 2;
-      const curveOffset = Math.abs(dy) < 10 ? -24 : 0;
-      const d = `M ${x1} ${y1} Q ${mx} ${my + curveOffset} ${x2} ${y2}`;
+      const dk = `${edge.from}\0${edge.to}`;
+      const rk = `${edge.to}\0${edge.from}`;
+      const totalSameDir = dirTotals.get(dk) || 1;
+      const hasReverse = (dirTotals.get(rk) || 0) > 0;
+      const edgeIdx = dirSeen.get(dk) || 0;
+      dirSeen.set(dk, edgeIdx + 1);
+
+      const segDx = x2 - x1;
+      const segDy = y2 - y1;
+      const segLen = Math.hypot(segDx, segDy) || 1;
+      // Unit normal perpendicular to edge direction (flips automatically for reverse edges)
+      const nx = -segDy / segLen;
+      const ny = segDx / segLen;
+
+      let ctrlX;
+      let ctrlY;
+      if (hasReverse || totalSameDir > 1) {
+        const lane = hasReverse
+          ? 20 + edgeIdx * 18
+          : (edgeIdx - (totalSameDir - 1) / 2) * 24;
+        const anchorShift = hasReverse
+          ? 5 + edgeIdx * 3
+          : (edgeIdx - (totalSameDir - 1) / 2) * 5;
+        x1 += nx * anchorShift;
+        y1 += ny * anchorShift;
+        x2 += nx * anchorShift;
+        y2 += ny * anchorShift;
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        ctrlX = mx + nx * lane;
+        ctrlY = my + ny * lane;
+      } else {
+        const mx = (x1 + x2) / 2;
+        const my = (y1 + y2) / 2;
+        const curveOffset = Math.abs(dy) < 10 ? -24 : 0;
+        ctrlX = mx;
+        ctrlY = my + curveOffset;
+      }
+
+      const d = `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${ctrlX.toFixed(1)} ${ctrlY.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
 
       const path = svgEl("path", {
         d,
@@ -1083,23 +1164,59 @@
     els.generateSummaryBtn.textContent = "Generating...";
     renderSummaryLoading();
 
-    const res = await apiFetch("/api/summary", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ force: Boolean(force) }),
-    });
+    try {
+      const res = await apiFetch("/api/summary", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ force: Boolean(force) }),
+      });
 
-    if (res.data && res.data.status) {
-      state.summary = res.data;
-    } else {
+      if (res.data && res.data.status) {
+        state.summary = res.data;
+      } else {
+        state.summary = {
+          status: "error",
+          model: state.summary?.model || state.diff?.config?.openai_model || "",
+          error: res.data?.error || `HTTP ${res.status}`,
+          summary: state.summary?.summary || null,
+        };
+      }
+    } catch (err) {
       state.summary = {
         status: "error",
-        model: state.diff?.config?.openai_model || "",
-        error: res.data?.error || `HTTP ${res.status}`,
-        summary: null,
+        model: state.summary?.model || state.diff?.config?.openai_model || "",
+        error: err?.message || "Network request failed",
+        summary: state.summary?.summary || null,
       };
+    } finally {
+      renderSummary();
+      ensureSummaryPolling();
     }
-    renderSummary();
+  }
+
+  function ensureSummaryPolling() {
+    if (state.summary && state.summary.status === "loading") {
+      if (!state.summaryPollTimer) {
+        state.summaryPollTimer = setInterval(async () => {
+          try {
+            const res = await apiFetch("/api/summary");
+            if (res.ok && res.data) {
+              state.summary = res.data;
+              renderSummary();
+              if (state.summary.status !== "loading") {
+                clearInterval(state.summaryPollTimer);
+                state.summaryPollTimer = null;
+              }
+            }
+          } catch (_) {
+            // Keep polling on transient network errors
+          }
+        }, 1000);
+      }
+    } else if (state.summaryPollTimer) {
+      clearInterval(state.summaryPollTimer);
+      state.summaryPollTimer = null;
+    }
   }
 
   function renderSummaryLoading() {
@@ -1117,8 +1234,10 @@
     els.summaryModelPill.textContent = state.summary.model || "model";
     const status = state.summary.status;
 
-    els.summaryExpandAll.classList.toggle("hidden", status !== "ready");
-    els.summaryCollapseAll.classList.toggle("hidden", status !== "ready");
+    const showTreeButtons =
+      Boolean(state.summary.summary) && status !== "loading" && status !== "not_configured";
+    els.summaryExpandAll.classList.toggle("hidden", !showTreeButtons);
+    els.summaryCollapseAll.classList.toggle("hidden", !showTreeButtons);
 
     if (status === "not_configured") {
       els.generateSummaryBtn.disabled = true;
@@ -1168,8 +1287,10 @@
     }
 
     if (status === "idle" || !state.summary.summary) {
-      els.tabSummaryBadge.textContent = "AI";
-      els.tabSummaryBadge.className = "tab-badge";
+      if (status !== "error") {
+        els.tabSummaryBadge.textContent = "AI";
+        els.tabSummaryBadge.className = "tab-badge";
+      }
       if (status === "idle") {
         const card = el("div", "empty-card");
         card.appendChild(el("h3", null, "Ready to Generate Summary"));
@@ -1185,8 +1306,10 @@
       return;
     }
 
-    els.tabSummaryBadge.textContent = "ok";
-    els.tabSummaryBadge.className = "tab-badge tab-badge-ok";
+    if (status !== "error") {
+      els.tabSummaryBadge.textContent = "ok";
+      els.tabSummaryBadge.className = "tab-badge tab-badge-ok";
+    }
 
     const sum = state.summary.summary;
     const overviewCard = el("div", "overview-card");
@@ -1281,32 +1404,45 @@
   // === Agent Insights View ===
   async function triggerAgentRun() {
     els.runAgentBtn.disabled = true;
-    const res = await apiFetch("/api/agent-insights/run", { method: "POST" });
-    if (res.ok && res.data) {
-      state.agent = res.data;
-    } else if (res.data && res.data.error) {
+    try {
+      const res = await apiFetch("/api/agent-insights/run", { method: "POST" });
+      if (res.ok && res.data) {
+        state.agent = res.data;
+      } else {
+        state.agent = {
+          ...(state.agent || {}),
+          status: "failed",
+          error: res.data?.error || `HTTP ${res.status}`,
+        };
+      }
+    } catch (err) {
       state.agent = {
         ...(state.agent || {}),
         status: "failed",
-        error: res.data.error,
+        error: err?.message || "Network request failed",
       };
+    } finally {
+      renderAgentInsights();
+      ensureAgentPolling();
     }
-    renderAgentInsights();
-    ensureAgentPolling();
   }
 
   function ensureAgentPolling() {
     if (state.agent && state.agent.status === "running") {
       if (!state.agentPollTimer) {
         state.agentPollTimer = setInterval(async () => {
-          const res = await apiFetch("/api/agent-insights");
-          if (res.ok && res.data) {
-            state.agent = res.data;
-            renderAgentInsights();
-            if (state.agent.status !== "running") {
-              clearInterval(state.agentPollTimer);
-              state.agentPollTimer = null;
+          try {
+            const res = await apiFetch("/api/agent-insights");
+            if (res.ok && res.data) {
+              state.agent = res.data;
+              renderAgentInsights();
+              if (state.agent.status !== "running") {
+                clearInterval(state.agentPollTimer);
+                state.agentPollTimer = null;
+              }
             }
+          } catch (_) {
+            // Keep polling on transient network errors
           }
         }, 1500);
       }
@@ -1383,8 +1519,10 @@
       return;
     }
 
-    els.tabAgentBadge.textContent = String(report.insights.length);
-    els.tabAgentBadge.className = "tab-badge tab-badge-ok";
+    if (status !== "failed") {
+      els.tabAgentBadge.textContent = String(report.insights.length);
+      els.tabAgentBadge.className = "tab-badge tab-badge-ok";
+    }
     els.agentSeverityFilters.classList.remove("hidden");
 
     const overviewCard = el("div", "overview-card");
@@ -1510,7 +1648,9 @@
     if (!question) return;
 
     const focusFile = els.askFocusFile.value || null;
-    const history = state.chatMessages.map((m) => ({ role: m.role, content: m.content }));
+    const history = state.chatMessages
+      .filter((m) => m.model !== "error")
+      .map((m) => ({ role: m.role, content: m.content }));
 
     state.chatMessages.push({ role: "user", content: focusFile ? `[${focusFile}] ${question}` : question });
     els.askInput.value = "";
@@ -1518,37 +1658,45 @@
     els.askSubmitBtn.disabled = true;
     renderAskMessages();
 
-    const res = await apiFetch("/api/ask", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        question,
-        history,
-        focus_file: focusFile,
-      }),
-    });
-
-    state.askBusy = false;
-    els.askSubmitBtn.disabled = !state.diff?.config?.openai_configured;
-
-    if (res.ok && res.data) {
-      state.chatMessages.push({
-        role: "assistant",
-        content: res.data.answer || "",
-        references: res.data.references || [],
-        model: res.data.model || "",
+    try {
+      const res = await apiFetch("/api/ask", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          question,
+          history,
+          focus_file: focusFile,
+        }),
       });
-    } else {
+
+      if (res.ok && res.data) {
+        state.chatMessages.push({
+          role: "assistant",
+          content: res.data.answer || "",
+          references: res.data.references || [],
+          model: res.data.model || "",
+        });
+      } else {
+        state.chatMessages.push({
+          role: "assistant",
+          content: `Error: ${res.data?.error || `HTTP ${res.status}`}`,
+          references: [],
+          model: "error",
+        });
+      }
+    } catch (err) {
       state.chatMessages.push({
         role: "assistant",
-        content: `Error: ${res.data?.error || `HTTP ${res.status}`}`,
+        content: `Error: ${err?.message || "Network request failed"}`,
         references: [],
         model: "error",
       });
+    } finally {
+      state.askBusy = false;
+      els.askSubmitBtn.disabled = !state.diff?.config?.openai_configured;
+      renderAskMessages();
+      els.askMessages.lastElementChild?.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-
-    renderAskMessages();
-    els.askMessages.lastElementChild?.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
   // === Strict XSS-Safe Markdown Renderer (pure DOM, zero innerHTML) ===

@@ -8,7 +8,9 @@ use vdiff::cli::Cli;
 use vdiff::deps::analyze_dependencies_with_sources;
 use vdiff::git::{load_diff, load_head_sources};
 use vdiff::openai::{OpenAiClient, OpenAiConfig};
-use vdiff::server::{build_router, trigger_agent_run, AppState};
+use vdiff::server::{
+    build_router, format_server_url, is_loopback_bind_host, trigger_agent_run, AppState,
+};
 
 const MAX_SOURCE_BYTES_FOR_DEPS: usize = 256 * 1024;
 
@@ -37,19 +39,32 @@ async fn main() -> Result<()> {
 
     let agent_config = AgentConfig {
         kind: cli.agent,
-        bin_override: cli.agent_bin.clone(),
+        bin_override: cli.normalized_agent_bin(),
         timeout_secs: cli.agent_timeout,
     };
 
-    let auto_run_agent = agent_config.is_configured() && !cli.no_auto_agent;
-    let state = AppState::new(diff, deps, repo_root, openai, agent_config);
+    if !is_loopback_bind_host(&cli.host) {
+        eprintln!(
+            "vdiff warning: binding to non-loopback host '{}' exposes the local diff viewer and API on the network. Use 127.0.0.1 or ::1 unless remote access is intentional.",
+            cli.host
+        );
+    }
 
-    let bind_addr = format!("{}:{}", cli.host, cli.port);
-    let listener = TcpListener::bind(&bind_addr)
+    let auto_run_agent = agent_config.is_configured() && !cli.no_auto_agent;
+    let state = AppState::new_with_host(
+        diff,
+        deps,
+        repo_root,
+        openai,
+        agent_config,
+        Some(cli.host.as_str()),
+    );
+
+    let listener = TcpListener::bind((cli.host.as_str(), cli.port))
         .await
-        .with_context(|| format!("failed to bind HTTP server to '{bind_addr}'"))?;
+        .with_context(|| format!("failed to bind HTTP server to '{}:{}'", cli.host, cli.port))?;
     let local_addr = listener.local_addr()?;
-    let url = format!("http://{}:{}", local_addr.ip(), local_addr.port());
+    let url = format_server_url(local_addr);
 
     println!(
         "vdiff serving {} ({}..{})",
@@ -129,7 +144,17 @@ fn open_browser(url: &str) {
         .stderr(Stdio::null())
         .spawn();
 
-    if let Err(err) = cmd {
-        eprintln!("Note: could not automatically open browser ({err}); open {url} manually.");
+    match cmd {
+        Ok(mut child) => {
+            // Reap the launcher child process asynchronously so it never becomes a zombie.
+            let _ = std::thread::Builder::new()
+                .name("vdiff-browser-reaper".to_string())
+                .spawn(move || {
+                    let _ = child.wait();
+                });
+        }
+        Err(err) => {
+            eprintln!("Note: could not automatically open browser ({err}); open {url} manually.");
+        }
     }
 }

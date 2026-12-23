@@ -1,5 +1,6 @@
 use clap::{Parser, ValueEnum};
 use serde::{Deserialize, Serialize};
+use std::fmt;
 use std::path::PathBuf;
 
 pub const DEFAULT_OPENAI_BASE_URL: &str = "https://api.openai.com/v1";
@@ -29,7 +30,7 @@ impl std::fmt::Display for AgentKind {
 }
 
 /// Browser-based git diff viewer with dependency analysis, LLM summaries, and coding agent insights.
-#[derive(Debug, Clone, Parser)]
+#[derive(Clone, Parser)]
 #[command(name = "vdiff", version, about)]
 pub struct Cli {
     /// Target git commit SHA, branch name, tag, HEAD, or range (A..B or A...B).
@@ -82,4 +83,41 @@ pub struct Cli {
     /// Model name for the OpenAI-compatible API.
     #[arg(long, env = "OPENAI_MODEL", default_value = DEFAULT_OPENAI_MODEL)]
     pub openai_model: String,
+}
+
+impl Cli {
+    /// Return `agent_bin` only when set to a non-empty, non-whitespace path.
+    pub fn normalized_agent_bin(&self) -> Option<PathBuf> {
+        self.agent_bin
+            .as_ref()
+            .filter(|p| !p.as_os_str().is_empty() && !p.to_string_lossy().trim().is_empty())
+            .cloned()
+    }
+}
+
+impl fmt::Debug for Cli {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Cli")
+            .field("target", &self.target)
+            .field("base", &self.base)
+            .field("repo", &self.repo)
+            .field("host", &self.host)
+            .field("port", &self.port)
+            .field("no_open", &self.no_open)
+            .field("agent", &self.agent)
+            .field("agent_bin", &self.agent_bin)
+            .field("agent_timeout", &self.agent_timeout)
+            .field("no_auto_agent", &self.no_auto_agent)
+            .field(
+                "openai_api_key",
+                &self
+                    .openai_api_key
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|_| "<redacted>"),
+            )
+            .field("openai_base_url", &self.openai_base_url)
+            .field("openai_model", &self.openai_model)
+            .finish()
+    }
 }

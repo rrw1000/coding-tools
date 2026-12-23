@@ -248,3 +248,140 @@ Binary files /dev/null and b/assets/logo.png differ
     assert!(outline.contains("src/ (2 files, +5 -1)"));
     assert!(outline.contains("handler.rs [modified +2 -1]"));
 }
+
+#[test]
+fn git_diff_disables_textconv_ignores_noprefix_and_handles_tricky_paths() {
+    let repo = init_test_repo();
+    let p = repo.path();
+
+    // Configure potentially disruptive user git config + malicious textconv filter
+    let sentinel = p.join("textconv-was-executed.txt");
+    git(p, &["config", "diff.noprefix", "true"]);
+    git(p, &["config", "diff.mnemonicPrefix", "true"]);
+    git(
+        p,
+        &[
+            "config",
+            "diff.evil.textconv",
+            &format!("sh -c 'echo pwned > \"{}\"'", sentinel.display()),
+        ],
+    );
+
+    fs::write(p.join(".gitattributes"), "*.secret diff=evil\n").unwrap();
+    fs::write(p.join("a.secret"), "v1\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "initial"]);
+
+    // Modify secret file AND add a binary file whose path contains `" b/"`
+    fs::write(p.join("a.secret"), "v2\n").unwrap();
+    fs::create_dir_all(p.join("sub/dir b")).unwrap();
+    fs::write(p.join("sub/dir b/bin.dat"), b"\x00\x01\x02\xffbinary").unwrap();
+    fs::create_dir_all(p.join("my dir")).unwrap();
+    fs::write(p.join("my dir/logo.bin"), b"\x00\x89PNG\r\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "add binary files with spaces and b/"]);
+
+    let diff = load_diff(p, "HEAD", None).expect("load_diff should succeed");
+
+    // textconv filter MUST NOT have executed
+    assert!(
+        !sentinel.exists(),
+        "git diff must pass --no-textconv so repository textconv filters never execute"
+    );
+
+    // Paths must be parsed accurately despite diff.noprefix=true and " b/" inside path
+    let paths: Vec<&str> = diff.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(
+        paths.contains(&"sub/dir b/bin.dat"),
+        "expected 'sub/dir b/bin.dat' in {paths:?}"
+    );
+    assert!(
+        paths.contains(&"my dir/logo.bin"),
+        "expected 'my dir/logo.bin' in {paths:?}"
+    );
+    assert!(paths.contains(&"a.secret"));
+}
+
+#[test]
+fn parses_mixed_quoted_headers_and_saturates_extreme_hunk_line_numbers() {
+    let raw = concat!(
+        "diff --git a/sub/dir b/bin.dat b/sub/dir b/bin.dat\n",
+        "new file mode 100644\n",
+        "Binary files /dev/null and b/sub/dir b/bin.dat differ\n",
+        "diff --git a/plain name.txt \"b/quoted\\tname.txt\"\n",
+        "similarity index 100%\n",
+        "diff --git \"a/quoted\\tfirst.txt\" b/second with spaces.txt\n",
+        "similarity index 100%\n",
+        "diff --git a/extreme.rs b/extreme.rs\n",
+        "--- a/extreme.rs\n",
+        "+++ b/extreme.rs\n",
+        "@@ -18446744073709551615,2 +18446744073709551615,2 @@\n",
+        " context\n",
+        "-old\n",
+        "+new\n",
+    );
+
+    let files = parse_unified_diff(raw);
+    assert_eq!(files.len(), 4);
+    assert_eq!(files[0].path, "sub/dir b/bin.dat");
+    assert!(files[0].is_binary);
+
+    assert_eq!(files[1].old_path.as_deref(), Some("plain name.txt"));
+    assert_eq!(files[1].new_path.as_deref(), Some("quoted\tname.txt"));
+    assert_eq!(files[1].path, "quoted\tname.txt");
+
+    assert_eq!(files[2].old_path.as_deref(), Some("quoted\tfirst.txt"));
+    assert_eq!(
+        files[2].new_path.as_deref(),
+        Some("second with spaces.txt")
+    );
+
+    assert_eq!(files[3].path, "extreme.rs");
+    assert_eq!(files[3].hunks[0].lines.len(), 3);
+}
+
+#[test]
+fn empty_range_has_zero_commits_and_unrelated_three_dot_avoids_false_merge_base_label() {
+    let repo = init_test_repo();
+    let p = repo.path();
+
+    fs::write(p.join("a.txt"), "hello\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "main commit"]);
+
+    // Empty range HEAD..HEAD should report 0 commits
+    let empty_diff = load_diff(p, "HEAD..HEAD", None).expect("HEAD..HEAD diff");
+    assert_eq!(empty_diff.metadata.commits.len(), 0);
+    assert!(empty_diff.files.is_empty());
+
+    // Create unrelated orphan branch
+    git(p, &["checkout", "--orphan", "orphan"]);
+    git(p, &["rm", "-rf", "."]);
+    fs::write(p.join("b.txt"), "orphan\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "orphan commit"]);
+
+    let unrelated = load_diff(p, "main...orphan", None).expect("unrelated three-dot diff");
+    assert!(
+        !unrelated.metadata.base_ref_label.starts_with("merge-base("),
+        "unrelated history fallback must not falsely label base as merge-base: {}",
+        unrelated.metadata.base_ref_label
+    );
+    assert_eq!(unrelated.metadata.base_ref_label, "main");
+}
+
+#[test]
+fn load_head_sources_skips_oversized_files() {
+    let repo = init_test_repo();
+    let p = repo.path();
+
+    fs::write(p.join("small.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(p.join("large.rs"), "a".repeat(2048)).unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "add small and large"]);
+
+    let diff = load_diff(p, "HEAD", None).unwrap();
+    let sources = vdiff::git::load_head_sources(p, &diff.metadata.head_sha, &diff.files, 512);
+    assert!(sources.contains_key("small.rs"));
+    assert!(!sources.contains_key("large.rs"));
+}

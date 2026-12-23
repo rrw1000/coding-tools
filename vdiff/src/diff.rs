@@ -293,7 +293,7 @@ fn parse_hunk(lines: &[&str], start_idx: usize, hunk_index: usize) -> (DiffHunk,
                 new_line: Some(new_ln),
                 content: rest.to_string(),
             });
-            new_ln += 1;
+            new_ln = new_ln.saturating_add(1);
             additions += 1;
         } else if let Some(rest) = cur.strip_prefix('-') {
             hunk_lines.push(DiffLine {
@@ -302,7 +302,7 @@ fn parse_hunk(lines: &[&str], start_idx: usize, hunk_index: usize) -> (DiffHunk,
                 new_line: None,
                 content: rest.to_string(),
             });
-            old_ln += 1;
+            old_ln = old_ln.saturating_add(1);
             deletions += 1;
         } else if let Some(rest) = cur.strip_prefix(' ') {
             hunk_lines.push(DiffLine {
@@ -311,8 +311,8 @@ fn parse_hunk(lines: &[&str], start_idx: usize, hunk_index: usize) -> (DiffHunk,
                 new_line: Some(new_ln),
                 content: rest.to_string(),
             });
-            old_ln += 1;
-            new_ln += 1;
+            old_ln = old_ln.saturating_add(1);
+            new_ln = new_ln.saturating_add(1);
         } else if cur.starts_with('\\') {
             hunk_lines.push(DiffLine {
                 kind: LineKind::NoNewline,
@@ -328,8 +328,8 @@ fn parse_hunk(lines: &[&str], start_idx: usize, hunk_index: usize) -> (DiffHunk,
                 new_line: Some(new_ln),
                 content: String::new(),
             });
-            old_ln += 1;
-            new_ln += 1;
+            old_ln = old_ln.saturating_add(1);
+            new_ln = new_ln.saturating_add(1);
         } else {
             break;
         }
@@ -411,55 +411,102 @@ fn parse_diff_git_header(line: &str) -> (Option<String>, Option<String>) {
 }
 
 fn split_git_header_paths(input: &str) -> Vec<String> {
-    let mut result = Vec::new();
     let bytes = input.as_bytes();
-    let mut i = 0;
 
-    // If first path is quoted, parse quoted tokens
+    // Case 1: First path is C-quoted (`"a/..." ...`).
     if input.starts_with('"') {
+        let mut i = 1;
         while i < bytes.len() {
-            while i < bytes.len() && bytes[i] == b' ' {
-                i += 1;
-            }
-            if i >= bytes.len() {
-                break;
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
             }
             if bytes[i] == b'"' {
-                let start = i;
                 i += 1;
-                while i < bytes.len() {
-                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                        i += 2;
-                        continue;
-                    }
-                    if bytes[i] == b'"' {
-                        i += 1;
-                        break;
-                    }
-                    i += 1;
-                }
-                result.push(unquote_git_path(&input[start..i]));
-            } else {
-                let start = i;
-                while i < bytes.len() && bytes[i] != b' ' {
-                    i += 1;
-                }
-                result.push(input[start..i].to_string());
+                break;
             }
+            i += 1;
         }
-        return result;
+        let first = unquote_git_path(&input[..i]);
+        let rest = input[i..].trim_start_matches(' ');
+        if rest.is_empty() {
+            return vec![first];
+        }
+        let second = if rest.starts_with('"') {
+            unquote_git_path(rest)
+        } else {
+            rest.to_string()
+        };
+        return vec![first, second];
     }
 
-    // Unquoted case: find ` b/` separator (handles unquoted spaces in filenames cleanly)
-    if let Some(pos) = input.find(" b/") {
-        result.push(input[..pos].to_string());
-        result.push(input[pos + 1..].to_string());
-    } else {
-        for part in input.split_whitespace() {
-            result.push(part.to_string());
+    // Case 2: First path is unquoted, second path is C-quoted (`a/... "b/..."`).
+    // Git always quotes paths containing `"`, so an unquoted first path never contains `"`.
+    if input.ends_with('"') {
+        if let Some(pos) = input.find(" \"") {
+            let first = input[..pos].to_string();
+            let second = unquote_git_path(&input[pos + 1..]);
+            return vec![first, second];
         }
     }
-    result
+
+    // Case 3: Both paths unquoted and identical (`a/<P> b/<P>`).
+    // Exact midpoint check handles any number of `" b/"` substrings inside `<P>`.
+    if input.len() >= 5 && input.len() % 2 == 1 {
+        let mid = (input.len() - 1) / 2;
+        if bytes[mid] == b' ' {
+            let left = &input[..mid];
+            let right = &input[mid + 1..];
+            if let (Some(lp), Some(rp)) = (left.strip_prefix("a/"), right.strip_prefix("b/")) {
+                if lp == rp {
+                    return vec![left.to_string(), right.to_string()];
+                }
+            }
+        }
+    }
+
+    // Case 4: Both paths unquoted and distinct (e.g. rename/copy).
+    // Score all `" b/"` boundaries by longest common prefix of the stripped paths (breaking ties
+    // by closeness to the midpoint) so paths containing `" b/"` split at the true boundary.
+    let mut best_pos: Option<(usize, usize, usize)> = None;
+    let mut search_from = 0;
+    let mid = input.len() / 2;
+    while let Some(rel) = input[search_from..].find(" b/") {
+        let pos = search_from + rel;
+        let left = &input[..pos];
+        let right = &input[pos + 1..];
+        let lp = left.strip_prefix("a/").unwrap_or(left);
+        let rp = right.strip_prefix("b/").unwrap_or(right);
+        let lcp = lp
+            .bytes()
+            .zip(rp.bytes())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let dist = pos.abs_diff(mid);
+        let better = match best_pos {
+            None => true,
+            Some((_, best_lcp, best_dist)) => {
+                lcp > best_lcp || (lcp == best_lcp && dist < best_dist)
+            }
+        };
+        if better {
+            best_pos = Some((pos, lcp, dist));
+        }
+        search_from = pos + 1;
+    }
+
+    if let Some((pos, _, _)) = best_pos {
+        return vec![input[..pos].to_string(), input[pos + 1..].to_string()];
+    }
+
+    // Fallback for non-standard prefixes: check identical halves or split whitespace
+    if input.len() >= 3 && input.len() % 2 == 1 {
+        let mid = (input.len() - 1) / 2;
+        if bytes[mid] == b' ' && input[..mid] == input[mid + 1..] {
+            return vec![input[..mid].to_string(), input[mid + 1..].to_string()];
+        }
+    }
+    input.split_whitespace().map(|s| s.to_string()).collect()
 }
 
 fn parse_minus_plus_path(rest: &str) -> Option<String> {
