@@ -192,22 +192,43 @@ pub fn render_git_coordination_prompt_section(gc: &SwarmGitContext) -> String {
 /// - For `agy`, uses `--dangerously-skip-permissions --output-format stream-json --print <prompt>`.
 /// - For `pi`, uses `--mode json --no-session --print <prompt>`.
 pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<String>> {
+    build_agent_command_args_with_model(cmd_name, None, prompt)
+}
+
+/// Like [`build_agent_command_args`], prepending `--model <MODEL>` when `model` is set.
+pub fn build_agent_command_args_with_model(
+    cmd_name: &str,
+    model: Option<&str>,
+    prompt: &str,
+) -> Result<Vec<String>> {
     validate_agent_command(cmd_name)?;
+    let normalized_model = crate::project::normalize_optional_model(model)?;
+    let mut args = Vec::new();
+    if let Some(m) = normalized_model {
+        args.push("--model".to_string());
+        args.push(m);
+    }
     match ToolName::from_command(cmd_name) {
-        ToolName::Agy => Ok(vec![
-            "--dangerously-skip-permissions".to_string(),
-            "--output-format".to_string(),
-            "stream-json".to_string(),
-            "--print".to_string(),
-            prompt.to_string(),
-        ]),
-        ToolName::Pi => Ok(vec![
-            "--mode".to_string(),
-            "json".to_string(),
-            "--no-session".to_string(),
-            "--print".to_string(),
-            prompt.to_string(),
-        ]),
+        ToolName::Agy => {
+            args.extend([
+                "--dangerously-skip-permissions".to_string(),
+                "--output-format".to_string(),
+                "stream-json".to_string(),
+                "--print".to_string(),
+                prompt.to_string(),
+            ]);
+            Ok(args)
+        }
+        ToolName::Pi => {
+            args.extend([
+                "--mode".to_string(),
+                "json".to_string(),
+                "--no-session".to_string(),
+                "--print".to_string(),
+                prompt.to_string(),
+            ]);
+            Ok(args)
+        }
         ToolName::Other => bail!(
             "unsupported agent command '{}': supported commands are 'agy' and 'pi'",
             cmd_name
@@ -219,6 +240,7 @@ pub fn build_agent_command_args(cmd_name: &str, prompt: &str) -> Result<Vec<Stri
 #[derive(Debug, Clone)]
 pub struct AgentOptions {
     pub command: String,
+    pub model: Option<String>,
     pub name: String,
     /// Optional host socket directory mounted at `/run/isolate-comms` for the comms server socket.
     /// When `None`, the agent runs standalone without inter-agent communication.
@@ -373,6 +395,7 @@ where
             };
             let opts = AgentOptions {
                 command: inst.command.clone(),
+                model: inst.model.clone(),
                 name: inst.name.clone(),
                 comms_socket_dir: Some(comms_socket_dir.to_path_buf()),
                 teammates,
@@ -755,7 +778,8 @@ pub fn build_first_invocation(
         feedback_note: None,
         worktree: &worktree,
     });
-    let cmd_args = build_agent_command_args(&opts.command, &prompt)?;
+    let cmd_args =
+        build_agent_command_args_with_model(&opts.command, opts.model.as_deref(), &prompt)?;
     let overrides = effective_agent_overrides(opts);
     build_invocation(
         config,
@@ -908,6 +932,9 @@ where
         );
     }
     let _ = writeln!(log, "{log_prefix}   command: {}", opts.command);
+    if let Some(model) = opts.model.as_deref() {
+        let _ = writeln!(log, "{log_prefix}   model: {model}");
+    }
     let _ = writeln!(log, "{log_prefix}   max_iterations: {}", opts.max_iterations);
     let _ = writeln!(
         log,
@@ -960,7 +987,11 @@ where
             iter_overrides.docker_container_name = Some(unique_worker_container_name(&opts.name));
         }
 
-        let cmd_args = build_agent_command_args(&opts.command, &iter_prompt)?;
+        let cmd_args = build_agent_command_args_with_model(
+            &opts.command,
+            opts.model.as_deref(),
+            &iter_prompt,
+        )?;
         let invocation = build_invocation(
             config,
             &opts.command,
@@ -1402,6 +1433,7 @@ fn log_worktree_progress_with_prefix(
 #[derive(Debug, Clone)]
 pub struct MergeAgentOptions {
     pub command: String,
+    pub model: Option<String>,
     pub conflict: MergeConflictContext,
     pub max_iterations: usize,
     pub overrides: InvocationOverrides,
@@ -1673,7 +1705,11 @@ where
             worktree: &current_worktree,
         });
 
-        let cmd_args = build_agent_command_args(&opts.command, &iter_prompt)?;
+        let cmd_args = build_agent_command_args_with_model(
+            &opts.command,
+            opts.model.as_deref(),
+            &iter_prompt,
+        )?;
         let invocation = build_invocation(
             config,
             &opts.command,

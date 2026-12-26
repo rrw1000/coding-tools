@@ -641,3 +641,138 @@ agents:
         .to_string()
         .contains("duplicate agent role name 'coder'"));
 }
+
+#[test]
+fn project_model_inheritance_override_and_validation() {
+    let tmp = TempDir::new("project-models");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+
+    let yaml = tmp.path().join("swarm.yaml");
+    fs::write(
+        &yaml,
+        r#"
+name: model-test
+cwd: ./repo
+commdir: ./comms
+model: "  gemini-4-neon-high  "
+prompt: Ship feature
+coordinator:
+  command: agy
+  model: gemini-pro-orchestrator-neon
+agents:
+  - name: coder
+    count: 2
+    command: agy
+    prompt: Write code
+  - name: reviewer
+    count: 1
+    command: pi
+    model: claude-sonnet-5-5-high
+    readonly: true
+    prompt: Review code
+  - name: blank-override
+    count: 1
+    command: agy
+    model: "   "
+    prompt: Inherit top-level model
+"#,
+    )
+    .unwrap();
+
+    let loaded = load_project(&yaml, &home).unwrap();
+    assert_eq!(loaded.model.as_deref(), Some("gemini-4-neon-high"));
+
+    let spec = loaded.resolve_swarm_spec(None, None, None, 10, None).unwrap();
+    assert_eq!(
+        spec.coordinator.model.as_deref(),
+        Some("gemini-pro-orchestrator-neon")
+    );
+    assert_eq!(spec.roles.len(), 3);
+    assert_eq!(spec.roles[0].model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(
+        spec.roles[1].model.as_deref(),
+        Some("claude-sonnet-5-5-high")
+    );
+    assert_eq!(spec.roles[2].model.as_deref(), Some("gemini-4-neon-high"));
+
+    let instances = loaded.expand_agent_instances(None, None, None, 10).unwrap();
+    assert_eq!(instances.len(), 4);
+    assert_eq!(instances[0].model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(instances[1].model.as_deref(), Some("gemini-4-neon-high"));
+    assert_eq!(instances[2].model.as_deref(), Some("claude-sonnet-5-5-high"));
+    assert_eq!(instances[3].model.as_deref(), Some("gemini-4-neon-high"));
+
+    // Command arg generation prepends --model for agy and pi when set, omits when None/blank.
+    let agy_args = ai::swarm::build_agent_command_args_with_model(
+        "agy",
+        Some(" gemini-4-neon-high "),
+        "hello",
+    )
+    .unwrap();
+    assert_eq!(
+        agy_args,
+        vec![
+            "--model",
+            "gemini-4-neon-high",
+            "--dangerously-skip-permissions",
+            "--output-format",
+            "stream-json",
+            "--print",
+            "hello",
+        ]
+    );
+    let pi_args = ai::swarm::build_agent_command_args_with_model(
+        "pi",
+        Some("claude-sonnet-5-5-high"),
+        "hello",
+    )
+    .unwrap();
+    assert_eq!(
+        pi_args,
+        vec![
+            "--model",
+            "claude-sonnet-5-5-high",
+            "--mode",
+            "json",
+            "--no-session",
+            "--print",
+            "hello",
+        ]
+    );
+    let no_model_args =
+        ai::swarm::build_agent_command_args_with_model("agy", Some("   "), "hello").unwrap();
+    assert!(!no_model_args.iter().any(|a| a == "--model"));
+
+    // Leading '-' and control characters are rejected everywhere.
+    let bad_flag = tmp.path().join("bad-flag.yaml");
+    fs::write(
+        &bad_flag,
+        "cwd: ./repo\ncommdir: ./comms\nmodel: --bogus\nprompt: hi\n",
+    )
+    .unwrap();
+    let err = load_project(&bad_flag, &home).unwrap_err();
+    assert!(format!("{err:#}").contains("cannot start with '-'"));
+
+    let bad_coord = tmp.path().join("bad-coord.yaml");
+    fs::write(
+        &bad_coord,
+        "cwd: ./repo\ncommdir: ./comms\ncoordinator:\n  model: -x\nprompt: hi\n",
+    )
+    .unwrap();
+    assert!(load_project(&bad_coord, &home)
+        .unwrap_err()
+        .to_string()
+        .contains("coordinator.model"));
+
+    let bad_role = tmp.path().join("bad-role.yaml");
+    fs::write(
+        &bad_role,
+        "cwd: ./repo\ncommdir: ./comms\nagents:\n  - name: coder\n    model: \"bad\\nmodel\"\n    prompt: hi\n",
+    )
+    .unwrap();
+    let err = load_project(&bad_role, &home).unwrap_err();
+    assert!(format!("{err:#}").contains("cannot contain control characters"));
+
+    assert!(ai::swarm::build_agent_command_args_with_model("agy", Some("-m"), "hi").is_err());
+}

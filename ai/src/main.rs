@@ -687,6 +687,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         }
         let opts = AgentOptions {
             command: args.command.clone(),
+            model: None,
             name: "agent".to_string(),
             comms_socket_dir: None,
             teammates: Vec::new(),
@@ -717,6 +718,7 @@ fn run_agent(args: AgentArgs) -> Result<()> {
 
     let opts = AgentOptions {
         command: args.command.clone(),
+        model: None,
         name: "agent".to_string(),
         comms_socket_dir: None,
         teammates: Vec::new(),
@@ -918,6 +920,7 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
                 name: format!("{}-1", r.name),
                 role: r.name.clone(),
                 command: r.command.clone(),
+                model: r.model.clone(),
                 prompt: r.prompt.clone(),
                 readonly: r.readonly,
                 max_iterations: r.max_iterations,
@@ -995,6 +998,7 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
             };
             let opts = AgentOptions {
                 command: inst.command.clone(),
+                model: inst.model.clone(),
                 name: inst.name.clone(),
                 comms_socket_dir: Some(placeholder_sock_dir.clone()),
                 teammates: vec![spec.coordinator.name.clone()],
@@ -1315,6 +1319,7 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
             let merge_res = complete_swarm_git_outcome(
                 config,
                 merge_command,
+                spec.coordinator.model.as_deref(),
                 max_iterations,
                 &base_overrides,
                 &ctx,
@@ -1724,6 +1729,7 @@ fn emit_swarm_token_report(report: &SwarmTokenReport, report_file: Option<&Path>
 fn complete_swarm_git_outcome(
     config: &Config,
     merge_command: &str,
+    merge_model: Option<&str>,
     max_iterations: usize,
     base_overrides: &InvocationOverrides,
     ctx: &HostContext,
@@ -1796,6 +1802,7 @@ fn complete_swarm_git_outcome(
         let _ = log_writer.flush();
         let merge_opts = MergeAgentOptions {
             command: merge_command.to_string(),
+            model: merge_model.map(str::to_string),
             conflict: conflict.clone(),
             max_iterations,
             overrides: base_overrides.clone(),
@@ -2114,6 +2121,8 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         .unwrap_or(DEFAULT_REVIEW_AGENT)
         .to_string();
     validate_agent_command(&review_command)?;
+    let review_model = ai::project::normalize_optional_model(project.coordinator.model.as_deref())?
+        .or(project.model);
     let name = match args.name {
         Some(n) => {
             validate_agent_name(&n)?;
@@ -2204,6 +2213,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         )?;
         let opts = ReviewOptions {
             command: review_command,
+            model: review_model,
             name: name.clone(),
             comms_socket_dir: placeholder_sock_dir,
             focus,
@@ -2263,6 +2273,7 @@ fn run_review(args: ReviewArgs) -> Result<()> {
     )?;
     let opts = ReviewOptions {
         command: review_command,
+        model: review_model,
         name: name.clone(),
         comms_socket_dir: comms_guard.socket_dir().to_path_buf(),
         focus,

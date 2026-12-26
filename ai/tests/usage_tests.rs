@@ -242,6 +242,7 @@ fn agent_and_review_loops_log_per_invocation_token_usage_from_stream_json() {
     // 1. Agent loop logs per-iteration token usage and accumulates total_usage.
     let opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "agent".to_string(),
         comms_socket_dir: None,
         teammates: Vec::new(),
@@ -323,6 +324,7 @@ fn agent_and_review_loops_log_per_invocation_token_usage_from_stream_json() {
     // 2. Review loop logs per-iteration tokens and includes Tokens line in formatted report.
     let review_opts = ReviewOptions {
         command: "agy".to_string(),
+        model: None,
         name: "reviewer".to_string(),
         comms_socket_dir: tmp.path().join("sock"),
         focus: None,

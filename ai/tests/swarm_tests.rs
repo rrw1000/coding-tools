@@ -242,6 +242,7 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
     let opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "coder-1".to_string(),
         comms_socket_dir: Some(sock_dir.clone()),
         teammates: vec!["coder-2".to_string(), "reviewer".to_string()],
@@ -312,6 +313,7 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     // Same equivalence check for bwrap backend.
     let bwrap_opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "bwrap-agent".to_string(),
         comms_socket_dir: Some(sock_dir.clone()),
         teammates: Vec::new(),
@@ -358,6 +360,7 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     // Rejects bash explicitly.
     let bash_opts = AgentOptions {
         command: "bash".to_string(),
+        model: None,
         name: "coder-1".to_string(),
         comms_socket_dir: Some(sock_dir.clone()),
         teammates: Vec::new(),
@@ -373,6 +376,7 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     for bad_name in ["", "bad/name", "../escape", "two words"] {
         let bad_opts = AgentOptions {
             command: "agy".to_string(),
+            model: None,
             name: bad_name.to_string(),
             comms_socket_dir: Some(sock_dir.clone()),
             teammates: Vec::new(),
@@ -392,6 +396,7 @@ fn agent_container_matches_isolate_container_for_docker_and_bwrap() {
     fs::write(&file_sock, "x").unwrap();
     let file_sock_opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "coder-1".to_string(),
         comms_socket_dir: Some(file_sock),
         teammates: Vec::new(),
@@ -414,6 +419,7 @@ fn iterates_autonomously_until_done_and_passes_context_between_iterations() {
 
     let opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "feature-agent".to_string(),
         comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
@@ -543,6 +549,7 @@ fn retries_when_status_block_missing_and_fails_at_max_iterations_or_nonzero_exit
     // 1. Missing status block triggers retry with reminder, then succeeds on iteration 2.
     let opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "typo-fixer".to_string(),
         comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
@@ -577,6 +584,7 @@ fn retries_when_status_block_missing_and_fails_at_max_iterations_or_nonzero_exit
     // 2. Exceeding max_iterations returns a clear error.
     let max_opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "endless-agent".to_string(),
         comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
@@ -644,6 +652,7 @@ fn detects_head_movement_and_writes_commit_message_file() {
     ]);
     let opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "head-checker".to_string(),
         comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
@@ -1220,6 +1229,7 @@ fn outputs_detailed_per_iteration_activity_log() {
 
     let opts = AgentOptions {
         command: "agy".to_string(),
+        model: None,
         name: "logger-agent".to_string(),
         comms_socket_dir: Some(tmp.path().join("comms-sock")),
         teammates: Vec::new(),
@@ -1378,6 +1388,7 @@ fn runs_multi_agent_composition_concurrently_with_teammates_and_readonly_roles()
             name: "coder-1".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "Implement part 1".to_string(),
             readonly: false,
             max_iterations: 3,
@@ -1386,6 +1397,7 @@ fn runs_multi_agent_composition_concurrently_with_teammates_and_readonly_roles()
             name: "coder-2".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "Implement part 2".to_string(),
             readonly: false,
             max_iterations: 3,
@@ -1394,6 +1406,7 @@ fn runs_multi_agent_composition_concurrently_with_teammates_and_readonly_roles()
             name: "reviewer".to_string(),
             role: "reviewer".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "Review changes".to_string(),
             readonly: true,
             max_iterations: 2,
@@ -2083,6 +2096,7 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
             name: "coder-1".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "part 1".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2091,6 +2105,7 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
             name: "coder-2".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "part 2".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2099,6 +2114,7 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
             name: "reviewer".to_string(),
             role: "reviewer".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "review".to_string(),
             readonly: true,
             max_iterations: 2,
@@ -2223,6 +2239,7 @@ fn merge_swarm_branches_creates_and_updates_target_branch_and_cleans_up() {
             name: "coder-1".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "p1".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2231,6 +2248,7 @@ fn merge_swarm_branches_creates_and_updates_target_branch_and_cleans_up() {
             name: "coder-2".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "p2".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2358,6 +2376,7 @@ fn merge_swarm_branches_handles_conflicts_and_aborts_safely_on_failure() {
             name: "coder-1".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "p1".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2366,6 +2385,7 @@ fn merge_swarm_branches_handles_conflicts_and_aborts_safely_on_failure() {
             name: "coder-2".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "p2".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2474,6 +2494,7 @@ fn merge_agent_loop_retries_until_conflicts_are_resolved_and_committed() {
             name: "coder-1".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "p1".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2482,6 +2503,7 @@ fn merge_agent_loop_retries_until_conflicts_are_resolved_and_committed() {
             name: "coder-2".to_string(),
             role: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "p2".to_string(),
             readonly: false,
             max_iterations: 2,
@@ -2506,6 +2528,7 @@ fn merge_agent_loop_retries_until_conflicts_are_resolved_and_committed() {
     let merge_res = merge_swarm_branches(&repo_info, "feature/agent-loop", &kept, |conflict| {
         let merge_opts = MergeAgentOptions {
             command: "agy".to_string(),
+            model: None,
             conflict: conflict.clone(),
             max_iterations: 4,
             overrides: InvocationOverrides::default(),
@@ -2903,6 +2926,7 @@ fn limit_enforcer_programmatically_enforces_all_project_limits() {
         coordinator: ResolvedCoordinator {
             name: "coordinator".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: None,
             max_iterations: 10,
         },
@@ -2914,6 +2938,7 @@ fn limit_enforcer_programmatically_enforces_all_project_limits() {
             ResolvedSwarmRole {
                 name: "coder".to_string(),
                 command: "agy".to_string(),
+                model: None,
                 prompt: "Write code.".to_string(),
                 readonly: false,
                 max_concurrent: 2,
@@ -2923,6 +2948,7 @@ fn limit_enforcer_programmatically_enforces_all_project_limits() {
             ResolvedSwarmRole {
                 name: "reviewer".to_string(),
                 command: "agy".to_string(),
+                model: None,
                 prompt: "Review code.".to_string(),
                 readonly: true,
                 max_concurrent: 1,
@@ -3242,6 +3268,7 @@ fn coordinator_manages_worker_lifetimes_and_enforces_limits_independently() {
         coordinator: ResolvedCoordinator {
             name: "coordinator".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: Some("Keep concurrency strict.".to_string()),
             max_iterations: 6,
         },
@@ -3253,6 +3280,7 @@ fn coordinator_manages_worker_lifetimes_and_enforces_limits_independently() {
             ResolvedSwarmRole {
                 name: "coder".to_string(),
                 command: "agy".to_string(),
+                model: None,
                 prompt: "Implement widget.".to_string(),
                 readonly: false,
                 max_concurrent: 1,
@@ -3262,6 +3290,7 @@ fn coordinator_manages_worker_lifetimes_and_enforces_limits_independently() {
             ResolvedSwarmRole {
                 name: "reviewer".to_string(),
                 command: "agy".to_string(),
+                model: None,
                 prompt: "Review widget.".to_string(),
                 readonly: true,
                 max_concurrent: 1,
@@ -3432,6 +3461,7 @@ fn coordinator_stops_running_worker_frees_slot_and_excludes_stopped_branch_from_
         coordinator: ResolvedCoordinator {
             name: "coordinator".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: None,
             max_iterations: 6,
         },
@@ -3442,6 +3472,7 @@ fn coordinator_stops_running_worker_frees_slot_and_excludes_stopped_branch_from_
         roles: vec![ResolvedSwarmRole {
             name: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "Write code.".to_string(),
             readonly: false,
             max_concurrent: 1,
@@ -3660,6 +3691,7 @@ fn coordinator_recovers_from_worker_failure_and_completes_swarm() {
         coordinator: ResolvedCoordinator {
             name: "coordinator".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: None,
             max_iterations: 5,
         },
@@ -3670,6 +3702,7 @@ fn coordinator_recovers_from_worker_failure_and_completes_swarm() {
         roles: vec![ResolvedSwarmRole {
             name: "coder".to_string(),
             command: "agy".to_string(),
+            model: None,
             prompt: "Do work.".to_string(),
             readonly: false,
             max_concurrent: 1,

@@ -101,6 +101,9 @@ pub struct AgentCompositionEntry {
     /// Agent command to execute (default: `"agy"`; supported: `"agy"`, `"pi"`).
     #[serde(default)]
     pub command: Option<String>,
+    /// Optional model identifier passed via `--model` (overrides top-level `model`).
+    #[serde(default)]
+    pub model: Option<String>,
     /// Role-specific prompt for instances of this agent.
     pub prompt: String,
     /// Mount `<cwd>` read-only for this agent role (default: `false`).
@@ -135,6 +138,9 @@ pub struct CoordinatorConfig {
     /// Agent command to execute for the coordinator (default: `"agy"`; supported: `"agy"`, `"pi"`).
     #[serde(default)]
     pub command: Option<String>,
+    /// Optional model identifier passed via `--model` (overrides top-level `model`).
+    #[serde(default)]
+    pub model: Option<String>,
     /// Optional extra instructions appended to the coordinator's prompt.
     #[serde(default)]
     pub prompt: Option<String>,
@@ -148,6 +154,7 @@ pub struct CoordinatorConfig {
 pub struct ResolvedSwarmRole {
     pub name: String,
     pub command: String,
+    pub model: Option<String>,
     pub prompt: String,
     pub readonly: bool,
     /// Maximum simultaneously active instances of this role.
@@ -170,6 +177,7 @@ pub struct ResolvedSwarmLimits {
 pub struct ResolvedCoordinator {
     pub name: String,
     pub command: String,
+    pub model: Option<String>,
     pub prompt: Option<String>,
     pub max_iterations: usize,
 }
@@ -189,6 +197,7 @@ pub struct ResolvedAgentInstance {
     pub name: String,
     pub role: String,
     pub command: String,
+    pub model: Option<String>,
     pub prompt: String,
     pub readonly: bool,
     pub max_iterations: usize,
@@ -209,6 +218,10 @@ pub struct ProjectConfig {
     /// (created if it does not exist).
     #[serde(default)]
     pub branch: Option<String>,
+    /// Optional default model identifier passed via `--model` to coordinator, worker, and review
+    /// agents unless overridden on `coordinator.model` or `agents[].model`.
+    #[serde(default)]
+    pub model: Option<String>,
     /// Shared project goal / task prompt (for `ai swarm`) or review focus (for `ai review`).
     #[serde(default)]
     pub prompt: Option<String>,
@@ -239,6 +252,7 @@ pub struct ResolvedProject {
     pub cwd: PathBuf,
     pub commdir: PathBuf,
     pub branch: Option<String>,
+    pub model: Option<String>,
     pub prompt: Option<String>,
     pub agents: Vec<AgentCompositionEntry>,
     pub limits: SwarmLimitsConfig,
@@ -289,6 +303,7 @@ impl ResolvedProject {
                 name: name.clone(),
                 role: name,
                 command: command.to_string(),
+                model: self.model.clone(),
                 prompt: prompt.to_string(),
                 readonly: false,
                 max_iterations: default_max_iterations,
@@ -342,6 +357,15 @@ impl ResolvedProject {
                     self.path.display()
                 )
             })?;
+            let model = normalize_optional_model(entry.model.as_deref())
+                .with_context(|| {
+                    format!(
+                        "invalid model for agent '{}' in '{}'",
+                        entry.name,
+                        self.path.display()
+                    )
+                })?
+                .or_else(|| self.model.clone());
             let max_iterations = entry.max_iterations.unwrap_or(default_max_iterations);
             if max_iterations == 0 {
                 bail!(
@@ -379,6 +403,7 @@ impl ResolvedProject {
                     name: instance_name,
                     role: entry.name.clone(),
                     command: command.to_string(),
+                    model: model.clone(),
                     prompt: combined_prompt.clone(),
                     readonly: entry.readonly,
                     max_iterations,
@@ -444,6 +469,9 @@ impl ResolvedProject {
                 self.path.display()
             )
         })?;
+        let coordinator_model = normalize_optional_model(self.coordinator.model.as_deref())
+            .with_context(|| format!("invalid coordinator.model in '{}'", self.path.display()))?
+            .or_else(|| self.model.clone());
         let coordinator_max_iterations = cli_coordinator_max_iterations
             .or(self.coordinator.max_iterations)
             .unwrap_or(DEFAULT_COORDINATOR_MAX_ITERATIONS);
@@ -494,6 +522,7 @@ impl ResolvedProject {
             roles.push(ResolvedSwarmRole {
                 name,
                 command: command.to_string(),
+                model: self.model.clone(),
                 prompt,
                 readonly: false,
                 max_concurrent: 1,
@@ -572,6 +601,15 @@ impl ResolvedProject {
                         self.path.display()
                     )
                 })?;
+                let model = normalize_optional_model(entry.model.as_deref())
+                    .with_context(|| {
+                        format!(
+                            "invalid model for agent '{}' in '{}'",
+                            entry.name,
+                            self.path.display()
+                        )
+                    })?
+                    .or_else(|| self.model.clone());
                 let max_iterations = entry.max_iterations.unwrap_or(default_max_iterations);
                 if max_iterations == 0 {
                     bail!(
@@ -591,6 +629,7 @@ impl ResolvedProject {
                 roles.push(ResolvedSwarmRole {
                     name: role_name,
                     command: command.to_string(),
+                    model,
                     prompt: combined_prompt,
                     readonly: entry.readonly,
                     max_concurrent: entry.count,
@@ -611,6 +650,7 @@ impl ResolvedProject {
             coordinator: ResolvedCoordinator {
                 name: coordinator_name,
                 command: coordinator_command.to_string(),
+                model: coordinator_model,
                 prompt: coordinator_prompt,
                 max_iterations: coordinator_max_iterations,
             },
@@ -818,6 +858,9 @@ pub fn load_project_from_str(
         None => None,
     };
 
+    let model = normalize_optional_model(cfg.model.as_deref())
+        .with_context(|| format!("invalid 'model' in project file '{}'", path.display()))?;
+
     let prompt = cfg
         .prompt
         .map(|p| p.replace("\r\n", "\n").trim().to_string())
@@ -843,11 +886,26 @@ pub fn load_project_from_str(
             )
         })?;
     }
+    normalize_optional_model(cfg.coordinator.model.as_deref()).with_context(|| {
+        format!(
+            "invalid 'coordinator.model' in project file '{}'",
+            path.display()
+        )
+    })?;
     if let Some(0) = cfg.coordinator.max_iterations {
         bail!(
             "invalid 'coordinator.max_iterations' in project file '{}': must be at least 1",
             path.display()
         );
+    }
+    for entry in &cfg.agents {
+        normalize_optional_model(entry.model.as_deref()).with_context(|| {
+            format!(
+                "invalid 'model' for agent '{}' in project file '{}'",
+                entry.name,
+                path.display()
+            )
+        })?;
     }
 
     validate_mcp_servers(&cfg.mcp_servers, &format!("project file '{}'", path.display()))?;
@@ -858,6 +916,7 @@ pub fn load_project_from_str(
         cwd,
         commdir,
         branch,
+        model,
         prompt,
         agents: cfg.agents,
         limits: cfg.limits,
@@ -865,6 +924,27 @@ pub fn load_project_from_str(
         mcp_servers: cfg.mcp_servers,
         sessions: cfg.sessions,
     })
+}
+
+/// Validates and normalizes an optional model identifier string from `swarm.yaml`.
+///
+/// Blank/whitespace-only strings normalize to `None`. Non-empty model names must not contain
+/// control characters or begin with `'-'`.
+pub fn normalize_optional_model(raw: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if trimmed.starts_with('-') {
+        bail!("invalid model '{}': cannot start with '-'", trimmed);
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("invalid model '{}': cannot contain control characters", trimmed);
+    }
+    Ok(Some(trimmed.to_string()))
 }
 
 fn yaml_scalar(value: &str) -> String {
@@ -1210,6 +1290,14 @@ pub fn render_default_project_yaml(
             "cwd: {cwd_yaml}\n",
             "commdir: {commdir_yaml}\n",
             "branch: {branch_yaml}\n",
+            "# Optional default model for coordinator and worker roles (overridable per role below).\n",
+            "# Standard agy models (run `agy models` for the full list):\n",
+            "#   gemini-4-neon-high, gemini-4-neon-xhigh, gemini-4-neon-medium, gemini-4-neon-low,\n",
+            "#   gemini-4-carbon-high, gemini-4-carbon-medium, gemini-4-carbon-low,\n",
+            "#   gemini-helium-high, gemini-4-hydrogen-high,\n",
+            "#   gemini-pro-orchestrator-neon, gemini-pro-orchestrator,\n",
+            "#   claude-opus-5-5-high, claude-sonnet-5-5-high\n",
+            "# model: gemini-4-neon-high\n",
             "prompt: |\n",
             "{prompt_block}",
             "\n",
@@ -1222,6 +1310,7 @@ pub fn render_default_project_yaml(
             "coordinator:\n",
             "  name: {coord_name_yaml}\n",
             "  command: {coord_cmd_yaml}\n",
+            "  # model: gemini-pro-orchestrator-neon\n",
             "  max_iterations: {coord_max_iterations}\n",
             "  prompt: |\n",
             "    {coord_prompt}\n",
@@ -1234,12 +1323,14 @@ pub fn render_default_project_yaml(
             "    count: 1\n",
             "    # max_total: 4\n",
             "    command: agy\n",
+            "    # model: gemini-4-neon-high\n",
             "    prompt: |\n",
             "      Implement the requested changes cleanly with tests, and coordinate with teammates via the comms server.\n",
             "  - name: reviewer\n",
             "    count: 1\n",
             "    # max_total: 2\n",
             "    command: agy\n",
+            "    # model: gemini-4-carbon-high\n",
             "    readonly: true\n",
             "    prompt: |\n",
             "      Review teammate changes for style, logic, and security issues and share feedback via the comms server.\n",

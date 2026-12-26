@@ -1,7 +1,7 @@
 use crate::swarm::git::{ReviewContextInspector, ReviewGitContext, ReviewScope};
 use crate::swarm::{
-    build_agent_command_args, extract_tag, log_multiline_field_with_prefix, non_empty_multiline,
-    normalize_multiline, parse_bool_str, render_comms_prompt_section,
+    build_agent_command_args_with_model, extract_tag, log_multiline_field_with_prefix,
+    non_empty_multiline, normalize_multiline, parse_bool_str, render_comms_prompt_section,
     render_visual_verification_prompt_section, single_line_preview, strip_code_fence,
     truncate_utf8, validate_agent_command, validate_agent_name, StatusBlockLineFilter,
 };
@@ -72,6 +72,7 @@ impl fmt::Display for ReviewVerdict {
 #[derive(Debug, Clone)]
 pub struct ReviewOptions {
     pub command: String,
+    pub model: Option<String>,
     pub name: String,
     /// Host socket directory mounted at `/run/isolate-comms` for the comms server socket.
     pub comms_socket_dir: PathBuf,
@@ -394,7 +395,8 @@ pub fn build_first_review_invocation(
         feedback_note: None,
         git_ctx: &git_ctx,
     });
-    let cmd_args = build_agent_command_args(&opts.command, &prompt)?;
+    let cmd_args =
+        build_agent_command_args_with_model(&opts.command, opts.model.as_deref(), &prompt)?;
     let overrides = effective_review_overrides(opts);
     build_invocation(config, &opts.command, &cmd_args, &overrides, &container_ctx)
 }
@@ -445,6 +447,9 @@ where
     let _ = writeln!(log, "[ai review]   workdir: {}", container_ctx.cwd.display());
     let _ = writeln!(log, "[ai review]   name: {}", opts.name);
     let _ = writeln!(log, "[ai review]   command: {}", opts.command);
+    if let Some(model) = opts.model.as_deref() {
+        let _ = writeln!(log, "[ai review]   model: {model}");
+    }
     let _ = writeln!(log, "[ai review]   scope: {}", git_ctx.scope.description());
     let _ = writeln!(log, "[ai review]   max_iterations: {}", opts.max_iterations);
     if let Some(focus) = opts.focus.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -478,7 +483,11 @@ where
             git_ctx: &git_ctx,
         });
 
-        let cmd_args = build_agent_command_args(&opts.command, &iter_prompt)?;
+        let cmd_args = build_agent_command_args_with_model(
+            &opts.command,
+            opts.model.as_deref(),
+            &iter_prompt,
+        )?;
         let invocation =
             build_invocation(config, &opts.command, &cmd_args, &overrides, &container_ctx)?;
 

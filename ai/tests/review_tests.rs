@@ -194,6 +194,7 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     //    `/run/isolate-comms` (never mounting `/comms` directly), disables TTY, and reuses isolate.
     let opts = ReviewOptions {
         command: "agy".to_string(),
+        model: None,
         name: "reviewer-1".to_string(),
         comms_socket_dir: sock_dir.clone(),
         focus: Some("check edge cases".to_string()),
@@ -263,6 +264,7 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     // 2. Bubblewrap backend forces `--ro-bind` for CWD and `--bind` for `/run/isolate-comms`.
     let bwrap_opts = ReviewOptions {
         command: "agy".to_string(),
+        model: None,
         name: "reviewer-bwrap".to_string(),
         comms_socket_dir: sock_dir.clone(),
         focus: None,
@@ -296,6 +298,7 @@ fn review_container_enforces_readonly_workdir_for_docker_and_bwrap() {
     // 3. Rejects unsupported commands like `bash` via shared `validate_agent_command`.
     let bash_opts = ReviewOptions {
         command: "bash".to_string(),
+        model: None,
         name: "reviewer-1".to_string(),
         comms_socket_dir: sock_dir,
         focus: None,
@@ -377,6 +380,7 @@ fn review_loop_streams_logs_handles_retries_and_formats_report() {
 
     let opts = ReviewOptions {
         command: "agy".to_string(),
+        model: None,
         name: "sec-reviewer".to_string(),
         comms_socket_dir: tmp.path().join("comms-sock"),
         focus: Some("security and error handling".to_string()),

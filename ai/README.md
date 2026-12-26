@@ -204,6 +204,14 @@ name: my-project
 cwd: .
 commdir: ./comms
 branch: main
+# Optional default model for coordinator and worker roles (overridable per role below).
+# Standard agy models (run `agy models` for the full list):
+#   gemini-4-neon-high, gemini-4-neon-xhigh, gemini-4-neon-medium, gemini-4-neon-low,
+#   gemini-4-carbon-high, gemini-4-carbon-medium, gemini-4-carbon-low,
+#   gemini-helium-high, gemini-4-hydrogen-high,
+#   gemini-pro-orchestrator-neon, gemini-pro-orchestrator,
+#   claude-opus-5-5-high, claude-sonnet-5-5-high
+# model: gemini-4-neon-high
 prompt: |
   Describe the task for the agent here.
 
@@ -216,6 +224,7 @@ limits:
 coordinator:
   name: coordinator
   command: agy
+  # model: gemini-pro-orchestrator-neon
   max_iterations: 20
   prompt: |
     Break down the project goal, launch coder and reviewer workers within limits, track progress via comms and git, and finish once changes are verified.
@@ -228,12 +237,14 @@ agents:
     count: 1
     # max_total: 4
     command: agy
+    # model: gemini-4-neon-high
     prompt: |
       Implement the requested changes cleanly with tests, and coordinate with teammates via the comms server.
   - name: reviewer
     count: 1
     # max_total: 2
     command: agy
+    # model: gemini-4-carbon-high
     readonly: true
     prompt: |
       Review teammate changes for style, logic, and security issues and share feedback via the comms server.
@@ -241,12 +252,14 @@ agents:
 
 - Relative `cwd` and `commdir` paths are resolved relative to the directory containing `swarm.yaml`, and `~` is expanded to `$HOME`.
 - `branch`: optional legacy field accepted in `swarm.yaml` for backwards compatibility; `ai swarm` now always takes `<BRANCH>` as its second positional argument on the command line.
+- `model`: optional top-level default model identifier passed via `--model` to the coordinator, worker roles, merge-resolution agents, and `ai review` unless overridden on `coordinator.model` or `agents[].model` (for example `gemini-4-neon-high`, `gemini-4-carbon-high`, `gemini-pro-orchestrator-neon`, `claude-opus-5-5-high`, or `claude-sonnet-5-5-high` for `agy`; run `agy models` for the full standard list).
 - Optional `limits:` stanza (communicated to the coordinator and enforced programmatically by the host orchestrator independent of the coordinator):
   - `max_concurrent_agents`: maximum number of worker agents allowed to run simultaneously across all roles (defaults to the sum of per-role `count` limits).
   - `max_total_agents`: optional maximum total number of worker agent starts allowed across the entire swarm run.
 - Optional `coordinator:` stanza:
   - `name`: coordinator agent name (default: `coordinator`; must not collide with any worker role name).
   - `command`: coordinator command (default: `agy`; supported: `agy`, `pi`).
+  - `model`: optional model identifier passed via `--model` for the coordinator (and merge-resolution agents / `ai review`), overriding top-level `model`.
   - `max_iterations`: maximum number of coordinator turns (default: `20`; overridable via `ai swarm --coordinator-max-iterations <N>`).
   - `prompt`: optional extra coordination instructions appended to the coordinator prompt.
 - If `name` is omitted in a hand-written `swarm.yaml` file, it defaults to a sanitized form of the containing directory name.
@@ -255,6 +268,7 @@ agents:
   - `count` (alias `max_concurrent`): maximum concurrent instances of this role allowed to run at once (default: `1`).
   - `max_total`: optional maximum total starts of this role across the entire swarm run.
   - `command`: agent command to run (default: `agy`; supported: `agy`, `pi`).
+  - `model`: optional model identifier passed via `--model` for instances of this role, overriding top-level `model`.
   - `prompt`: role-specific prompt (combined with the top-level `prompt` when both are set).
   - `readonly`: mount `cwd` read-only for this role (default: `false`; enforced strictly by the host).
   - `max_iterations`: optional per-role cap on iterations per worker instance (default: `--max-iterations`).

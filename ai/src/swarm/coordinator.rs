@@ -7,8 +7,8 @@ use crate::mcp::{render_mcp_prompt_section, McpServerPromptInfo};
 use crate::project::{ResolvedSwarmRole, ResolvedSwarmSpec};
 use crate::swarm::git::{SwarmGitGuard, SwarmGitPlan, WorktreeInspector};
 use crate::swarm::{
-    build_agent_command_args, extract_tag, log_multiline_field_with_prefix, non_empty_multiline,
-    normalize_multiline, parse_bool_str, render_comms_prompt_section,
+    build_agent_command_args_with_model, extract_tag, log_multiline_field_with_prefix,
+    non_empty_multiline, normalize_multiline, parse_bool_str, render_comms_prompt_section,
     run_agent_loop_managed_with_log_and_tracker, single_line_preview, strip_code_fence,
     truncate_utf8, validate_agent_command, validate_agent_name, AgentLoopOutcome, AgentOptions,
     StatusBlockLineFilter, SyncPrefixedWriter,
@@ -45,6 +45,7 @@ pub struct ApprovedAgentStart {
     pub name: String,
     pub role: String,
     pub command: String,
+    pub model: Option<String>,
     pub prompt: String,
     pub readonly: bool,
     pub max_iterations: usize,
@@ -175,6 +176,7 @@ impl fmt::Display for LimitViolation {
 pub struct RoleUsageSnapshot {
     pub name: String,
     pub command: String,
+    pub model: Option<String>,
     pub readonly: bool,
     pub prompt: String,
     pub active: usize,
@@ -353,6 +355,7 @@ impl SwarmLimitEnforcer {
             name: agent_name,
             role: role_spec.name,
             command: role_spec.command,
+            model: role_spec.model,
             prompt,
             readonly: role_spec.readonly,
             max_iterations,
@@ -410,6 +413,7 @@ impl SwarmLimitEnforcer {
             .map(|r| RoleUsageSnapshot {
                 name: r.name.clone(),
                 command: r.command.clone(),
+                model: r.model.clone(),
                 readonly: r.readonly,
                 prompt: r.prompt.clone(),
                 active: self.active_by_role.get(&r.name).copied().unwrap_or(0),
@@ -861,11 +865,16 @@ pub fn build_coordinator_prompt(pctx: &CoordinatorPromptContext<'_>) -> String {
             Some(max_t) => format!("{}/{}", role.started, max_t),
             None => format!("{} started (no per-role total cap)", role.started),
         };
+        let model_line = match role.model.as_deref() {
+            Some(m) => format!("  - model: `{m}`\n"),
+            None => String::new(),
+        };
         out.push_str(&format!(
-            "- Role `{}`:\n  - access: {}\n  - command: `{}`\n  - concurrent limit: `{}/{}` running\n  - total starts: `{}`\n  - max_iterations per instance: `{}`\n  - role prompt: {}\n",
+            "- Role `{}`:\n  - access: {}\n  - command: `{}`\n{}  - concurrent limit: `{}/{}` running\n  - total starts: `{}`\n  - max_iterations per instance: `{}`\n  - role prompt: {}\n",
             role.name,
             access,
             role.command,
+            model_line,
             role.active,
             role.max_concurrent,
             total_str,
@@ -1074,7 +1083,11 @@ pub fn build_first_coordinator_invocation(
         action_feedback: &[],
         orchestrator_note: None,
     });
-    let cmd_args = build_agent_command_args(&opts.spec.coordinator.command, &prompt)?;
+    let cmd_args = build_agent_command_args_with_model(
+        &opts.spec.coordinator.command,
+        opts.spec.coordinator.model.as_deref(),
+        &prompt,
+    )?;
     let overrides = effective_coordinator_overrides(opts, git_plan);
     build_invocation(
         config,
@@ -1336,7 +1349,11 @@ where
                 orchestrator_note: orchestrator_note.as_deref(),
             });
 
-            let cmd_args = match build_agent_command_args(&coord_cmd, &iter_prompt) {
+            let cmd_args = match build_agent_command_args_with_model(
+                &coord_cmd,
+                opts.spec.coordinator.model.as_deref(),
+                &iter_prompt,
+            ) {
                 Ok(a) => a,
                 Err(e) => {
                     stop_all_remaining_workers(&shared_state, &mut handles, "coordinator error");
@@ -1661,6 +1678,7 @@ where
 
                         let worker_opts = AgentOptions {
                             command: approved.command.clone(),
+                            model: approved.model.clone(),
                             name: approved.name.clone(),
                             comms_socket_dir: Some(opts.comms_socket_dir.clone()),
                             teammates,
