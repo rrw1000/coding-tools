@@ -25,6 +25,9 @@ use ai::isolate::config::{
     WorkdirAccess,
 };
 use ai::isolate::credentials::stage_agy_host_credentials;
+use ai::isolate::history::{
+    build_session_record, format_utc_timestamp, summarize_session_with_runner, SessionRecorder,
+};
 use ai::isolate::image::{
     ensure_docker_image_ready_for, ensure_docker_image_ready_with_pi, run_image_build,
 };
@@ -38,7 +41,8 @@ use ai::mcp::{
     MCP_TUNNEL_BASE_PORT,
 };
 use ai::project::{
-    create_project_file, load_project, load_project_from_str, resolve_project_file_for_create,
+    append_isolate_session_to_project_file, create_project_file, find_project_file_in_dir,
+    load_project, load_project_from_str, resolve_project_file_for_create,
     resolve_project_file_in_dir, NewProjectOptions, ResolvedAgentInstance, ResolvedProject,
     DEFAULT_AGENT_COMMAND,
 };
@@ -443,6 +447,11 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
 
     let ctx = ctx.with_workdir(&dir)?;
     let tool = ToolName::from_command(cmd_name);
+    let project_file = if tool.is_agent() {
+        find_project_file_in_dir(&ctx.cwd)
+    } else {
+        None
+    };
     let staged_creds = if tool == ToolName::Agy && !args.dry_run {
         Some(stage_agy_host_credentials(&ctx)?)
     } else {
@@ -502,23 +511,92 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
         )?;
     }
 
+    let summary_base_overrides = overrides.clone();
+
     let staged_mcp = prepare_mcp_forwarding_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx)?;
     if let Some(ref mcp) = staged_mcp {
         mcp.apply_to_overrides(&mut overrides);
     }
 
+    let session_recorder = if project_file.is_some() {
+        let recorder = SessionRecorder::new(tool, user_args, &ctx)?;
+        recorder.apply_to_overrides(&mut overrides);
+        Some(recorder)
+    } else {
+        None
+    };
+
     let invocation = build_invocation(&config, cmd_name, user_args, &overrides, &ctx)?;
 
-    if staged_creds
-        .as_ref()
-        .is_some_and(|c| c.has_temp_files())
+    if session_recorder.is_some()
+        || staged_creds
+            .as_ref()
+            .is_some_and(|c| c.has_temp_files())
         || staged_mcp.is_some()
     {
         let code = invocation.run_interactive()?;
         drop(staged_mcp);
+
+        let mut persist_err: Option<anyhow::Error> = None;
+        if let (Some(project_path), Some(recorder)) = (project_file, session_recorder) {
+            match recorder.collect() {
+                Ok(Some(captured)) if captured.has_interactions() => {
+                    let interaction_count = captured.interactions.len();
+                    eprintln!("[ai isolate] Summarising recorded {cmd_name} session...");
+                    let (summary, _used_fallback, warning) = summarize_session_with_runner(
+                        &config,
+                        cmd_name,
+                        user_args,
+                        &summary_base_overrides,
+                        &ctx,
+                        &captured,
+                        |inv| inv.run_capturing_output_with_cbs(|_| {}, |_| {}),
+                    );
+                    if let Some(warn) = warning {
+                        eprintln!(
+                            "[ai isolate] Warning: {warn}; using deterministic summary fallback."
+                        );
+                    }
+                    let record = build_session_record(
+                        cmd_name,
+                        user_args,
+                        captured,
+                        summary,
+                        format_utc_timestamp(std::time::SystemTime::now()),
+                    );
+                    match append_isolate_session_to_project_file(&project_path, &record) {
+                        Ok(()) => {
+                            eprintln!(
+                                "[ai isolate] Recorded session summary and {} interaction(s) in '{}'",
+                                interaction_count,
+                                project_path.display()
+                            );
+                        }
+                        Err(err) => {
+                            eprintln!(
+                                "[ai isolate] Warning: failed to record session in '{}': {err:#}",
+                                project_path.display()
+                            );
+                            persist_err = Some(err);
+                        }
+                    }
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    eprintln!(
+                        "[ai isolate] Warning: failed to read captured session transcript: {err:#}"
+                    );
+                }
+            }
+            drop(recorder);
+        }
+
         drop(staged_creds);
         if code != 0 {
             std::process::exit(code);
+        }
+        if let Some(err) = persist_err {
+            return Err(err);
         }
         return Ok(());
     }

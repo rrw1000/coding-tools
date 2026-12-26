@@ -693,6 +693,9 @@ pub struct InvocationOverrides {
     pub mcp_tunnels: Vec<McpTunnelSpec>,
     /// Non-secret metadata for configured MCP servers surfaced in agent prompts.
     pub mcp_servers: Vec<McpServerPromptInfo>,
+    /// Optional shell snippet run inside the container after staging copies and before exec'ing
+    /// the target command (used to wire up `ai isolate` session transcript capture).
+    pub session_record_script: Option<String>,
 }
 
 /// Resolved Docker target settings for pre-flight image validation.
@@ -852,6 +855,7 @@ pub fn build_invocation(
             &mounts,
             &copies,
             &overrides.mcp_tunnels,
+            overrides.session_record_script.as_deref(),
             create_dirs,
             &env_map,
             &command_args,
@@ -869,6 +873,7 @@ pub fn build_invocation(
             &mounts,
             &copies,
             &overrides.mcp_tunnels,
+            overrides.session_record_script.as_deref(),
             create_dirs,
             &env_map,
             &command_args,
@@ -1113,7 +1118,11 @@ fn resolve_mounts(
     Ok((resolved, copies, create_dirs))
 }
 
-fn build_startup_script(copies: &[ResolvedCopy], mcp_tunnels: &[McpTunnelSpec]) -> String {
+fn build_startup_script(
+    copies: &[ResolvedCopy],
+    mcp_tunnels: &[McpTunnelSpec],
+    session_record_script: Option<&str>,
+) -> String {
     let mut steps = vec!["set -e".to_string()];
     for c in copies {
         let staging_str = c.staging.to_string_lossy();
@@ -1139,6 +1148,9 @@ fn build_startup_script(copies: &[ResolvedCopy], mcp_tunnels: &[McpTunnelSpec]) 
                 ));
             }
         }
+    }
+    if let Some(snippet) = session_record_script.filter(|s| !s.trim().is_empty()) {
+        steps.push(snippet.to_string());
     }
     if !mcp_tunnels.is_empty() {
         let script_esc = shell_escape(MCP_TUNNEL_SCRIPT_CONTAINER_PATH);
@@ -1177,15 +1189,21 @@ fn push_container_command(
     container_bin: &str,
     copies: &[ResolvedCopy],
     mcp_tunnels: &[McpTunnelSpec],
+    session_record_script: Option<&str>,
     command_args: &[String],
 ) {
-    if copies.is_empty() && mcp_tunnels.is_empty() {
+    let has_record_script = session_record_script.is_some_and(|s| !s.trim().is_empty());
+    if copies.is_empty() && mcp_tunnels.is_empty() && !has_record_script {
         args.push(container_bin.to_string());
         args.extend(command_args.iter().cloned());
     } else {
         args.push("/bin/sh".to_string());
         args.push("-c".to_string());
-        args.push(build_startup_script(copies, mcp_tunnels));
+        args.push(build_startup_script(
+            copies,
+            mcp_tunnels,
+            session_record_script,
+        ));
         args.push("isolate-init".to_string());
         args.push(container_bin.to_string());
         args.extend(command_args.iter().cloned());
@@ -1238,6 +1256,7 @@ fn build_docker_invocation(
     mounts: &[ResolvedMount],
     copies: &[ResolvedCopy],
     mcp_tunnels: &[McpTunnelSpec],
+    session_record_script: Option<&str>,
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -1398,7 +1417,14 @@ fn build_docker_invocation(
         }
         args.push("--".to_string());
     }
-    push_container_command(&mut args, container_bin, copies, mcp_tunnels, command_args);
+    push_container_command(
+        &mut args,
+        container_bin,
+        copies,
+        mcp_tunnels,
+        session_record_script,
+        command_args,
+    );
 
     Ok(Invocation {
         program: "docker".to_string(),
@@ -1454,6 +1480,7 @@ fn build_bwrap_invocation(
     mounts: &[ResolvedMount],
     copies: &[ResolvedCopy],
     mcp_tunnels: &[McpTunnelSpec],
+    session_record_script: Option<&str>,
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -1587,7 +1614,14 @@ fn build_bwrap_invocation(
 
     args.extend(bwrap_cfg.extra_args);
     args.push("--".to_string());
-    push_container_command(&mut args, &exec_bin, copies, mcp_tunnels, command_args);
+    push_container_command(
+        &mut args,
+        &exec_bin,
+        copies,
+        mcp_tunnels,
+        session_record_script,
+        command_args,
+    );
 
     Ok(Invocation {
         program: "bwrap".to_string(),

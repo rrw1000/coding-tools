@@ -25,6 +25,57 @@ fn default_instance_count() -> usize {
 /// Fixed filename for swarm project configuration files (`swarm.yaml`).
 pub const DEFAULT_PROJECT_FILENAME: &str = "swarm.yaml";
 
+/// Legacy / alternate project configuration filename (`project.yaml`).
+pub const LEGACY_PROJECT_FILENAME: &str = "project.yaml";
+
+/// Kind of recorded user interaction during an `ai isolate` session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InteractionKind {
+    /// A prompt submitted by the user to the agent.
+    Prompt,
+    /// A question/prompt posed by the agent and the user's response to it.
+    QuestionResponse,
+}
+
+/// A single chronological prompt or question-response pair recorded during an `ai isolate` session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordedInteraction {
+    pub kind: InteractionKind,
+    /// Optional RFC 3339 UTC timestamp for this interaction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timestamp: Option<String>,
+    /// Prompt text submitted by the user (present for `kind: prompt`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+    /// Question or prompt posed to the user (present for `kind: question_response`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub question: Option<String>,
+    /// User's response to `question` (present for `kind: question_response`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<String>,
+}
+
+/// Summary and replayable transcript of prompts and user responses from a single `ai isolate` run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IsolateSessionRecord {
+    /// RFC 3339 UTC timestamp when the recorded session finished.
+    pub timestamp: String,
+    /// Isolated command executed (e.g. `agy`, `pi`).
+    pub command: String,
+    /// Extra CLI arguments passed to `command` (omitted when empty).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub args: Vec<String>,
+    /// Optional agent conversation or session identifier captured from the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conversation_id: Option<String>,
+    /// Concise summary of the prompts used and the user's responses/decisions.
+    pub summary: String,
+    /// Chronological list of user prompts and responses to agent prompts for replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub interactions: Vec<RecordedInteraction>,
+}
+
 /// Default target git branch written into newly created project YAML files.
 pub const DEFAULT_PROJECT_BRANCH: &str = "main";
 
@@ -175,6 +226,9 @@ pub struct ProjectConfig {
     /// (including the coordinator) using API keys read from host environment variables.
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
+    /// Recorded `ai isolate` sessions (summaries, prompts, and user responses) stored for replay.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sessions: Vec<IsolateSessionRecord>,
 }
 
 /// Loaded and resolved project configuration ready for `ai swarm` or `ai review`.
@@ -190,6 +244,7 @@ pub struct ResolvedProject {
     pub limits: SwarmLimitsConfig,
     pub coordinator: CoordinatorConfig,
     pub mcp_servers: Vec<McpServerConfig>,
+    pub sessions: Vec<IsolateSessionRecord>,
 }
 
 impl ResolvedProject {
@@ -594,6 +649,23 @@ impl Default for NewProjectOptions {
     }
 }
 
+/// Looks for an existing project configuration file (`swarm.yaml` or `project.yaml`) directly
+/// inside `dir`, preferring `swarm.yaml` if both exist.
+pub fn find_project_file_in_dir(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() {
+        return None;
+    }
+    let swarm_yaml = dir.join(DEFAULT_PROJECT_FILENAME);
+    if swarm_yaml.is_file() {
+        return Some(swarm_yaml);
+    }
+    let project_yaml = dir.join(LEGACY_PROJECT_FILENAME);
+    if project_yaml.is_file() {
+        return Some(project_yaml);
+    }
+    None
+}
+
 /// Resolves `swarm.yaml` inside an existing directory `dir` for commands like `ai swarm` and
 /// `ai review`.
 ///
@@ -791,12 +863,316 @@ pub fn load_project_from_str(
         limits: cfg.limits,
         coordinator: cfg.coordinator,
         mcp_servers: cfg.mcp_servers,
+        sessions: cfg.sessions,
     })
 }
 
 fn yaml_scalar(value: &str) -> String {
     let serialized = serde_yaml::to_string(value).unwrap_or_else(|_| format!("{value:?}"));
     serialized.trim_end_matches('\n').to_string()
+}
+
+fn push_yaml_text_field(out: &mut String, indent: usize, key: &str, value: &str) {
+    let pad = " ".repeat(indent);
+    let has_unsafe_control = value
+        .chars()
+        .any(|c| c.is_control() && c != '\n');
+    let first_non_empty_starts_with_space = value
+        .lines()
+        .find(|line| !line.is_empty())
+        .is_some_and(|line| line.starts_with(' '));
+
+    if !value.is_empty()
+        && !has_unsafe_control
+        && !first_non_empty_starts_with_space
+        && (value.contains('\n') || value.len() > 80)
+    {
+        let chomp = if value.ends_with('\n') { "|" } else { "|-" };
+        let body = value.strip_suffix('\n').unwrap_or(value);
+        out.push_str(&format!("{pad}{key}: {chomp}\n"));
+        let line_pad = " ".repeat(indent + 2);
+        for line in body.split('\n') {
+            if line.is_empty() {
+                out.push('\n');
+            } else {
+                out.push_str(&line_pad);
+                out.push_str(line);
+                out.push('\n');
+            }
+        }
+    } else {
+        out.push_str(&format!("{pad}{key}: {}\n", yaml_scalar(value)));
+    }
+}
+
+/// Renders a single [`IsolateSessionRecord`] as a 2-space-indented YAML sequence item suitable
+/// for placement under a top-level `sessions:` key.
+pub fn render_isolate_session_yaml_item(record: &IsolateSessionRecord) -> String {
+    let mut out = String::new();
+    out.push_str(&format!(
+        "  - timestamp: {}\n",
+        yaml_scalar(&record.timestamp)
+    ));
+    out.push_str(&format!("    command: {}\n", yaml_scalar(&record.command)));
+    if !record.args.is_empty() {
+        out.push_str("    args:\n");
+        for arg in &record.args {
+            out.push_str(&format!("      - {}\n", yaml_scalar(arg)));
+        }
+    }
+    if let Some(ref cid) = record.conversation_id {
+        if !cid.trim().is_empty() {
+            out.push_str(&format!("    conversation_id: {}\n", yaml_scalar(cid)));
+        }
+    }
+    push_yaml_text_field(&mut out, 4, "summary", &record.summary);
+    if !record.interactions.is_empty() {
+        out.push_str("    interactions:\n");
+        for interaction in &record.interactions {
+            let kind_str = match interaction.kind {
+                InteractionKind::Prompt => "prompt",
+                InteractionKind::QuestionResponse => "question_response",
+            };
+            out.push_str(&format!("      - kind: {kind_str}\n"));
+            if let Some(ref ts) = interaction.timestamp {
+                if !ts.trim().is_empty() {
+                    out.push_str(&format!("        timestamp: {}\n", yaml_scalar(ts)));
+                }
+            }
+            if let Some(ref text) = interaction.text {
+                push_yaml_text_field(&mut out, 8, "text", text);
+            }
+            if let Some(ref question) = interaction.question {
+                push_yaml_text_field(&mut out, 8, "question", question);
+            }
+            if let Some(ref response) = interaction.response {
+                push_yaml_text_field(&mut out, 8, "response", response);
+            }
+        }
+    }
+    out
+}
+
+fn is_top_level_sessions_key(line: &str) -> Option<&str> {
+    let trimmed_end = line.trim_end_matches(['\r', '\n']);
+    let rest = trimmed_end.strip_prefix("sessions:")?;
+    // Ensure there is no leading indentation (strip_prefix already guarantees col 0)
+    // and that nothing other than whitespace, a comment, or `[]` follows.
+    let without_comment = match rest.find('#') {
+        Some(idx) => &rest[..idx],
+        None => rest,
+    };
+    Some(without_comment.trim())
+}
+
+fn is_top_level_yaml_key(line: &str) -> bool {
+    let trimmed_end = line.trim_end_matches(['\r', '\n']);
+    if trimmed_end.is_empty() {
+        return false;
+    }
+    let first = trimmed_end.as_bytes()[0];
+    if first.is_ascii_whitespace() || first == b'#' || first == b'-' {
+        return false;
+    }
+    trimmed_end.contains(':')
+}
+
+/// Appends `record` to the top-level `sessions:` list of a YAML project document while preserving
+/// existing comments, field ordering, and formatting.
+pub fn append_isolate_session_yaml(
+    existing: &str,
+    record: &IsolateSessionRecord,
+) -> Result<String> {
+    let parsed_val: serde_yaml::Value = serde_yaml::from_str(existing)
+        .context("existing project file is not valid YAML")?;
+    let Some(existing_map) = parsed_val.as_mapping() else {
+        bail!("existing project file must contain a YAML mapping at the top level");
+    };
+    let prev_count = existing_map
+        .get(serde_yaml::Value::String("sessions".to_string()))
+        .and_then(|v| v.as_sequence())
+        .map(|s| s.len())
+        .unwrap_or(0);
+
+    let normalized = existing.replace("\r\n", "\n");
+    let item_yaml = render_isolate_session_yaml_item(record);
+
+    let lines: Vec<&str> = normalized.split('\n').collect();
+    // Note: if `normalized` ends with '\n', `split('\n')` has a trailing empty element.
+    let has_trailing_newline = normalized.ends_with('\n');
+    let content_lines: &[&str] = if has_trailing_newline && !lines.is_empty() {
+        &lines[..lines.len() - 1]
+    } else {
+        &lines[..]
+    };
+
+    let mut sessions_idx = None;
+    let mut sessions_inline_val = "";
+    for (idx, line) in content_lines.iter().enumerate() {
+        if let Some(val) = is_top_level_sessions_key(line) {
+            sessions_idx = Some(idx);
+            sessions_inline_val = val;
+            break;
+        }
+    }
+
+    let updated = if let Some(start_idx) = sessions_idx {
+        if sessions_inline_val == "[]" || sessions_inline_val == "null" || sessions_inline_val == "~" {
+            let mut out = String::with_capacity(normalized.len() + item_yaml.len() + 32);
+            for line in &content_lines[..start_idx] {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str("sessions:\n");
+            out.push_str(&item_yaml);
+            for line in &content_lines[start_idx + 1..] {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        } else if sessions_inline_val.is_empty() {
+            // Find the end of the `sessions:` block (before the next top-level key or EOF).
+            let mut end_idx = content_lines.len();
+            for (idx, line) in content_lines.iter().enumerate().skip(start_idx + 1) {
+                if is_top_level_yaml_key(line) {
+                    end_idx = idx;
+                    break;
+                }
+            }
+            // Insert before trailing blank/comment lines that belong to the next section.
+            let mut insert_idx = end_idx;
+            if end_idx < content_lines.len() {
+                while insert_idx > start_idx + 1 {
+                    let prev = content_lines[insert_idx - 1].trim();
+                    if prev.is_empty() || prev.starts_with('#') {
+                        insert_idx -= 1;
+                    } else {
+                        break;
+                    }
+                }
+            } else {
+                while insert_idx > start_idx + 1 && content_lines[insert_idx - 1].trim().is_empty() {
+                    insert_idx -= 1;
+                }
+            }
+
+            let mut out = String::with_capacity(normalized.len() + item_yaml.len() + 32);
+            for line in &content_lines[..insert_idx] {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out.push_str(&item_yaml);
+            for line in &content_lines[insert_idx..] {
+                out.push_str(line);
+                out.push('\n');
+            }
+            out
+        } else {
+            // Fallback for flow-style or non-standard inline `sessions: [...]` definitions:
+            // update the parsed YAML value directly so we still produce valid YAML.
+            let mut root = parsed_val.clone();
+            let map = root
+                .as_mapping_mut()
+                .context("project file root is not a YAML mapping")?;
+            let key = serde_yaml::Value::String("sessions".to_string());
+            let mut sessions: Vec<IsolateSessionRecord> = match map.get(&key) {
+                Some(v) => serde_yaml::from_value(v.clone())
+                    .context("existing 'sessions' field has an incompatible schema")?,
+                None => Vec::new(),
+            };
+            sessions.push(record.clone());
+            map.insert(key, serde_yaml::to_value(&sessions)?);
+            serde_yaml::to_string(&root)?
+        }
+    } else {
+        let mut out = normalized;
+        if !out.is_empty() && !out.ends_with('\n') {
+            out.push('\n');
+        }
+        if !out.is_empty() && !out.ends_with("\n\n") {
+            out.push('\n');
+        }
+        out.push_str("sessions:\n");
+        out.push_str(&item_yaml);
+        out
+    };
+
+    // Validate the resulting YAML round-trips cleanly and contains our newly appended record.
+    let verified: serde_yaml::Value = serde_yaml::from_str(&updated)
+        .context("updated project YAML failed validation after appending session")?;
+    let sessions_val = verified
+        .as_mapping()
+        .and_then(|m| m.get(serde_yaml::Value::String("sessions".to_string())))
+        .context("updated project YAML is missing 'sessions' after append")?;
+    let parsed_sessions: Vec<IsolateSessionRecord> = serde_yaml::from_value(sessions_val.clone())
+        .context("updated 'sessions' list failed schema validation after append")?;
+    if parsed_sessions.len() != prev_count + 1 || parsed_sessions.last() != Some(record) {
+        bail!("updated 'sessions' list did not round-trip the appended session record");
+    }
+
+    Ok(updated)
+}
+
+/// Reads `path`, appends `record` under `sessions:`, and writes the updated file atomically.
+pub fn append_isolate_session_to_project_file(
+    path: &Path,
+    record: &IsolateSessionRecord,
+) -> Result<()> {
+    let existing = fs::read_to_string(path)
+        .with_context(|| format!("failed to read project file '{}'", path.display()))?;
+    let existing_perms = fs::metadata(path).ok().map(|m| m.permissions());
+    let updated = append_isolate_session_yaml(&existing, record)
+        .with_context(|| format!("failed to append isolate session to '{}'", path.display()))?;
+
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    let filename = path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("project.yaml");
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!(
+        ".{filename}.tmp-{}-{nanos}",
+        std::process::id()
+    ));
+
+    let write_res = (|| -> Result<()> {
+        let mut tmp_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .with_context(|| {
+                format!(
+                    "failed to create temporary file '{}' while updating '{}'",
+                    tmp_path.display(),
+                    path.display()
+                )
+            })?;
+        tmp_file.write_all(updated.as_bytes()).with_context(|| {
+            format!(
+                "failed to write updated project YAML to '{}'",
+                tmp_path.display()
+            )
+        })?;
+        tmp_file.sync_all().ok();
+        if let Some(perms) = existing_perms {
+            let _ = fs::set_permissions(&tmp_path, perms);
+        }
+        fs::rename(&tmp_path, path).with_context(|| {
+            format!(
+                "failed to atomically replace project file '{}'",
+                path.display()
+            )
+        })?;
+        Ok(())
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp_path);
+    }
+    write_res
 }
 
 /// Renders a commented default project YAML document that round-trips cleanly through [`load_project`].
