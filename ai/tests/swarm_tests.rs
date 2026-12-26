@@ -739,7 +739,7 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("coder-project.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let host_gemini_cfg = home.join(".gemini/config");
     fs::create_dir_all(&target_dir).unwrap();
@@ -764,7 +764,7 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
     // 1. Using `bash` as the agent command errors out cleanly.
     let bash_out = Command::new(bin)
         .env("HOME", &home)
-        .args(["swarm", project_file.to_str().unwrap(), "bash"])
+        .args(["swarm", tmp.path().to_str().unwrap(), "feature/e2e", "bash"])
         .output()
         .unwrap();
     assert!(!bash_out.status.success());
@@ -774,11 +774,11 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
         "unexpected stderr: {bash_stderr}"
     );
 
-    // 2. `ai swarm --dry-run <project.yaml> agy` initializes default config, loads cwd/commdir/name/prompt
-    //    from the project YAML, and outputs the isolated Docker invocation with `/comms` mount.
+    // 2. `ai swarm --dry-run <dir> <branch> agy` initializes default config, loads cwd/commdir/name/prompt
+    //    from `<dir>/swarm.yaml`, and outputs the isolated Docker invocation with `/comms` mount.
     let dry_run = Command::new(bin)
         .env("HOME", &home)
-        .args(["swarm", "--dry-run", project_file.to_str().unwrap(), "agy"])
+        .args(["swarm", "--dry-run", tmp.path().to_str().unwrap(), "feature/e2e", "agy"])
         .output()
         .unwrap();
     assert!(
@@ -839,7 +839,8 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
             "--ubuntu",
             "24.04",
             "--dry-run",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/e2e",
             "agy",
         ])
         .output()
@@ -855,7 +856,8 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
             "--name",
             "override-coder",
             "--dry-run",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/e2e",
             "agy",
             "fix bug",
         ])
@@ -896,7 +898,8 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
             "swarm",
             "--max-iterations",
             "0",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/e2e",
             "agy",
         ])
         .output()
@@ -909,7 +912,8 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
             "swarm",
             "--coordinator-max-iterations",
             "0",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/e2e",
             "agy",
         ])
         .output()
@@ -918,12 +922,14 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
 
     let empty_prompt = Command::new(bin)
         .env("HOME", &home)
-        .args(["swarm", project_file.to_str().unwrap(), "agy", "   "])
+        .args(["swarm", tmp.path().to_str().unwrap(), "feature/e2e", "agy", "   "])
         .output()
         .unwrap();
     assert!(!empty_prompt.status.success());
 
-    let no_prompt_proj = tmp.path().join("no-prompt.yaml");
+    let no_prompt_dir = tmp.path().join("no-prompt-dir");
+    fs::create_dir_all(&no_prompt_dir).unwrap();
+    let no_prompt_proj = no_prompt_dir.join("swarm.yaml");
     fs::write(
         &no_prompt_proj,
         format!("cwd: {}\ncommdir: {}\n", target_dir.display(), comm_dir.display()),
@@ -931,7 +937,7 @@ fn cli_swarm_e2e_dry_run_and_command_validation() {
     .unwrap();
     let missing_prompt = Command::new(bin)
         .env("HOME", &home)
-        .args(["swarm", no_prompt_proj.to_str().unwrap(), "agy"])
+        .args(["swarm", no_prompt_dir.to_str().unwrap(), "feature/e2e", "agy"])
         .output()
         .unwrap();
     assert!(!missing_prompt.status.success());
@@ -943,7 +949,7 @@ fn cli_swarm_errors_when_isolate_image_is_missing_and_runs_when_present() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("project.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let state_file = tmp.path().join("image-exists");
@@ -1071,7 +1077,8 @@ exit 1
         .args([
             "swarm",
             "--no-prompt",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/image-check",
             "agy",
         ])
         .output()
@@ -1095,7 +1102,8 @@ exit 1
         .args([
             "swarm",
             "--no-prompt",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/image-check",
             "agy",
         ])
         .output()
@@ -1108,7 +1116,11 @@ exit 1
     assert!(comm_dir.is_dir(), "expected missing commdir to be created on execution");
     let ok_stdout = String::from_utf8_lossy(&ok_out.stdout);
     assert!(ok_stdout.contains("=== Swarm Summary (coordinator 'coordinator', 2 turns, 1 worker) ==="));
-    assert!(ok_stdout.contains("=== Swarm Git Branches"));
+    assert!(ok_stdout.contains("=== Swarm Git Merge (target: feature/image-check, created) ==="));
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/image-check:.swarm/swarm.yaml"]),
+        fs::read_to_string(&project_file).unwrap()
+    );
     let final_log = fs::read_to_string(&docker_log).unwrap();
     assert!(final_log.contains(" isolate "));
 }
@@ -1119,7 +1131,7 @@ fn cli_swarm_suggests_deleting_old_config_when_image_lacks_net_init() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("project.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let docker_log = tmp.path().join("docker.log");
@@ -1178,7 +1190,8 @@ exit 1
         .args([
             "swarm",
             "--no-prompt",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/old-config",
             "agy",
         ])
         .output()
@@ -1458,7 +1471,7 @@ fn cli_swarm_e2e_routes_comms_through_server_and_logs_to_commdir() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("team.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let server_js = tmp.path().join("isolate-comms-server.js");
@@ -1631,7 +1644,8 @@ exit 1
             "--no-prompt",
             "--log-file",
             log_file.to_str().unwrap(),
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/comms-composition",
         ])
         .output()
         .unwrap();
@@ -1639,16 +1653,27 @@ exit 1
     assert!(out.status.success(), "stderr: {stderr}");
     let stdout = String::from_utf8_lossy(&out.stdout);
     assert!(stdout.contains("=== Swarm Summary (coordinator 'coordinator', 2 turns, 3 workers) ==="));
-    assert!(stdout.contains("=== Swarm Git Branches"));
+    assert!(stdout.contains("=== Swarm Git Merge (target: feature/comms-composition, created) ==="));
     assert!(stdout.contains("'coder-1' (role 'coder') completed"));
     assert!(stdout.contains("'coder-2' (role 'coder') completed"));
     assert!(stdout.contains("'reviewer' (role 'reviewer') [read-only] completed"));
-    assert!(stdout.contains("feat(coder-1): add coder-1.txt"));
-    assert!(stdout.contains("feat(coder-2): add coder-2.txt"));
-    assert!(stdout.contains("Merge:  git -C "));
+    assert!(stdout.contains("Cleaned up 2 temporary swarm branch(es)."));
 
-    // Both writable agents' branches were preserved in the host git repo, temporary worktrees
-    // were removed, and the host repo's working tree was left clean/untouched.
+    // `.swarm/swarm.yaml` was committed first onto `feature/comms-composition`, both writable
+    // agents' work was merged into `feature/comms-composition`, temporary `swarm/*` branches and
+    // worktrees were cleaned up, and the host repo's working tree was left clean/untouched.
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/comms-composition:.swarm/swarm.yaml"]),
+        fs::read_to_string(&project_file).unwrap()
+    );
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/comms-composition:coder-1.txt"]).trim(),
+        "work by coder-1"
+    );
+    assert_eq!(
+        git_in(&target_dir, &["show", "feature/comms-composition:coder-2.txt"]).trim(),
+        "work by coder-2"
+    );
     let branch_out = Command::new("git")
         .arg("-C")
         .arg(&target_dir)
@@ -1657,12 +1682,8 @@ exit 1
         .unwrap();
     let branches = String::from_utf8_lossy(&branch_out.stdout);
     assert!(
-        branches.contains("/coder-1") && branches.contains("/coder-2"),
-        "expected swarm branches for coder-1 and coder-2, got:\n{branches}"
-    );
-    assert!(
-        !branches.contains("/reviewer"),
-        "read-only reviewer should not have a writable branch:\n{branches}"
+        branches.trim().is_empty(),
+        "expected temporary swarm branches to be cleaned up after merge, got:\n{branches}"
     );
     let wt_out = Command::new("git")
         .arg("-C")
@@ -1738,7 +1759,7 @@ fn cli_swarm_errors_when_isolate_image_lacks_comms_label() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("project.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
 
@@ -1779,7 +1800,12 @@ exit 1
     let out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args(["swarm", "--no-prompt", project_file.to_str().unwrap()])
+        .args([
+            "swarm",
+            "--no-prompt",
+            tmp.path().to_str().unwrap(),
+            "feature/comms-label",
+        ])
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -1983,7 +2009,9 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
     // 1. Non-git directory is rejected by `ensure_git_repository` and `ai swarm`.
     let non_git = tmp.path().join("plain-dir");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("proj.yaml");
+    let project_dir = tmp.path().join("non-git-proj");
+    fs::create_dir_all(&project_dir).unwrap();
+    let project_file = project_dir.join("swarm.yaml");
     fs::create_dir_all(&non_git).unwrap();
     fs::write(
         &project_file,
@@ -2002,7 +2030,7 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
     let bin = env!("CARGO_BIN_EXE_ai");
     let cli_non_git = Command::new(bin)
         .env("HOME", &home)
-        .args(["swarm", "--dry-run", project_file.to_str().unwrap()])
+        .args(["swarm", "--dry-run", project_dir.to_str().unwrap(), "feature/non-git"])
         .output()
         .unwrap();
     assert!(!cli_non_git.status.success());
@@ -2023,7 +2051,9 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
         .to_string()
         .contains("has no commits yet"));
 
-    let unborn_proj = tmp.path().join("unborn.yaml");
+    let unborn_proj_dir = tmp.path().join("unborn-proj");
+    fs::create_dir_all(&unborn_proj_dir).unwrap();
+    let unborn_proj = unborn_proj_dir.join("swarm.yaml");
     fs::write(
         &unborn_proj,
         format!(
@@ -2035,7 +2065,7 @@ fn swarm_git_coordination_rejects_non_git_or_unborn_repo_and_manages_worktrees()
     .unwrap();
     let cli_unborn = Command::new(bin)
         .env("HOME", &home)
-        .args(["swarm", "--dry-run", unborn_proj.to_str().unwrap()])
+        .args(["swarm", "--dry-run", unborn_proj_dir.to_str().unwrap(), "feature/unborn"])
         .output()
         .unwrap();
     assert!(!cli_unborn.status.success());
@@ -2562,7 +2592,7 @@ fn cli_swarm_merges_into_configured_branch_and_resolves_conflicts_via_agent() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("team.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let scripts_dir = tmp.path().join("comms-scripts");
@@ -2603,30 +2633,35 @@ agents:
 
     let bin = env!("CARGO_BIN_EXE_ai");
 
-    // 1. `--dry-run` shows configured target branch and `--branch` CLI override.
+    // 1. `--dry-run` shows the CLI target branch and `.swarm/swarm.yaml` commit plan.
     let dry = Command::new(bin)
         .env("HOME", &home)
-        .args(["swarm", "--dry-run", project_file.to_str().unwrap()])
+        .args([
+            "swarm",
+            "--dry-run",
+            tmp.path().to_str().unwrap(),
+            "feature/widgets",
+        ])
         .output()
         .unwrap();
     assert!(dry.status.success(), "stderr: {}", String::from_utf8_lossy(&dry.stderr));
     let dry_stdout = String::from_utf8_lossy(&dry.stdout);
     assert!(dry_stdout.contains("target branch: feature/widgets"));
+    assert!(dry_stdout.contains(".swarm/swarm.yaml on branch 'feature/widgets'"));
     assert!(dry_stdout.contains("ISOLATE_SWARM_TARGET_BRANCH=feature/widgets"));
 
-    let dry_override = Command::new(bin)
+    let dry_other = Command::new(bin)
         .env("HOME", &home)
         .args([
             "swarm",
             "--dry-run",
-            "--branch",
+            tmp.path().to_str().unwrap(),
             "feature/cli-override",
-            project_file.to_str().unwrap(),
         ])
         .output()
         .unwrap();
-    assert!(dry_override.status.success());
-    assert!(String::from_utf8_lossy(&dry_override.stdout)
+    assert!(dry_other.status.success());
+    assert!(String::from_utf8_lossy(&dry_other.stdout)
         .contains("target branch: feature/cli-override"));
 
     // Fake docker script supporting coordinator, normal swarm workers (disjoint or conflicting via
@@ -2783,13 +2818,18 @@ exit 1
     let existing_path = std::env::var("PATH").unwrap_or_default();
     let path_env = format!("{}:{}", fake_bin.display(), existing_path);
 
-    // 2. Clean multi-agent swarm run: creates `feature/widgets`, merges both coders via host git
-    //    (no merge agent invoked), and deletes temporary `swarm/*` branches.
+    // 2. Clean multi-agent swarm run: creates `feature/widgets`, commits `.swarm/swarm.yaml`
+    //    first, merges both coders via host git (no merge agent invoked), and deletes temporary `swarm/*` branches.
     let clean_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
         .env("TEST_RUN_TAG", "clean")
-        .args(["swarm", "--no-prompt", project_file.to_str().unwrap()])
+        .args([
+            "swarm",
+            "--no-prompt",
+            tmp.path().to_str().unwrap(),
+            "feature/widgets",
+        ])
         .output()
         .unwrap();
     assert!(
@@ -2802,6 +2842,10 @@ exit 1
     assert!(clean_stdout.contains("Cleaned up 2 temporary swarm branch(es)."));
     assert!(!merge_agent_marker.exists(), "merge agent should not run on clean merge");
     assert_eq!(
+        git_in(&target_dir, &["show", "feature/widgets:.swarm/swarm.yaml"]),
+        fs::read_to_string(&project_file).unwrap()
+    );
+    assert_eq!(
         git_in(&target_dir, &["show", "feature/widgets:coder-1.txt"]).trim(),
         "work by coder-1"
     );
@@ -2811,9 +2855,9 @@ exit 1
     );
     assert!(git_in(&target_dir, &["branch", "--list", "swarm/*"]).trim().is_empty());
 
-    // 3. Conflicting multi-agent swarm run with `--branch feature/conflict-resolved`:
-    //    host merge hits conflict -> isolated merge agent runs -> resolves conflict and commits ->
-    //    creates `feature/conflict-resolved` and deletes temporary `swarm/*` branches!
+    // 3. Conflicting multi-agent swarm run with branch `feature/conflict-resolved`:
+    //    commits `.swarm/swarm.yaml` first -> host merge hits conflict -> isolated merge agent
+    //    runs -> resolves conflict and commits -> updates `feature/conflict-resolved` and deletes temporary `swarm/*` branches!
     let conflict_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
@@ -2822,9 +2866,8 @@ exit 1
         .args([
             "swarm",
             "--no-prompt",
-            "--branch",
+            tmp.path().to_str().unwrap(),
             "feature/conflict-resolved",
-            project_file.to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -3704,7 +3747,7 @@ fn cli_swarm_e2e_coordinator_enforces_limits_and_stops_running_container() {
     let home = tmp.path().join("home");
     let target_dir = tmp.path().join("workspace");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("limited.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let server_js = tmp.path().join("server.js");
@@ -3882,7 +3925,12 @@ exit 1
     let out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args(["swarm", "--no-prompt", project_file.to_str().unwrap()])
+        .args([
+            "swarm",
+            "--no-prompt",
+            tmp.path().to_str().unwrap(),
+            "feature/coord-verified",
+        ])
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);

@@ -12,7 +12,9 @@ use crate::isolate::runner::{
 };
 use crate::mcp::{render_mcp_prompt_section, McpServerPromptInfo};
 use crate::project::ResolvedAgentInstance;
-use crate::usage::{AgyStreamParser, InvocationOutcomeStatus, TokenUsage, TokenUsageTracker};
+use crate::usage::{
+    AgentStreamLine, AgyStreamParser, InvocationOutcomeStatus, TokenUsage, TokenUsageTracker,
+};
 use anyhow::{bail, Result};
 use serde::Deserialize;
 use std::io::{self, Write};
@@ -162,7 +164,8 @@ pub fn render_git_coordination_prompt_section(gc: &SwarmGitContext) -> String {
         ));
         if let Some(target) = &gc.target_branch {
             out.push_str(&format!(
-                "- When the swarm finishes, completed branches will be merged into `{target}` automatically; keep committing directly onto `{branch}`.\n"
+                "- The project specification for this swarm run is recorded at `.swarm/swarm.yaml`; do NOT modify or delete `.swarm/swarm.yaml`.\n\
+                 - When the swarm finishes, completed branches will be merged into `{target}` automatically; keep committing directly onto `{branch}`.\n"
             ));
         }
         out.push_str(
@@ -989,9 +992,15 @@ where
         let mut status_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
         let run_out_res = {
             let mut on_line = |line: &str| {
-                parser.push_line(line, |text_line| {
-                    if let Some(visible) = status_filter.filter_line(text_line) {
-                        let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                parser.push_line_events(line, |event| match event {
+                    AgentStreamLine::Text(text_line) => {
+                        if let Some(visible) = status_filter.filter_line(text_line) {
+                            let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                            let _ = log.flush();
+                        }
+                    }
+                    AgentStreamLine::Activity(activity) => {
+                        let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {activity}");
                         let _ = log.flush();
                     }
                 });
@@ -1685,9 +1694,15 @@ where
         let mut status_filter = StatusBlockLineFilter::new(STATUS_OPEN_TAG, STATUS_CLOSE_TAG);
         let run_out_res = {
             let mut on_line = |line: &str| {
-                parser.push_line(line, |text_line| {
-                    if let Some(visible) = status_filter.filter_line(text_line) {
-                        let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                parser.push_line_events(line, |event| match event {
+                    AgentStreamLine::Text(text_line) => {
+                        if let Some(visible) = status_filter.filter_line(text_line) {
+                            let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {visible}");
+                            let _ = log.flush();
+                        }
+                    }
+                    AgentStreamLine::Activity(activity) => {
+                        let _ = writeln!(log, "{log_prefix}   [iter {iteration}] {activity}");
                         let _ = log.flush();
                     }
                 });

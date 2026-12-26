@@ -5,12 +5,15 @@ use std::collections::BTreeSet;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Filename inside `.git/` where the agent's prepared commit message is saved.
 pub const COMMIT_MSG_FILENAME: &str = "AI_AGENT_COMMIT_MSG";
+
+/// Relative path inside a git repository where `ai swarm` commits each run's `swarm.yaml`.
+pub const SWARM_PROJECT_REL_PATH: &str = ".swarm/swarm.yaml";
 
 /// Snapshot of git working tree state for the target working directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -415,6 +418,17 @@ pub struct GitRepoInfo {
     pub initially_dirty: bool,
 }
 
+impl GitRepoInfo {
+    /// Returns a copy of this repository metadata with `base_head` / `base_head_short` updated
+    /// (for example after committing `.swarm/swarm.yaml` onto the target branch).
+    pub fn with_base_head(&self, base_head: String, base_head_short: String) -> Self {
+        let mut next = self.clone();
+        next.base_head = base_head;
+        next.base_head_short = base_head_short;
+        next
+    }
+}
+
 /// Validates that `branch` is a safe, well-formed git local branch name (matching
 /// `git check-ref-format --branch`).
 pub fn validate_branch_name(branch: &str) -> Result<()> {
@@ -560,6 +574,10 @@ pub struct SwarmGitPlan {
     pub run_id: String,
     pub repo: GitRepoInfo,
     pub worktrees_root: PathBuf,
+    /// Directory mounted read-only for the coordinator and `readonly: true` workers.
+    /// Defaults to `repo.repo_root`, or points to a detached worktree checked out at
+    /// `repo.base_head` when the host working tree is on a different commit or dirty.
+    pub readonly_root: PathBuf,
     pub workspaces: Vec<SwarmAgentGitWorkspace>,
     pub target_branch: Option<String>,
 }
@@ -584,6 +602,7 @@ pub struct SwarmBranchOutcome {
 /// branches that contain commits.
 pub struct SwarmGitGuard {
     plan: SwarmGitPlan,
+    readonly_worktree: Option<PathBuf>,
     created_worktrees: Vec<(PathBuf, String)>,
     cleaned_up: bool,
 }
@@ -765,10 +784,12 @@ impl SwarmGitPlan {
             })
             .collect();
 
+        let readonly_root = repo.repo_root.clone();
         Self {
             run_id,
             repo,
             worktrees_root,
+            readonly_root,
             workspaces,
             target_branch: None,
         }
@@ -783,11 +804,13 @@ impl SwarmGitPlan {
             "ai-swarm-{}-{run_id}-{seq}",
             std::process::id()
         ));
+        let readonly_root = repo.repo_root.clone();
 
         Self {
             run_id,
             repo,
             worktrees_root,
+            readonly_root,
             workspaces: Vec::new(),
             target_branch,
         }
@@ -800,9 +823,9 @@ impl SwarmGitPlan {
     }
 
     /// Returns extra read-only bind mounts needed for a read-only agent (such as the coordinator)
-    /// running at `repo.repo_root`.
+    /// running at `self.readonly_root`.
     pub fn extra_mounts_for_readonly_root(&self) -> Vec<ExtraMount> {
-        if self.repo.git_common_dir.starts_with(&self.repo.repo_root) {
+        if self.repo.git_common_dir.starts_with(&self.readonly_root) {
             return Vec::new();
         }
         vec![ExtraMount {
@@ -873,9 +896,87 @@ impl SwarmGitGuard {
         let plan = SwarmGitPlan::build_dynamic(repo, target_branch);
         Self {
             plan,
+            readonly_worktree: None,
             created_worktrees: Vec::new(),
             cleaned_up: false,
         }
+    }
+
+    /// Creates a dynamic git guard like [`SwarmGitGuard::new_dynamic`], additionally checking out
+    /// a clean detached read-only worktree at `repo.base_head` whenever the host `repo_root` is
+    /// on a different commit or has uncommitted changes so the coordinator and read-only workers
+    /// always observe the exact tree of `repo.base_head`.
+    pub fn create_dynamic(repo: GitRepoInfo, target_branch: Option<String>) -> Result<Self> {
+        let mut plan = SwarmGitPlan::build_dynamic(repo, target_branch);
+        let host_head = run_git_stdout(&plan.repo.repo_root, &["rev-parse", "--verify", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let host_dirty = run_git_stdout(&plan.repo.repo_root, &["status", "--porcelain", "--", "."])
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(true);
+
+        let needs_detached_ro = host_head.as_deref() != Some(plan.repo.base_head.as_str()) || host_dirty;
+        let readonly_worktree = if needs_detached_ro {
+            let ro_seq = SWARM_GIT_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let ro_parent = std::env::temp_dir().join(format!(
+                "ai-swarm-ro-{}-{}-{ro_seq}",
+                std::process::id(),
+                plan.run_id
+            ));
+            fs::create_dir_all(&ro_parent).with_context(|| {
+                format!(
+                    "failed to create swarm read-only worktree directory '{}'",
+                    ro_parent.display()
+                )
+            })?;
+            fs::set_permissions(&ro_parent, fs::Permissions::from_mode(0o700)).with_context(
+                || {
+                    format!(
+                        "failed to set permissions on swarm read-only worktree directory '{}'",
+                        ro_parent.display()
+                    )
+                },
+            )?;
+            let ro_dir = ro_parent.join("worktree");
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&plan.repo.repo_root)
+                .args([
+                    "worktree",
+                    "add",
+                    "--detach",
+                    &ro_dir.to_string_lossy(),
+                    &plan.repo.base_head,
+                ])
+                .output()
+                .with_context(|| {
+                    format!(
+                        "failed to run 'git worktree add --detach' for read-only snapshot at '{}'",
+                        ro_dir.display()
+                    )
+                })?;
+            if !out.status.success() {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let _ = fs::remove_dir_all(&ro_parent);
+                bail!(
+                    "failed to create read-only snapshot worktree at '{}': {}",
+                    ro_dir.display(),
+                    stderr.trim()
+                );
+            }
+            let canonical_ro = fs::canonicalize(&ro_dir).unwrap_or(ro_dir);
+            plan.readonly_root = canonical_ro.clone();
+            Some(canonical_ro)
+        } else {
+            None
+        };
+
+        Ok(Self {
+            plan,
+            readonly_worktree,
+            created_worktrees: Vec::new(),
+            cleaned_up: false,
+        })
     }
 
     /// Dynamically allocates and creates a workspace (and isolated git worktree/branch if
@@ -892,7 +993,7 @@ impl SwarmGitGuard {
         if readonly {
             let ws = SwarmAgentGitWorkspace {
                 agent_name: agent_name.to_string(),
-                workdir: self.plan.repo.repo_root.clone(),
+                workdir: self.plan.readonly_root.clone(),
                 branch: None,
                 readonly: true,
             };
@@ -989,6 +1090,7 @@ impl SwarmGitGuard {
 
         let mut guard = Self {
             plan,
+            readonly_worktree: None,
             created_worktrees: Vec::new(),
             cleaned_up: false,
         };
@@ -1128,6 +1230,12 @@ impl SwarmGitGuard {
             });
         }
 
+        if let Some(ref ro_wt) = self.readonly_worktree {
+            remove_worktree(&repo_root, ro_wt);
+            if let Some(parent) = ro_wt.parent() {
+                let _ = fs::remove_dir_all(parent);
+            }
+        }
         let _ = fs::remove_dir_all(&self.plan.worktrees_root);
         prune_worktrees(&repo_root);
         self.cleaned_up = true;
@@ -1150,6 +1258,12 @@ impl Drop for SwarmGitGuard {
                 .unwrap_or(0);
             if commit_count == 0 {
                 delete_branch(repo_root, branch);
+            }
+        }
+        if let Some(ref ro_wt) = self.readonly_worktree {
+            remove_worktree(repo_root, ro_wt);
+            if let Some(parent) = ro_wt.parent() {
+                let _ = fs::remove_dir_all(parent);
             }
         }
         let _ = fs::remove_dir_all(&self.plan.worktrees_root);
@@ -1662,4 +1776,687 @@ where
         merged_branches,
         deleted_swarm_branches,
     })
+}
+
+/// Outcome of committing `swarm.yaml` to `.swarm/swarm.yaml` on a swarm target branch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmProjectCommitOutcome {
+    pub branch: String,
+    /// `true` if `branch` did not exist before this call and was created from `repo.base_head`.
+    pub branch_created: bool,
+    /// `true` if a new git commit was created; `false` if `.swarm/swarm.yaml` was already identical.
+    pub committed: bool,
+    /// Resulting commit SHA of `branch` (to be used as the base commit for swarm worktrees).
+    pub commit_sha: String,
+    pub commit_short: String,
+    /// Previous commit SHA of `branch` (or `repo.base_head` if `branch` was newly created).
+    pub previous_head: String,
+    pub previous_head_short: String,
+}
+
+/// Copies `raw_project_yaml` verbatim to `.swarm/swarm.yaml` and commits it onto `target_branch`
+/// inside an isolated temporary worktree.
+///
+/// - If `target_branch` does not exist yet, it is created from `repo.base_head`.
+/// - If `target_branch` already exists, the commit is placed on top of `target_branch`'s current tip.
+/// - If `target_branch` is currently checked out in a worktree, that worktree must have no
+///   uncommitted tracked changes (and no untracked `.swarm/swarm.yaml`), and is fast-forwarded
+///   cleanly once the commit succeeds.
+pub fn commit_swarm_project_yaml(
+    repo: &GitRepoInfo,
+    target_branch: &str,
+    raw_project_yaml: &str,
+    commit_message: Option<&str>,
+) -> Result<SwarmProjectCommitOutcome> {
+    validate_branch_name(target_branch)?;
+
+    let existed = branch_exists(&repo.repo_root, target_branch);
+    let checked_out_wt = if existed {
+        find_worktree_for_branch(&repo.repo_root, target_branch)
+    } else {
+        None
+    };
+
+    if let Some(ref wt_path) = checked_out_wt {
+        let dirty_tracked = run_git_stdout(
+            wt_path,
+            &["status", "--porcelain", "--untracked-files=no"],
+        )
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+        if dirty_tracked {
+            bail!(
+                "cannot commit '{}' onto branch '{}' because it is currently checked out with uncommitted changes in '{}'; commit or stash those changes, or switch branches",
+                SWARM_PROJECT_REL_PATH,
+                target_branch,
+                wt_path.display()
+            );
+        }
+        let dirty_project_file = run_git_stdout(
+            wt_path,
+            &["status", "--porcelain", "--", SWARM_PROJECT_REL_PATH],
+        )
+        .map(|s| !s.trim().is_empty())
+        .unwrap_or(false);
+        if dirty_project_file {
+            bail!(
+                "cannot commit '{}' onto branch '{}' because '{}' has uncommitted or untracked changes in '{}'",
+                SWARM_PROJECT_REL_PATH,
+                target_branch,
+                SWARM_PROJECT_REL_PATH,
+                wt_path.display()
+            );
+        }
+    }
+
+    let start_commit = if existed {
+        run_git_stdout(
+            &repo.repo_root,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{target_branch}^{{commit}}"),
+            ],
+        )
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("failed to resolve existing target branch '{target_branch}'"))?
+    } else {
+        repo.base_head.clone()
+    };
+    let start_commit_short =
+        run_git_stdout(&repo.repo_root, &["rev-parse", "--short", &start_commit])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| start_commit.chars().take(7).collect());
+
+    let seq = SWARM_GIT_RUN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let stamp = format_utc_run_stamp();
+    let wt_root = std::env::temp_dir().join(format!(
+        "ai-swarm-project-{}-{stamp}-{seq}",
+        std::process::id()
+    ));
+    let wt_workdir = wt_root.join("worktree");
+    let wt_guard = TempMergeWorktreeGuard::create_detached(
+        &repo.repo_root,
+        wt_root,
+        wt_workdir.clone(),
+        &start_commit,
+    )?;
+
+    let dest_path = wt_workdir.join(SWARM_PROJECT_REL_PATH);
+    if let Some(parent) = dest_path.parent() {
+        fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "failed to create directory '{}' for swarm project file",
+                parent.display()
+            )
+        })?;
+    }
+    fs::write(&dest_path, raw_project_yaml.as_bytes()).with_context(|| {
+        format!(
+            "failed to write '{}' in temporary worktree",
+            dest_path.display()
+        )
+    })?;
+
+    let add_out = Command::new("git")
+        .arg("-C")
+        .arg(&wt_workdir)
+        .args(["add", "-f", "--", SWARM_PROJECT_REL_PATH])
+        .output()
+        .context("failed to run 'git add' for .swarm/swarm.yaml")?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        bail!(
+            "failed to stage '{}': {}",
+            SWARM_PROJECT_REL_PATH,
+            stderr.trim()
+        );
+    }
+
+    let diff_status = Command::new("git")
+        .arg("-C")
+        .arg(&wt_workdir)
+        .args(["diff", "--cached", "--quiet", "--", SWARM_PROJECT_REL_PATH])
+        .status()
+        .context("failed to check staged changes for .swarm/swarm.yaml")?;
+
+    let (commit_sha, commit_short, committed) = if diff_status.success() {
+        if !existed {
+            let full_ref = format!("refs/heads/{target_branch}");
+            let upd = Command::new("git")
+                .arg("-C")
+                .arg(&repo.repo_root)
+                .args(["update-ref", &full_ref, &start_commit, ""])
+                .output()
+                .with_context(|| format!("failed to create git branch '{target_branch}'"))?;
+            if !upd.status.success() {
+                let stderr = String::from_utf8_lossy(&upd.stderr);
+                bail!(
+                    "failed to create target branch '{}': {}",
+                    target_branch,
+                    stderr.trim()
+                );
+            }
+        }
+        (start_commit.clone(), start_commit_short.clone(), false)
+    } else {
+        let default_msg = format!("swarm: record {SWARM_PROJECT_REL_PATH} for {target_branch}");
+        let msg = commit_message
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&default_msg);
+        let commit_out = Command::new("git")
+            .arg("-C")
+            .arg(&wt_workdir)
+            .args(["-c", "commit.gpgsign=false", "commit", "-m", msg])
+            .env("GIT_AUTHOR_NAME", "ai-swarm")
+            .env("GIT_AUTHOR_EMAIL", "swarm@swarm.local")
+            .env("GIT_COMMITTER_NAME", "ai-swarm")
+            .env("GIT_COMMITTER_EMAIL", "swarm@swarm.local")
+            .output()
+            .context("failed to commit .swarm/swarm.yaml")?;
+        if !commit_out.status.success() {
+            let stderr = String::from_utf8_lossy(&commit_out.stderr);
+            let stdout = String::from_utf8_lossy(&commit_out.stdout);
+            let detail = if !stderr.trim().is_empty() {
+                stderr.trim()
+            } else {
+                stdout.trim()
+            };
+            bail!("failed to commit '{}': {}", SWARM_PROJECT_REL_PATH, detail);
+        }
+
+        let new_head = run_git_stdout(&wt_workdir, &["rev-parse", "HEAD"])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .context("failed to read new HEAD after committing .swarm/swarm.yaml")?;
+        let new_head_short =
+            run_git_stdout(&repo.repo_root, &["rev-parse", "--short", &new_head])
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| new_head.chars().take(7).collect());
+
+        if let Some(ref wt_path) = checked_out_wt {
+            let ff_out = Command::new("git")
+                .arg("-C")
+                .arg(wt_path)
+                .args(["merge", "--ff-only", &new_head])
+                .output()
+                .with_context(|| {
+                    format!(
+                        "failed to fast-forward checked-out branch '{}' in '{}'",
+                        target_branch,
+                        wt_path.display()
+                    )
+                })?;
+            if !ff_out.status.success() {
+                let stderr = String::from_utf8_lossy(&ff_out.stderr);
+                bail!(
+                    "failed to fast-forward checked-out branch '{}' in '{}': {}",
+                    target_branch,
+                    wt_path.display(),
+                    stderr.trim()
+                );
+            }
+        } else {
+            let full_ref = format!("refs/heads/{target_branch}");
+            let old_oid = if existed { start_commit.as_str() } else { "" };
+            let upd = Command::new("git")
+                .arg("-C")
+                .arg(&repo.repo_root)
+                .args(["update-ref", &full_ref, &new_head, old_oid])
+                .output()
+                .with_context(|| format!("failed to update git ref '{full_ref}'"))?;
+            if !upd.status.success() {
+                let stderr = String::from_utf8_lossy(&upd.stderr);
+                bail!(
+                    "failed to update target branch '{}': {}",
+                    target_branch,
+                    stderr.trim()
+                );
+            }
+        }
+
+        (new_head, new_head_short, true)
+    };
+
+    drop(wt_guard);
+
+    Ok(SwarmProjectCommitOutcome {
+        branch: target_branch.to_string(),
+        branch_created: !existed,
+        committed,
+        commit_sha,
+        commit_short,
+        previous_head: start_commit,
+        previous_head_short: start_commit_short,
+    })
+}
+
+/// A single historical `.swarm/swarm.yaml` commit read from git history for `ai reswarm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmProjectHistoryEntry {
+    pub commit_sha: String,
+    pub commit_short: String,
+    pub subject: String,
+    pub yaml_content: String,
+}
+
+/// Chronological history of `.swarm/swarm.yaml` on a git ref, ready to replay via `ai reswarm`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SwarmProjectHistory {
+    pub source_ref: String,
+    pub source_head: String,
+    /// First parent of the earliest `.swarm/swarm.yaml` commit, if not a root commit.
+    pub default_base_commit: Option<String>,
+    pub default_base_commit_short: Option<String>,
+    /// Chronological list (oldest to newest) of historical `.swarm/swarm.yaml` snapshots.
+    pub entries: Vec<SwarmProjectHistoryEntry>,
+}
+
+/// Resolves a git ref to its full commit SHA and short SHA.
+pub fn resolve_git_commit(repo_root: &Path, git_ref: &str) -> Result<(String, String)> {
+    let trimmed = git_ref.trim();
+    if trimmed.is_empty() {
+        bail!("git ref cannot be empty");
+    }
+    let verify_arg = format!("{trimmed}^{{commit}}");
+    let full = run_git_stdout(repo_root, &["rev-parse", "--verify", &verify_arg])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .with_context(|| {
+            format!(
+                "git ref '{}' does not resolve to a commit in '{}'",
+                trimmed,
+                repo_root.display()
+            )
+        })?;
+    let short = run_git_stdout(repo_root, &["rev-parse", "--short", &full])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| full.chars().take(7).collect());
+    Ok((full, short))
+}
+
+/// Reads the chronological history of `.swarm/swarm.yaml` reachable from `source_ref`.
+///
+/// Works cleanly across merge commits, squash merges, and rebase merges, skipping commits
+/// that deleted `.swarm/swarm.yaml`.
+pub fn collect_swarm_project_history(
+    repo_root: &Path,
+    source_ref: &str,
+) -> Result<SwarmProjectHistory> {
+    let (source_head, _) = resolve_git_commit(repo_root, source_ref)?;
+
+    let log_out = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args([
+            "log",
+            "--topo-order",
+            "--reverse",
+            "--format=%H%x1f%h%x1f%s",
+            &source_head,
+            "--",
+            SWARM_PROJECT_REL_PATH,
+        ])
+        .output()
+        .with_context(|| {
+            format!(
+                "failed to inspect git history of '{}' in '{}'",
+                SWARM_PROJECT_REL_PATH,
+                repo_root.display()
+            )
+        })?;
+    if !log_out.status.success() {
+        let stderr = String::from_utf8_lossy(&log_out.stderr);
+        bail!(
+            "failed to read git history of '{}' at '{}': {}",
+            SWARM_PROJECT_REL_PATH,
+            source_ref,
+            stderr.trim()
+        );
+    }
+
+    let raw_log = String::from_utf8_lossy(&log_out.stdout);
+    let mut entries = Vec::new();
+    for line in raw_log.lines() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let mut parts = line.splitn(3, '\x1f');
+        let Some(commit_sha) = parts.next().map(str::trim).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let commit_short = parts
+            .next()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| commit_sha.chars().take(7).collect());
+        let subject = parts.next().unwrap_or_default().trim().to_string();
+
+        let blob_spec = format!("{commit_sha}:{SWARM_PROJECT_REL_PATH}");
+        let show_out = Command::new("git")
+            .arg("-C")
+            .arg(repo_root)
+            .args(["show", &blob_spec])
+            .output()
+            .with_context(|| format!("failed to run 'git show {blob_spec}'"))?;
+        if !show_out.status.success() {
+            // File was deleted in this commit; skip it.
+            continue;
+        }
+        let yaml_content = String::from_utf8(show_out.stdout).with_context(|| {
+            format!(
+                "'{}' at commit {} is not valid UTF-8",
+                SWARM_PROJECT_REL_PATH, commit_short
+            )
+        })?;
+
+        entries.push(SwarmProjectHistoryEntry {
+            commit_sha: commit_sha.to_string(),
+            commit_short,
+            subject,
+            yaml_content,
+        });
+    }
+
+    if entries.is_empty() {
+        bail!(
+            "no history found for '{}' reachable from '{}' in '{}'",
+            SWARM_PROJECT_REL_PATH,
+            source_ref,
+            repo_root.display()
+        );
+    }
+
+    let first_parent_spec = format!("{}^1", entries[0].commit_sha);
+    let default_base_commit =
+        run_git_stdout(repo_root, &["rev-parse", "--verify", &first_parent_spec])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+    let default_base_commit_short = default_base_commit.as_deref().map(|sha| {
+        run_git_stdout(repo_root, &["rev-parse", "--short", sha])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| sha.chars().take(7).collect())
+    });
+
+    Ok(SwarmProjectHistory {
+        source_ref: source_ref.to_string(),
+        source_head,
+        default_base_commit,
+        default_base_commit_short,
+        entries,
+    })
+}
+
+/// Creates a brand-new `target_branch` in `repo_root` for `ai reswarm` without modifying the
+/// current working tree or `HEAD`.
+///
+/// - Fails if `target_branch` already exists.
+/// - If `base_commit` is `Some(sha)`, points `target_branch` at `sha`.
+/// - If `base_commit` is `None`, creates an empty orphan initial commit and points `target_branch`
+///   at it.
+pub fn create_reswarm_branch_in_repo(
+    repo_root: &Path,
+    target_branch: &str,
+    base_commit: Option<&str>,
+) -> Result<(String, String)> {
+    validate_branch_name(target_branch)?;
+    if branch_exists(repo_root, target_branch) {
+        bail!(
+            "target branch '{}' already exists in '{}'; choose a new branch name for 'ai reswarm'",
+            target_branch,
+            repo_root.display()
+        );
+    }
+
+    let start_sha = match base_commit {
+        Some(base) => {
+            let (full, _) = resolve_git_commit(repo_root, base)?;
+            full
+        }
+        None => {
+            let tree_out = Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .arg("mktree")
+                .stdin(Stdio::null())
+                .output()
+                .context("failed to run 'git mktree' for empty reswarm base")?;
+            if !tree_out.status.success() {
+                let stderr = String::from_utf8_lossy(&tree_out.stderr);
+                bail!("failed to create empty git tree for reswarm: {}", stderr.trim());
+            }
+            let empty_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+            let commit_msg = format!("reswarm: initialize empty base for {target_branch}");
+            let commit_out = Command::new("git")
+                .arg("-C")
+                .arg(repo_root)
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "commit-tree",
+                    &empty_tree,
+                    "-m",
+                    &commit_msg,
+                ])
+                .env("GIT_AUTHOR_NAME", "ai-swarm")
+                .env("GIT_AUTHOR_EMAIL", "swarm@swarm.local")
+                .env("GIT_COMMITTER_NAME", "ai-swarm")
+                .env("GIT_COMMITTER_EMAIL", "swarm@swarm.local")
+                .output()
+                .context("failed to run 'git commit-tree' for empty reswarm base")?;
+            if !commit_out.status.success() {
+                let stderr = String::from_utf8_lossy(&commit_out.stderr);
+                bail!(
+                    "failed to create empty initial commit for reswarm: {}",
+                    stderr.trim()
+                );
+            }
+            String::from_utf8_lossy(&commit_out.stdout).trim().to_string()
+        }
+    };
+
+    let full_ref = format!("refs/heads/{target_branch}");
+    let upd = Command::new("git")
+        .arg("-C")
+        .arg(repo_root)
+        .args(["update-ref", &full_ref, &start_sha, ""])
+        .output()
+        .with_context(|| format!("failed to create branch '{target_branch}'"))?;
+    if !upd.status.success() {
+        let stderr = String::from_utf8_lossy(&upd.stderr);
+        bail!(
+            "failed to create reswarm branch '{}': {}",
+            target_branch,
+            stderr.trim()
+        );
+    }
+
+    let short = run_git_stdout(repo_root, &["rev-parse", "--short", &start_sha])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| start_sha.chars().take(7).collect());
+    Ok((start_sha, short))
+}
+
+/// Initializes a fresh git repository at `dest_dir` on `target_branch` for `ai reswarm --dest`,
+/// optionally seeding its initial commit with the snapshot tree of `base_commit` from
+/// `source_repo_root` (with zero prior git history).
+pub fn init_reswarm_dest_repo(
+    source_repo_root: &Path,
+    dest_dir: &Path,
+    target_branch: &str,
+    base_commit: Option<&str>,
+) -> Result<GitRepoInfo> {
+    validate_branch_name(target_branch)?;
+
+    if dest_dir.exists() {
+        if !dest_dir.is_dir() {
+            bail!(
+                "destination '{}' already exists and is not a directory",
+                dest_dir.display()
+            );
+        }
+        let mut entries = fs::read_dir(dest_dir).with_context(|| {
+            format!(
+                "failed to inspect destination directory '{}'",
+                dest_dir.display()
+            )
+        })?;
+        if entries.next().transpose()?.is_some() {
+            bail!(
+                "destination directory '{}' already exists and is not empty",
+                dest_dir.display()
+            );
+        }
+    } else {
+        fs::create_dir_all(dest_dir).with_context(|| {
+            format!(
+                "failed to create destination directory '{}'",
+                dest_dir.display()
+            )
+        })?;
+    }
+
+    let init_out = Command::new("git")
+        .arg("-C")
+        .arg(dest_dir)
+        .arg("init")
+        .output()
+        .with_context(|| format!("failed to run 'git init' in '{}'", dest_dir.display()))?;
+    if !init_out.status.success() {
+        let stderr = String::from_utf8_lossy(&init_out.stderr);
+        bail!(
+            "git init failed in '{}': {}",
+            dest_dir.display(),
+            stderr.trim()
+        );
+    }
+
+    let sym_out = Command::new("git")
+        .arg("-C")
+        .arg(dest_dir)
+        .args(["symbolic-ref", "HEAD", &format!("refs/heads/{target_branch}")])
+        .output()
+        .context("failed to set initial branch in destination repo")?;
+    if !sym_out.status.success() {
+        let stderr = String::from_utf8_lossy(&sym_out.stderr);
+        bail!(
+            "failed to set initial branch '{}' in '{}': {}",
+            target_branch,
+            dest_dir.display(),
+            stderr.trim()
+        );
+    }
+
+    for (key, val) in [("user.name", "ai-swarm"), ("user.email", "swarm@swarm.local")] {
+        let cfg = Command::new("git")
+            .arg("-C")
+            .arg(dest_dir)
+            .args(["config", key, val])
+            .output()
+            .with_context(|| format!("failed to set git config {key} in destination repo"))?;
+        if !cfg.status.success() {
+            let stderr = String::from_utf8_lossy(&cfg.stderr);
+            bail!("git config {key} failed: {}", stderr.trim());
+        }
+    }
+
+    let init_msg = if let Some(base_sha) = base_commit {
+        let (resolved_sha, short_sha) = resolve_git_commit(source_repo_root, base_sha)?;
+        let has_files = run_git_stdout(
+            source_repo_root,
+            &["ls-tree", "-r", "--name-only", &resolved_sha],
+        )
+        .is_some_and(|s| !s.trim().is_empty());
+
+        if has_files {
+            let mut archive_child = Command::new("git")
+                .arg("-C")
+                .arg(source_repo_root)
+                .args(["archive", "--format=tar", &resolved_sha])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .context("failed to spawn 'git archive' to seed reswarm destination")?;
+            let archive_stdout = archive_child
+                .stdout
+                .take()
+                .context("failed to capture stdout from 'git archive'")?;
+            let tar_out = Command::new("tar")
+                .arg("-x")
+                .arg("-C")
+                .arg(dest_dir)
+                .stdin(Stdio::from(archive_stdout))
+                .output()
+                .context("failed to run 'tar' to extract reswarm base snapshot")?;
+            let archive_out = archive_child
+                .wait_with_output()
+                .context("failed waiting for 'git archive'")?;
+            if !archive_out.status.success() {
+                let stderr = String::from_utf8_lossy(&archive_out.stderr);
+                bail!(
+                    "git archive failed for base commit {}: {}",
+                    short_sha,
+                    stderr.trim()
+                );
+            }
+            if !tar_out.status.success() {
+                let stderr = String::from_utf8_lossy(&tar_out.stderr);
+                bail!(
+                    "tar extraction failed in '{}': {}",
+                    dest_dir.display(),
+                    stderr.trim()
+                );
+            }
+        }
+        format!("reswarm: initialize base from {short_sha}")
+    } else {
+        format!("reswarm: initialize empty base for {target_branch}")
+    };
+
+    let add_out = Command::new("git")
+        .arg("-C")
+        .arg(dest_dir)
+        .args(["add", "-A", "--", "."])
+        .output()
+        .context("failed to run 'git add' in destination repo")?;
+    if !add_out.status.success() {
+        let stderr = String::from_utf8_lossy(&add_out.stderr);
+        bail!("git add failed in destination repo: {}", stderr.trim());
+    }
+
+    let commit_out = Command::new("git")
+        .arg("-C")
+        .arg(dest_dir)
+        .args([
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "--allow-empty",
+            "-m",
+            &init_msg,
+        ])
+        .env("GIT_AUTHOR_NAME", "ai-swarm")
+        .env("GIT_AUTHOR_EMAIL", "swarm@swarm.local")
+        .env("GIT_COMMITTER_NAME", "ai-swarm")
+        .env("GIT_COMMITTER_EMAIL", "swarm@swarm.local")
+        .output()
+        .context("failed to create initial commit in destination repo")?;
+    if !commit_out.status.success() {
+        let stderr = String::from_utf8_lossy(&commit_out.stderr);
+        bail!(
+            "initial git commit failed in '{}': {}",
+            dest_dir.display(),
+            stderr.trim()
+        );
+    }
+
+    ensure_git_repository(dest_dir)
 }

@@ -436,10 +436,52 @@ impl Invocation {
     pub fn run_capturing_stdout_cancellable_with_line_cb<F>(
         &self,
         cancel: Option<&CancelToken>,
-        mut on_line: F,
+        on_line: F,
     ) -> Result<RunOutput>
     where
         F: FnMut(&str),
+    {
+        self.run_capturing_output_inner(cancel, on_line, None::<fn(&str)>)
+    }
+
+    /// Runs the container invocation as a child process with stdin closed, capturing `stdout`
+    /// while streaming completed `stdout` lines to `on_stdout_line` and completed `stderr` lines
+    /// to `on_stderr_line` in real time.
+    pub fn run_capturing_output_with_cbs<FOut, FErr>(
+        &self,
+        on_stdout_line: FOut,
+        on_stderr_line: FErr,
+    ) -> Result<RunOutput>
+    where
+        FOut: FnMut(&str),
+        FErr: FnMut(&str) + Send,
+    {
+        self.run_capturing_output_cancellable_with_cbs(None, on_stdout_line, on_stderr_line)
+    }
+
+    /// Like [`Invocation::run_capturing_output_with_cbs`], supporting live cancellation via `cancel`.
+    pub fn run_capturing_output_cancellable_with_cbs<FOut, FErr>(
+        &self,
+        cancel: Option<&CancelToken>,
+        on_stdout_line: FOut,
+        on_stderr_line: FErr,
+    ) -> Result<RunOutput>
+    where
+        FOut: FnMut(&str),
+        FErr: FnMut(&str) + Send,
+    {
+        self.run_capturing_output_inner(cancel, on_stdout_line, Some(on_stderr_line))
+    }
+
+    fn run_capturing_output_inner<FOut, FErr>(
+        &self,
+        cancel: Option<&CancelToken>,
+        mut on_stdout_line: FOut,
+        on_stderr_line: Option<FErr>,
+    ) -> Result<RunOutput>
+    where
+        FOut: FnMut(&str),
+        FErr: FnMut(&str) + Send,
     {
         if cancel.is_some_and(|c| c.is_cancelled()) {
             return Ok(RunOutput {
@@ -451,14 +493,19 @@ impl Invocation {
 
         self.ensure_create_dirs()?;
 
+        let pipe_stderr = on_stderr_line.is_some();
         let mut cmd = Command::new(&self.program);
         cmd.args(&self.args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(if pipe_stderr {
+                Stdio::piped()
+            } else {
+                Stdio::inherit()
+            });
         if cancel.is_some() {
             // Put cancellable children in their own process group so stopping kills any
-            // subprocesses holding stdout open immediately.
+            // subprocesses holding stdout/stderr open immediately.
             // SAFETY: `setpgid(0, 0)` is async-signal-safe and only affects the spawned child.
             unsafe {
                 cmd.pre_exec(|| {
@@ -499,34 +546,66 @@ impl Invocation {
         }
 
         let mut stdout_buf = String::new();
-        let read_result: Result<()> = (|| {
-            if let Some(child_stdout) = child.stdout.take() {
-                let mut reader = BufReader::new(child_stdout);
-                let mut line_bytes = Vec::new();
-                loop {
-                    line_bytes.clear();
-                    match reader.read_until(b'\n', &mut line_bytes) {
-                        Ok(0) => break,
-                        Ok(_) => {
-                            let line = String::from_utf8_lossy(&line_bytes);
-                            stdout_buf.push_str(&line);
-                            let trimmed_line = line.trim_end_matches(['\r', '\n']);
-                            on_line(trimmed_line);
+        let child_stdout = child.stdout.take();
+        let child_stderr = child.stderr.take();
+        let program_name = self.program.as_str();
+
+        let read_result: Result<()> = std::thread::scope(|scope| {
+            let stderr_handle = match (child_stderr, on_stderr_line) {
+                (Some(stderr_pipe), Some(mut err_cb)) => Some(scope.spawn(move || {
+                    let mut reader = BufReader::new(stderr_pipe);
+                    let mut line_bytes = Vec::new();
+                    loop {
+                        line_bytes.clear();
+                        match reader.read_until(b'\n', &mut line_bytes) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let line = String::from_utf8_lossy(&line_bytes);
+                                let trimmed = line.trim_end_matches(['\r', '\n']);
+                                err_cb(trimmed);
+                            }
+                            Err(_) => break,
                         }
-                        Err(_) if cancel.is_some_and(|c| c.is_cancelled()) => break,
-                        Err(e) => {
-                            return Err(e).with_context(|| {
-                                format!(
-                                    "failed reading stdout from container runtime '{}'",
-                                    self.program
-                                )
-                            });
+                    }
+                })),
+                _ => None,
+            };
+
+            let stdout_res: Result<()> = (|| {
+                if let Some(stdout_pipe) = child_stdout {
+                    let mut reader = BufReader::new(stdout_pipe);
+                    let mut line_bytes = Vec::new();
+                    loop {
+                        line_bytes.clear();
+                        match reader.read_until(b'\n', &mut line_bytes) {
+                            Ok(0) => break,
+                            Ok(_) => {
+                                let line = String::from_utf8_lossy(&line_bytes);
+                                stdout_buf.push_str(&line);
+                                let trimmed_line = line.trim_end_matches(['\r', '\n']);
+                                on_stdout_line(trimmed_line);
+                            }
+                            Err(_) if cancel.is_some_and(|c| c.is_cancelled()) => break,
+                            Err(e) => {
+                                return Err(e).with_context(|| {
+                                    format!(
+                                        "failed reading stdout from container runtime '{}'",
+                                        program_name
+                                    )
+                                });
+                            }
                         }
                     }
                 }
+                Ok(())
+            })();
+
+            if let Some(handle) = stderr_handle {
+                let _ = handle.join();
             }
-            Ok(())
-        })();
+
+            stdout_res
+        });
 
         let status = child.wait().with_context(|| {
             format!(

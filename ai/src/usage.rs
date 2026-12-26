@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::Path;
@@ -87,6 +87,15 @@ pub struct AgyInvocationOutput {
 /// Alias for [`AgyInvocationOutput`] representing parsed output from any supported agent (`agy` or `pi`).
 pub type AgentInvocationOutput = AgyInvocationOutput;
 
+/// Live output event emitted while streaming an agent's stdout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgentStreamLine<'a> {
+    /// Completed line of visible assistant text.
+    Text(&'a str),
+    /// Live non-text activity event (for example, `[tool] read_file`).
+    Activity(&'a str),
+}
+
 /// Streaming parser for `agy --output-format stream-json` (and `--output-format json`),
 /// `pi --mode json` JSONL event streams, and plain-text output.
 ///
@@ -105,6 +114,7 @@ pub struct AgyStreamParser {
     result_usage: Option<TokenUsage>,
     step_usage: BTreeMap<u64, TokenUsage>,
     anonymous_step_usage: Vec<TokenUsage>,
+    seen_tool_steps: BTreeSet<u64>,
     pi_assistant_texts: Vec<String>,
     pi_accumulated_usage: TokenUsage,
     pi_has_usage: bool,
@@ -126,11 +136,24 @@ impl AgyStreamParser {
         Self::default()
     }
 
-    /// Consumes a single stdout line from the `agy` process, invoking `on_text_line` for each
+    /// Consumes a single stdout line from the agent process, invoking `on_text_line` for each
     /// completed visible assistant text line.
     pub fn push_line<F>(&mut self, raw_line: &str, mut on_text_line: F)
     where
         F: FnMut(&str),
+    {
+        self.push_line_events(raw_line, |ev| {
+            if let AgentStreamLine::Text(line) = ev {
+                on_text_line(line);
+            }
+        });
+    }
+
+    /// Consumes a single stdout line from the agent process, invoking `on_event` for each
+    /// completed visible assistant text line and each live tool execution activity event.
+    pub fn push_line_events<F>(&mut self, raw_line: &str, mut on_event: F)
+    where
+        F: FnMut(AgentStreamLine<'_>),
     {
         self.saw_any_line = true;
         let trimmed = raw_line.trim();
@@ -139,14 +162,14 @@ impl AgyStreamParser {
             if let Ok(serde_json::Value::Object(map)) =
                 serde_json::from_str::<serde_json::Value>(trimmed)
             {
-                if self.try_handle_json_object(&map, &mut on_text_line) {
+                if self.try_handle_json_object(&map, &mut on_event) {
                     return;
                 }
             }
         }
 
         if !self.saw_json_protocol || !trimmed.is_empty() {
-            on_text_line(raw_line);
+            on_event(AgentStreamLine::Text(raw_line));
         }
     }
 
@@ -234,10 +257,10 @@ impl AgyStreamParser {
     fn try_handle_json_object<F>(
         &mut self,
         map: &serde_json::Map<String, serde_json::Value>,
-        on_text_line: &mut F,
+        on_event: &mut F,
     ) -> bool
     where
-        F: FnMut(&str),
+        F: FnMut(AgentStreamLine<'_>),
     {
         if let Some(event) = map.get("event").and_then(serde_json::Value::as_str) {
             let recognized = matches!(event, "init" | "step_update" | "result" | "error")
@@ -281,7 +304,27 @@ impl AgyStreamParser {
                                 .get("text_delta")
                                 .and_then(serde_json::Value::as_str)
                             {
-                                self.push_text_delta(delta, on_text_line);
+                                self.push_text_delta(delta, &mut |line| {
+                                    on_event(AgentStreamLine::Text(line));
+                                });
+                            }
+                        } else if step_type == "tool" {
+                            if let Some(tool_name) = step
+                                .get("tool_name")
+                                .and_then(serde_json::Value::as_str)
+                                .filter(|s| !s.trim().is_empty())
+                            {
+                                let should_emit = match step
+                                    .get("step_index")
+                                    .and_then(serde_json::Value::as_u64)
+                                {
+                                    Some(idx) => self.seen_tool_steps.insert(idx),
+                                    None => true,
+                                };
+                                if should_emit {
+                                    let msg = format!("[tool] {tool_name}");
+                                    on_event(AgentStreamLine::Activity(&msg));
+                                }
                             }
                         }
                         if let Some(usage_val) = step.get("usage") {
@@ -324,7 +367,7 @@ impl AgyStreamParser {
         // Pi `--mode json` JSONL event stream:
         // `{"type":"session"|"agent_start"|"turn_start"|"message_start"|"message_update"|"message_end"|"turn_end"|"agent_end"|...}`
         if let Some(pi_type) = map.get("type").and_then(serde_json::Value::as_str) {
-            if self.try_handle_pi_event(pi_type, map, on_text_line) {
+            if self.try_handle_pi_event(pi_type, map, on_event) {
                 return true;
             }
         }
@@ -348,10 +391,10 @@ impl AgyStreamParser {
         &mut self,
         pi_type: &str,
         map: &serde_json::Map<String, serde_json::Value>,
-        on_text_line: &mut F,
+        on_event: &mut F,
     ) -> bool
     where
-        F: FnMut(&str),
+        F: FnMut(AgentStreamLine<'_>),
     {
         let recognized = match pi_type {
             "session" => {
@@ -395,6 +438,17 @@ impl AgyStreamParser {
             "turn_start" => {
                 self.pi_saw_assistant_msg_end_in_turn = false;
             }
+            "tool_execution_start" => {
+                if let Some(tool_name) = map
+                    .get("toolName")
+                    .or_else(|| map.get("tool_name"))
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    let msg = format!("[tool] {tool_name}");
+                    on_event(AgentStreamLine::Activity(&msg));
+                }
+            }
             "message_update" => {
                 if let Some(ame) = map
                     .get("assistantMessageEvent")
@@ -416,7 +470,9 @@ impl AgyStreamParser {
                                         self.accumulated_text.push('\n');
                                     }
                                 }
-                                self.push_text_delta(delta, on_text_line);
+                                self.push_text_delta(delta, &mut |line| {
+                                    on_event(AgentStreamLine::Text(line));
+                                });
                             }
                         }
                         "error" => {
@@ -447,7 +503,7 @@ impl AgyStreamParser {
                             let trailing =
                                 self.line_buf.trim_end_matches(['\r', '\n']).to_string();
                             self.line_buf.clear();
-                            on_text_line(&trailing);
+                            on_event(AgentStreamLine::Text(&trailing));
                         }
                         if !self.accumulated_text.is_empty() {
                             self.pi_needs_newline_before_delta = true;

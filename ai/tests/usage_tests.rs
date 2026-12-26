@@ -637,7 +637,8 @@ exit 1
             log_file.to_str().unwrap(),
             "--token-report",
             token_report_file.to_str().unwrap(),
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/merged-tokens",
         ])
         .output()
         .unwrap();
@@ -783,7 +784,8 @@ exit 1
             "--no-prompt",
             "--token-report",
             token_report_file.to_str().unwrap(),
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
+            "feature/token-error",
         ])
         .output()
         .unwrap();

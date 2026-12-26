@@ -9,21 +9,21 @@ use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Default agent command used when omitted in `project.yaml` or on the CLI.
+/// Default agent command used when omitted in `swarm.yaml` or on the CLI.
 pub const DEFAULT_AGENT_COMMAND: &str = "agy";
 
-/// Default coordinator agent name when omitted in `project.yaml`.
+/// Default coordinator agent name when omitted in `swarm.yaml`.
 pub const DEFAULT_COORDINATOR_NAME: &str = "coordinator";
 
-/// Default maximum coordinator turns when omitted in `project.yaml` and on the CLI.
+/// Default maximum coordinator turns when omitted in `swarm.yaml` and on the CLI.
 pub const DEFAULT_COORDINATOR_MAX_ITERATIONS: usize = 20;
 
 fn default_instance_count() -> usize {
     1
 }
 
-/// Default filename created by `ai project new` when no path is specified.
-pub const DEFAULT_PROJECT_FILENAME: &str = "project.yaml";
+/// Fixed filename for swarm project configuration files (`swarm.yaml`).
+pub const DEFAULT_PROJECT_FILENAME: &str = "swarm.yaml";
 
 /// Default target git branch written into newly created project YAML files.
 pub const DEFAULT_PROJECT_BRANCH: &str = "main";
@@ -34,7 +34,7 @@ pub const DEFAULT_PROJECT_PROMPT: &str = "Describe the task for the agent here."
 /// Default coordinator prompt written into newly created project YAML files.
 pub const DEFAULT_COORDINATOR_PROMPT: &str = "Break down the project goal, launch coder and reviewer workers within limits, track progress via comms and git, and finish once changes are verified.";
 
-/// A single role entry inside `project.yaml`'s `agents:` composition stanza.
+/// A single role entry inside `swarm.yaml`'s `agents:` composition stanza.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentCompositionEntry {
     /// Base name for this agent role (e.g. `coder`, `reviewer`).
@@ -60,7 +60,7 @@ pub struct AgentCompositionEntry {
     pub max_iterations: Option<usize>,
 }
 
-/// Global swarm limits configured in `project.yaml`'s `limits:` stanza.
+/// Global swarm limits configured in `swarm.yaml`'s `limits:` stanza.
 ///
 /// These limits are communicated to the coordinator agent and programmatically enforced by
 /// the host orchestrator independent of the coordinator.
@@ -75,7 +75,7 @@ pub struct SwarmLimitsConfig {
     pub max_total_agents: Option<usize>,
 }
 
-/// Optional coordinator agent settings configured in `project.yaml`'s `coordinator:` stanza.
+/// Optional coordinator agent settings configured in `swarm.yaml`'s `coordinator:` stanza.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CoordinatorConfig {
     /// Agent name for the coordinator (default: `"coordinator"`).
@@ -594,21 +594,62 @@ impl Default for NewProjectOptions {
     }
 }
 
+/// Resolves `swarm.yaml` inside an existing directory `dir` for commands like `ai swarm` and
+/// `ai review`.
+///
+/// Fails with a clear error if `dir` does not exist or is not a directory.
+pub fn resolve_project_file_in_dir(dir: &Path) -> Result<PathBuf> {
+    if !dir.exists() {
+        bail!(
+            "directory '{}' does not exist (expected a directory containing '{}')",
+            dir.display(),
+            DEFAULT_PROJECT_FILENAME
+        );
+    }
+    if !dir.is_dir() {
+        bail!(
+            "'{}' is not a directory; pass the directory containing '{}'",
+            dir.display(),
+            DEFAULT_PROJECT_FILENAME
+        );
+    }
+    Ok(dir.join(DEFAULT_PROJECT_FILENAME))
+}
+
+/// Resolves the target `swarm.yaml` path inside `dir` for `ai project new <DIR>`.
+///
+/// Allows `dir` to not exist yet (it will be created), but fails if `dir` already exists as a
+/// non-directory file.
+pub fn resolve_project_file_for_create(dir: &Path) -> Result<PathBuf> {
+    if dir.exists() && !dir.is_dir() {
+        bail!(
+            "'{}' exists and is not a directory; pass the directory where '{}' should be created",
+            dir.display(),
+            DEFAULT_PROJECT_FILENAME
+        );
+    }
+    Ok(dir.join(DEFAULT_PROJECT_FILENAME))
+}
+
 /// Derives a valid agent name from `path`'s file stem (or parent directory name if the file is
-/// named `project.yaml`), falling back to `"agent"`.
+/// named `swarm.yaml` or `project.yaml`), falling back to `"agent"`.
 pub fn derive_agent_name(path: &Path) -> String {
     let raw_stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or_default();
 
-    let candidate = if raw_stem.eq_ignore_ascii_case("project") {
+    let candidate = if raw_stem.eq_ignore_ascii_case("swarm")
+        || raw_stem.eq_ignore_ascii_case("project")
+    {
         path.parent()
             .and_then(|p| {
-                if p.as_os_str().is_empty() {
+                if p.as_os_str().is_empty() || p == Path::new(".") {
                     std::env::current_dir().ok()
-                } else {
+                } else if p.file_name().is_some() {
                     Some(p.to_path_buf())
+                } else {
+                    fs::canonicalize(p).ok()
                 }
             })
             .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
@@ -660,7 +701,19 @@ fn resolve_project_path(raw: &str, base_dir: &Path, home: &Path) -> Result<PathB
 pub fn load_project(path: &Path, home: &Path) -> Result<ResolvedProject> {
     let raw = fs::read_to_string(path)
         .with_context(|| format!("failed to read project file '{}'", path.display()))?;
-    let cfg: ProjectConfig = serde_yaml::from_str(&raw)
+    load_project_from_str(&raw, path, home)
+}
+
+/// Parses and resolves an `ai` project YAML document from an in-memory string `raw`,
+/// resolving relative `cwd` and `commdir` paths relative to `source_path`'s parent directory
+/// and expanding leading `~` using `home`.
+pub fn load_project_from_str(
+    raw: &str,
+    source_path: &Path,
+    home: &Path,
+) -> Result<ResolvedProject> {
+    let path = source_path;
+    let cfg: ProjectConfig = serde_yaml::from_str(raw)
         .with_context(|| format!("failed to parse project YAML at '{}'", path.display()))?;
 
     let base_dir = path.parent().unwrap_or_else(|| Path::new(""));
@@ -775,7 +828,7 @@ pub fn render_default_project_yaml(
     format!(
         concat!(
             "# AI project configuration\n",
-            "# Run with: ai swarm <this-file>   or   ai review <this-file>\n",
+            "# Run with: ai swarm <dir> <branch>   or   ai review <dir>\n",
             "\n",
             "name: {name_yaml}\n",
             "cwd: {cwd_yaml}\n",

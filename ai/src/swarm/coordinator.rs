@@ -14,7 +14,7 @@ use crate::swarm::{
     StatusBlockLineFilter, SyncPrefixedWriter,
 };
 use crate::usage::{
-    AgyStreamParser, InvocationOutcomeStatus, SwarmTokenReport, TokenUsageTracker,
+    AgentStreamLine, AgyStreamParser, InvocationOutcomeStatus, SwarmTokenReport, TokenUsageTracker,
 };
 use anyhow::{bail, Result};
 use serde::Deserialize;
@@ -1053,7 +1053,7 @@ pub fn build_first_coordinator_invocation(
     validate_agent_name(&opts.spec.coordinator.name)?;
 
     let mut container_ctx = ctx.clone();
-    container_ctx.cwd = git_plan.repo.repo_root.clone();
+    container_ctx.cwd = git_plan.readonly_root.clone();
     container_ctx.is_tty = false;
 
     let enforcer = SwarmLimitEnforcer::new(&opts.spec);
@@ -1267,7 +1267,7 @@ where
     let log_prefix = format!("[ai swarm:{coord_name}]");
 
     let mut coord_ctx = ctx.clone();
-    coord_ctx.cwd = git_guard.plan().repo.repo_root.clone();
+    coord_ctx.cwd = git_guard.plan().readonly_root.clone();
     coord_ctx.is_tty = false;
     let coord_overrides = effective_coordinator_overrides(opts, git_guard.plan());
 
@@ -1372,10 +1372,19 @@ where
             );
             let run_out_res = {
                 let mut on_line = |line: &str| {
-                    parser.push_line(line, |text_line| {
-                        if let Some(visible) = status_filter.filter_line(text_line) {
+                    parser.push_line_events(line, |event| match event {
+                        AgentStreamLine::Text(text_line) => {
+                            if let Some(visible) = status_filter.filter_line(text_line) {
+                                let mut guard =
+                                    shared_log.lock().unwrap_or_else(|p| p.into_inner());
+                                let _ =
+                                    writeln!(guard, "{log_prefix}   [turn {iteration}] {visible}");
+                                let _ = guard.flush();
+                            }
+                        }
+                        AgentStreamLine::Activity(activity) => {
                             let mut guard = shared_log.lock().unwrap_or_else(|p| p.into_inner());
-                            let _ = writeln!(guard, "{log_prefix}   [turn {iteration}] {visible}");
+                            let _ = writeln!(guard, "{log_prefix}   [turn {iteration}] {activity}");
                             let _ = guard.flush();
                         }
                     });

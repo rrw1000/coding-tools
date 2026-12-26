@@ -547,7 +547,7 @@ fn cli_review_e2e_dry_run_old_config_error_and_full_run() {
     let home = tmp.path().join("home");
     let repo = tmp.path().join("repo");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("rev-project.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let docker_log = tmp.path().join("docker.log");
@@ -644,7 +644,7 @@ exit 1
     let dry = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args(["review", "--dry-run", project_file.to_str().unwrap()])
+        .args(["review", "--dry-run", tmp.path().to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
@@ -688,7 +688,7 @@ exit 1
             report_file.to_str().unwrap(),
             "--log-file",
             log_file.to_str().unwrap(),
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -720,7 +720,7 @@ exit 1
     let old_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
-        .args(["review", project_file.to_str().unwrap()])
+        .args(["review", tmp.path().to_str().unwrap()])
         .output()
         .unwrap();
     assert!(!old_out.status.success());
@@ -741,7 +741,7 @@ exit 1
             "review",
             "--max-iterations",
             "0",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -753,7 +753,7 @@ exit 1
             "review",
             "--name",
             "bad/name",
-            project_file.to_str().unwrap(),
+            tmp.path().to_str().unwrap(),
         ])
         .output()
         .unwrap();
@@ -920,7 +920,7 @@ fn cli_review_transfers_keyring_credentials_from_host_via_secret_tool_and_cleans
     let runtime_dir = tmp.path().join("runtime");
     let repo = tmp.path().join("repo");
     let comm_dir = tmp.path().join("comms");
-    let project_file = tmp.path().join("project.yaml");
+    let project_file = tmp.path().join("swarm.yaml");
     let local_bin = home.join(".local/bin");
     let fake_bin = tmp.path().join("fake-bin");
     let captured_token_file = tmp.path().join("captured-token.txt");
@@ -1044,7 +1044,7 @@ exit 1
         .env("XDG_RUNTIME_DIR", &runtime_dir)
         .env_remove("DBUS_SESSION_BUS_ADDRESS")
         .env("PATH", &path_env)
-        .args(["review", project_file.to_str().unwrap()])
+        .args(["review", tmp.path().to_str().unwrap()])
         .output()
         .unwrap();
     assert!(
