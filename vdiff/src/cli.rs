@@ -29,18 +29,82 @@ impl std::fmt::Display for AgentKind {
     }
 }
 
+const SHORT_AFTER_HELP: &str = "\
+Examples:
+  vdiff HEAD                              Diff HEAD against its parent commit
+  vdiff feature/my-branch                 Diff branch against merge-base with main/master
+  vdiff main..feature/my-branch           Diff explicit two-dot range
+  vdiff main...feature/my-branch          Diff three-dot range (merge-base to tip)
+  vdiff feature/my-branch --base main     Diff against an explicit base ref
+  vdiff HEAD --repo /path/to/repo         Diff a repository other than the current directory
+  cargo run -- --repo /path/to/repo HEAD  Run via Cargo (put vdiff flags and <TARGET> after `--`)
+
+Run `vdiff --help` for full target resolution rules and all options.";
+
+const LONG_AFTER_HELP: &str = "\
+Target resolution:
+  vdiff accepts exactly ONE positional argument: <TARGET>.
+  - Single commit / tag / HEAD: diffs against its parent (or empty tree for root commits).
+  - Branch name (local or remote): diffs from merge-base(<default-branch>, <TARGET>) to <TARGET>.
+  - Two-dot range `A..B`: diffs directly from A to B.
+  - Three-dot range `A...B`: diffs from merge-base(A, B) to B.
+
+Common mistakes:
+  - Do not pass two refs positionally (e.g. `vdiff main feature`).
+    Use `vdiff main..feature`, `vdiff main...feature`, or `vdiff feature --base main`.
+  - Do not pass a repository path positionally (e.g. `vdiff /path/to/repo feature`).
+    Use `vdiff --repo /path/to/repo feature`.
+  - When invoking via `cargo run`, place Cargo flags before `--` and all vdiff flags/target after `--`.
+
+Examples:
+  vdiff HEAD
+  vdiff a1b2c3d
+  vdiff feature/my-branch
+  vdiff main..feature/my-branch
+  vdiff main...feature/my-branch
+  vdiff feature/my-branch --base main
+  vdiff HEAD --repo /path/to/repo --port 8080 --no-open
+  vdiff HEAD --agent agy
+
+Running via Cargo:
+  cargo run -- feature/my-branch
+  cargo run -- --repo /path/to/repo feature/my-branch
+  cargo run -- --base main --no-open feature/my-branch";
+
 /// Browser-based git diff viewer with dependency analysis, LLM summaries, and coding agent insights.
 #[derive(Clone, Parser)]
-#[command(name = "vdiff", version, about)]
+#[command(
+    name = "vdiff",
+    version,
+    about,
+    after_help = SHORT_AFTER_HELP,
+    after_long_help = LONG_AFTER_HELP
+)]
 pub struct Cli {
     /// Target git commit SHA, branch name, tag, HEAD, or range (A..B or A...B).
+    #[arg(
+        long_help = "\
+Target git commit SHA, branch name, tag, HEAD, or range (A..B or A...B).
+
+Pass a single positional target:
+  - Branch (e.g. `feature/foo`): diffs against merge-base with main/master
+  - Commit / tag / `HEAD`: diffs against its parent commit
+  - Range (`A..B` or `A...B`): diffs across the specified range
+
+To specify a custom base ref or repository path, use `--base <REF>` or `--repo <PATH>`
+rather than adding extra positional arguments."
+    )]
     pub target: String,
 
     /// Explicit base git ref to diff against (cannot be combined with range syntax in TARGET).
+    ///
+    /// Example: `vdiff feature/foo --base main` (do not pass the base ref as a second positional argument).
     #[arg(long)]
     pub base: Option<String>,
 
     /// Path to the git repository (defaults to current directory).
+    ///
+    /// Example: `vdiff --repo /path/to/repo feature/foo` (do not pass the path positionally).
     #[arg(long, default_value = ".")]
     pub repo: PathBuf,
 
@@ -119,5 +183,29 @@ impl fmt::Debug for Cli {
             .field("openai_base_url", &self.openai_base_url)
             .field("openai_model", &self.openai_model)
             .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_definition_is_valid_and_help_includes_invocation_examples() {
+        Cli::command().debug_assert();
+
+        let mut cmd = Cli::command();
+        let short_help = cmd.render_help().to_string();
+        assert!(short_help.contains("Examples:"));
+        assert!(short_help.contains("cargo run --"));
+        assert!(short_help.contains("--base main"));
+        assert!(short_help.contains("--repo /path/to/repo"));
+
+        let long_help = cmd.render_long_help().to_string();
+        assert!(long_help.contains("Target resolution:"));
+        assert!(long_help.contains("Common mistakes:"));
+        assert!(long_help.contains("Running via Cargo:"));
+        assert!(long_help.contains("vdiff accepts exactly ONE positional argument"));
     }
 }
