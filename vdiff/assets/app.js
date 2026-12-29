@@ -450,12 +450,58 @@
     renderAskChrome();
   }
 
+  function renderCommitEndpoint(shortSha, fullSha, refs, tags, roleLabel) {
+    const group = el("span", "range-endpoint");
+    const shaEl = el("code", "range-badge", shortSha);
+    shaEl.title = `${roleLabel}: ${fullSha}`;
+    group.appendChild(shaEl);
+
+    const displayRefs = Array.isArray(refs) && refs.length > 0
+      ? refs
+      : (Array.isArray(tags) ? tags : []);
+
+    if (displayRefs.length > 0) {
+      const refsWrap = el("span", "range-refs");
+      refsWrap.title = `${roleLabel} refs: ${displayRefs.join(", ")}`;
+      refsWrap.appendChild(el("span", "range-refs-paren", "("));
+      displayRefs.forEach((refName, idx) => {
+        if (idx > 0) {
+          refsWrap.appendChild(el("span", "range-refs-sep", ", "));
+        }
+        const refEl = el("span", "range-ref-name", refName);
+        refsWrap.appendChild(refEl);
+      });
+      refsWrap.appendChild(el("span", "range-refs-paren", ")"));
+      group.appendChild(refsWrap);
+    }
+    return group;
+  }
+
   function renderHeader() {
     const { metadata, stats } = state.diff;
     document.title = `vdiff — ${metadata.repo_name} (${metadata.head_short_sha})`;
     els.repoName.textContent = metadata.repo_name;
     els.targetKindBadge.textContent = metadata.target_kind.replace("_", " ");
-    els.rangeBadge.textContent = `${metadata.base_short_sha}..${metadata.head_short_sha}`;
+    clearNode(els.rangeBadge);
+    els.rangeBadge.appendChild(
+      renderCommitEndpoint(
+        metadata.base_short_sha,
+        metadata.base_sha,
+        metadata.base_refs,
+        metadata.base_tags,
+        metadata.is_root_commit ? "Empty tree (root commit)" : "Source commit"
+      )
+    );
+    els.rangeBadge.appendChild(el("span", "range-sep", ".."));
+    els.rangeBadge.appendChild(
+      renderCommitEndpoint(
+        metadata.head_short_sha,
+        metadata.head_sha,
+        metadata.head_refs,
+        metadata.head_tags,
+        "Target commit"
+      )
+    );
     els.commitSubject.textContent = `${metadata.head_commit.subject} — ${metadata.head_commit.author_name}`;
     els.statFiles.textContent = `${stats.files_changed} file${stats.files_changed === 1 ? "" : "s"}`;
     els.statAdditions.textContent = `+${stats.additions}`;

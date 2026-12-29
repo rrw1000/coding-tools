@@ -385,3 +385,89 @@ fn load_head_sources_skips_oversized_files() {
     assert!(sources.contains_key("small.rs"));
     assert!(!sources.contains_key("large.rs"));
 }
+
+#[test]
+fn loads_lightweight_and_annotated_tags_for_base_and_head_commits() {
+    let repo = init_test_repo();
+    let p = repo.path();
+
+    // Commit 1 (root) with two tags (lightweight + annotated)
+    fs::write(p.join("a.txt"), "v1\n").unwrap();
+    git(p, &["add", "a.txt"]);
+    git(p, &["commit", "-m", "initial"]);
+    git(p, &["tag", "v0.1.0"]);
+    git(p, &["tag", "-a", "base-annotated", "-m", "Annotated base tag"]);
+    let c1 = git(p, &["rev-parse", "HEAD"]);
+
+    // Root commit: base is EMPTY_TREE_SHA so base_tags must be empty, head_tags has both tags sorted
+    let root_diff = load_diff(p, &c1, None).expect("root commit diff");
+    assert!(root_diff.metadata.base_tags.is_empty());
+    assert_eq!(
+        root_diff.metadata.head_tags,
+        vec!["base-annotated".to_string(), "v0.1.0".to_string()]
+    );
+
+    // Commit 2 with two tags (lightweight + annotated)
+    fs::write(p.join("a.txt"), "v2\n").unwrap();
+    git(p, &["add", "a.txt"]);
+    git(p, &["commit", "-m", "second"]);
+    git(p, &["tag", "v0.2.0"]);
+    git(p, &["tag", "-a", "release/0.2", "-m", "Release 0.2"]);
+
+    let head_diff = load_diff(p, "HEAD", None).expect("second commit diff");
+    assert_eq!(
+        head_diff.metadata.base_tags,
+        vec!["base-annotated".to_string(), "v0.1.0".to_string()]
+    );
+    assert_eq!(
+        head_diff.metadata.head_tags,
+        vec!["release/0.2".to_string(), "v0.2.0".to_string()]
+    );
+
+    // Commit 3 with no tags
+    fs::write(p.join("a.txt"), "v3\n").unwrap();
+    git(p, &["add", "a.txt"]);
+    git(p, &["commit", "-m", "third"]);
+
+    let untagged_head = load_diff(p, "HEAD", None).expect("third commit diff");
+    assert_eq!(
+        untagged_head.metadata.base_tags,
+        vec!["release/0.2".to_string(), "v0.2.0".to_string()]
+    );
+    assert!(untagged_head.metadata.head_tags.is_empty());
+    assert_eq!(untagged_head.metadata.head_refs, vec!["main".to_string()]);
+
+    // Add a remote-tracking ref and verify branch + remote + tag ordering in refs
+    git(p, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    git(p, &["symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main"]);
+    git(p, &["tag", "v0.3.0"]);
+    let decorated_head = load_diff(p, "HEAD", None).expect("decorated head diff");
+    assert_eq!(
+        decorated_head.metadata.head_refs,
+        vec![
+            "main".to_string(),
+            "origin/main".to_string(),
+            "v0.3.0".to_string(),
+        ]
+    );
+    assert_eq!(decorated_head.metadata.head_tags, vec!["v0.3.0".to_string()]);
+
+    // Explicit tag-to-tag range
+    let range_diff = load_diff(p, "v0.1.0..v0.2.0", None).expect("tag range diff");
+    assert_eq!(
+        range_diff.metadata.base_tags,
+        vec!["base-annotated".to_string(), "v0.1.0".to_string()]
+    );
+    assert_eq!(
+        range_diff.metadata.head_tags,
+        vec!["release/0.2".to_string(), "v0.2.0".to_string()]
+    );
+    assert_eq!(
+        range_diff.metadata.base_refs,
+        vec!["base-annotated".to_string(), "v0.1.0".to_string()]
+    );
+    assert_eq!(
+        range_diff.metadata.head_refs,
+        vec!["release/0.2".to_string(), "v0.2.0".to_string()]
+    );
+}

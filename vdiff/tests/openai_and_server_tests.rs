@@ -229,6 +229,9 @@ async fn openai_client_generates_summary_and_answers_questions_against_mock_serv
 #[tokio::test]
 async fn http_server_serves_assets_api_endpoints_summary_cache_ask_and_agent() {
     let repo = create_test_repo();
+    git(repo.path(), &["tag", "v0.1.0", "HEAD~1"]);
+    git(repo.path(), &["tag", "-a", "v0.2.0", "-m", "v0.2.0 release", "HEAD"]);
+    git(repo.path(), &["tag", "latest", "HEAD"]);
     let diff = load_diff(repo.path(), "HEAD", None).unwrap();
     let deps = analyze_dependencies(&diff.files);
     let (base_url, openai_calls) = spawn_mock_openai_server().await;
@@ -349,6 +352,16 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
     assert!(
         diff_json["metadata"].get("repo_root").is_none(),
         "repo_root must not be exposed in GET /api/diff JSON"
+    );
+    assert_eq!(diff_json["metadata"]["base_tags"], json!(["v0.1.0"]));
+    assert_eq!(
+        diff_json["metadata"]["head_tags"],
+        json!(["latest", "v0.2.0"])
+    );
+    assert_eq!(diff_json["metadata"]["base_refs"], json!(["v0.1.0"]));
+    assert_eq!(
+        diff_json["metadata"]["head_refs"],
+        json!(["main", "latest", "v0.2.0"])
     );
     assert_eq!(diff_json["files"].as_array().unwrap().len(), 3);
     assert_eq!(diff_json["config"]["openai_configured"], true);

@@ -51,8 +51,16 @@ pub struct DiffMetadata {
     pub head_ref_label: String,
     pub base_sha: String,
     pub base_short_sha: String,
+    #[serde(default)]
+    pub base_tags: Vec<String>,
+    #[serde(default)]
+    pub base_refs: Vec<String>,
     pub head_sha: String,
     pub head_short_sha: String,
+    #[serde(default)]
+    pub head_tags: Vec<String>,
+    #[serde(default)]
+    pub head_refs: Vec<String>,
     pub is_root_commit: bool,
     pub head_commit: CommitInfo,
     pub commits: Vec<CommitInfo>,
@@ -142,6 +150,16 @@ pub fn load_diff(repo_path: &Path, target: &str, explicit_base: Option<&str>) ->
     } else {
         read_commit_range(&repo_root, &resolved.base_sha, &resolved.head_sha)?
     };
+    let (base_refs, base_tags) = if resolved.is_root_commit {
+        (Vec::new(), Vec::new())
+    } else {
+        read_commit_refs_and_tags(&repo_root, &resolved.base_sha)
+    };
+    let (head_refs, head_tags) = if !resolved.is_root_commit && resolved.base_sha == resolved.head_sha {
+        (base_refs.clone(), base_tags.clone())
+    } else {
+        read_commit_refs_and_tags(&repo_root, &resolved.head_sha)
+    };
 
     let raw_diff = run_git_bounded(
         &repo_root,
@@ -181,8 +199,12 @@ pub fn load_diff(repo_path: &Path, target: &str, explicit_base: Option<&str>) ->
         head_ref_label: resolved.head_label,
         base_short_sha: short_sha(&resolved.base_sha),
         base_sha: resolved.base_sha,
+        base_tags,
+        base_refs,
         head_short_sha: short_sha(&resolved.head_sha),
         head_sha: resolved.head_sha,
+        head_tags,
+        head_refs,
         is_root_commit: resolved.is_root_commit,
         head_commit,
         commits,
@@ -435,6 +457,60 @@ fn git_merge_base(repo_root: &Path, a: &str, b: &str) -> Option<String> {
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
+}
+
+fn read_commit_refs_and_tags(repo_root: &Path, sha: &str) -> (Vec<String>, Vec<String>) {
+    if sha.is_empty() || sha == EMPTY_TREE_SHA {
+        return (Vec::new(), Vec::new());
+    }
+    let points_at = format!("--points-at={sha}");
+    let out = match run_git_lossy(
+        repo_root,
+        &[
+            "for-each-ref",
+            "--sort=refname",
+            &points_at,
+            "--format=%(refname)",
+            "refs/heads",
+            "refs/remotes",
+            "refs/tags",
+        ],
+    ) {
+        Ok(s) => s,
+        Err(_) => return (Vec::new(), Vec::new()),
+    };
+
+    let mut local_branches = Vec::new();
+    let mut remote_branches = Vec::new();
+    let mut tags = Vec::new();
+
+    for line in out.lines() {
+        let refname = line.trim_end_matches('\r').trim();
+        if refname.is_empty() {
+            continue;
+        }
+        if let Some(name) = refname.strip_prefix("refs/heads/") {
+            if !name.is_empty() {
+                local_branches.push(name.to_string());
+            }
+        } else if let Some(name) = refname.strip_prefix("refs/remotes/") {
+            if !name.is_empty() && !name.ends_with("/HEAD") {
+                remote_branches.push(name.to_string());
+            }
+        } else if let Some(name) = refname.strip_prefix("refs/tags/") {
+            if !name.is_empty() {
+                tags.push(name.to_string());
+            }
+        }
+    }
+
+    let mut all_refs =
+        Vec::with_capacity(local_branches.len() + remote_branches.len() + tags.len());
+    all_refs.extend(local_branches);
+    all_refs.extend(remote_branches);
+    all_refs.extend(tags.iter().cloned());
+
+    (all_refs, tags)
 }
 
 fn read_commit_info(repo_root: &Path, sha: &str) -> Result<CommitInfo> {

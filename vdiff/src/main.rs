@@ -66,11 +66,24 @@ async fn main() -> Result<()> {
     let local_addr = listener.local_addr()?;
     let url = format_server_url(local_addr);
 
+    let format_sha_with_refs = |short: &str, refs: &[String]| -> String {
+        if refs.is_empty() {
+            short.to_string()
+        } else {
+            format!("{short} ({})", refs.join(", "))
+        }
+    };
     println!(
         "vdiff serving {} ({}..{})",
         state.diff.metadata.repo_name,
-        state.diff.metadata.base_short_sha,
-        state.diff.metadata.head_short_sha
+        format_sha_with_refs(
+            &state.diff.metadata.base_short_sha,
+            &state.diff.metadata.base_refs,
+        ),
+        format_sha_with_refs(
+            &state.diff.metadata.head_short_sha,
+            &state.diff.metadata.head_refs,
+        ),
     );
     println!(
         "  Files: {} (+{} / -{}) | Disjoint sections: {} ({} coupled, {} standalone)",
