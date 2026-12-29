@@ -1,4 +1,4 @@
-use crate::cli::AgentKind;
+use crate::cli::{AgentKind, DEFAULT_OPENAI_BASE_URL};
 use crate::deps::{format_dependency_outline, DependencyAnalysis};
 use crate::git::LoadedDiff;
 use crate::tree::format_tree_outline;
@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::process::Command;
@@ -18,14 +19,111 @@ const MAX_AGENT_TREE_BYTES: usize = 12_000;
 const MAX_AGENT_DEPS_BYTES: usize = 12_000;
 const MAX_AGENT_PROMPT_BYTES: usize = 90 * 1024;
 const MAX_AGENT_STREAM_BYTES: usize = 4 * 1024 * 1024;
+const PI_VDIFF_PROVIDER_NAME: &str = "vdiff";
+static PI_TEMP_DIR_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// RAII guard for a temporary, isolated `PI_CODING_AGENT_DIR` containing `models.json`.
+struct PiAgentDirGuard {
+    path: PathBuf,
+}
+
+impl PiAgentDirGuard {
+    fn create(base_url: &str, model: &str) -> Result<Self> {
+        let pid = std::process::id();
+        let seq = PI_TEMP_DIR_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("vdiff-pi-agent-{pid}-{seq}"));
+        if dir.exists() {
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        std::fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create temporary pi config dir '{}'", dir.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+        }
+
+        let models_path = dir.join("models.json");
+        let content = build_pi_models_json(base_url, model);
+        std::fs::write(&models_path, content)
+            .with_context(|| format!("failed to write '{}'", models_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&models_path, std::fs::Permissions::from_mode(0o600));
+        }
+
+        Ok(Self { path: dir })
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for PiAgentDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+/// Build the `models.json` content placed in an isolated `PI_CODING_AGENT_DIR` so `pi`
+/// always uses the exact provider/model configured by `vdiff` rather than the user's own
+/// `~/.pi/agent/models.json`.
+pub fn build_pi_models_json(base_url: &str, model: &str) -> String {
+    let trimmed_url = base_url.trim().trim_end_matches('/');
+    let trimmed_model = model.trim();
+    serde_json::json!({
+        "providers": {
+            PI_VDIFF_PROVIDER_NAME: {
+                "baseUrl": trimmed_url,
+                "api": "openai-completions",
+                "apiKey": "$OPENAI_API_KEY",
+                "models": [
+                    {
+                        "id": trimmed_model,
+                        "name": trimmed_model
+                    }
+                ]
+            }
+        }
+    })
+    .to_string()
+}
 
 /// Configuration for running an external coding agent (`agy` or `pi`).
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AgentConfig {
     pub kind: Option<AgentKind>,
     /// Strictly CLI/env-configured binary override (never set via HTTP).
     pub bin_override: Option<PathBuf>,
+    /// Optional model name passed to `pi` via `--model <MODEL>`.
+    pub model: Option<String>,
+    /// Optional OpenAI-compatible base URL passed to `pi` via `OPENAI_BASE_URL`.
+    pub base_url: Option<String>,
+    /// Optional API key passed to `pi` via `OPENAI_API_KEY` (never serialized or logged).
+    pub api_key: Option<String>,
     pub timeout_secs: u64,
+}
+
+impl std::fmt::Debug for AgentConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgentConfig")
+            .field("kind", &self.kind)
+            .field("bin_override", &self.bin_override)
+            .field("model", &self.model)
+            .field("base_url", &self.base_url)
+            .field(
+                "api_key",
+                &self
+                    .api_key
+                    .as_deref()
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|_| "<redacted>"),
+            )
+            .field("timeout_secs", &self.timeout_secs)
+            .finish()
+    }
 }
 
 impl AgentConfig {
@@ -103,6 +201,27 @@ impl AgentState {
 
 /// Build non-interactive, read-only CLI arguments for `agy` or `pi`.
 pub fn build_agent_args(kind: AgentKind, prompt: &str) -> Vec<String> {
+    build_agent_args_with_model(kind, prompt, None)
+}
+
+/// Build non-interactive, read-only CLI arguments for `agy` or `pi`, optionally supplying
+/// `--model <MODEL>` to `pi`.
+pub fn build_agent_args_with_model(
+    kind: AgentKind,
+    prompt: &str,
+    model: Option<&str>,
+) -> Vec<String> {
+    build_agent_args_with_provider(kind, prompt, None, model)
+}
+
+/// Build non-interactive, read-only CLI arguments for `agy` or `pi`, optionally supplying
+/// `--provider <PROVIDER>` and `--model <MODEL>` to `pi`.
+pub fn build_agent_args_with_provider(
+    kind: AgentKind,
+    prompt: &str,
+    provider: Option<&str>,
+    model: Option<&str>,
+) -> Vec<String> {
     match kind {
         AgentKind::Agy => vec![
             "--mode".to_string(),
@@ -114,13 +233,27 @@ pub fn build_agent_args(kind: AgentKind, prompt: &str) -> Vec<String> {
             "--print".to_string(),
             prompt.to_string(),
         ],
-        AgentKind::Pi => vec![
-            "--tools".to_string(),
-            "read,grep,find,ls".to_string(),
-            "--no-session".to_string(),
-            "--print".to_string(),
-            prompt.to_string(),
-        ],
+        AgentKind::Pi => {
+            let mut args = vec![
+                "--tools".to_string(),
+                "read,grep,find,ls".to_string(),
+                "--no-session".to_string(),
+            ];
+            let norm_model = model.map(str::trim).filter(|m| !m.is_empty());
+            let norm_provider = provider.map(str::trim).filter(|p| !p.is_empty());
+            if let (Some(p), Some(m)) = (norm_provider, norm_model) {
+                args.push("--provider".to_string());
+                args.push(p.to_string());
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            } else if let Some(m) = norm_model {
+                args.push("--model".to_string());
+                args.push(m.to_string());
+            }
+            args.push("--print".to_string());
+            args.push(prompt.to_string());
+            args
+        }
     }
 }
 
@@ -249,24 +382,60 @@ pub fn build_agent_prompt(diff: &LoadedDiff, deps: &DependencyAnalysis) -> Strin
     prompt
 }
 
+fn scrub_optional_secret(text: &str, secret: Option<&str>) -> String {
+    if let Some(key) = secret.map(str::trim).filter(|k| !k.is_empty()) {
+        text.replace(key, "<redacted>")
+    } else {
+        text.to_string()
+    }
+}
+
 async fn read_stream_bounded<R: AsyncRead + Unpin>(
     mut reader: R,
     max_bytes: usize,
+    log_label: String,
+    secret: Option<String>,
 ) -> std::io::Result<(Vec<u8>, bool)> {
     let mut buf = Vec::new();
-    let limit = (max_bytes as u64).saturating_add(1);
-    (&mut reader).take(limit).read_to_end(&mut buf).await?;
-    let truncated = buf.len() > max_bytes;
-    if truncated {
-        buf.truncate(max_bytes);
-        // Drain remaining output in a small buffer so the subprocess cannot block on pipe writes.
-        let mut discard = [0u8; 4096];
-        while let Ok(n) = reader.read(&mut discard).await {
-            if n == 0 {
-                break;
+    let mut line_buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut truncated = false;
+
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        let slice = &chunk[..n];
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            let take = remaining.min(n);
+            buf.extend_from_slice(&slice[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+
+        for &b in slice {
+            if b == b'\n' {
+                let line = String::from_utf8_lossy(&line_buf);
+                let scrubbed = scrub_optional_secret(line.trim_end_matches('\r'), secret.as_deref());
+                eprintln!("[{log_label}] {scrubbed}");
+                line_buf.clear();
+            } else {
+                line_buf.push(b);
             }
         }
     }
+
+    if !line_buf.is_empty() {
+        let line = String::from_utf8_lossy(&line_buf);
+        let scrubbed = scrub_optional_secret(line.trim_end_matches('\r'), secret.as_deref());
+        eprintln!("[{log_label}] {scrubbed}");
+    }
+
     Ok((buf, truncated))
 }
 
@@ -289,28 +458,69 @@ async fn terminate_agent_process(child: &mut tokio::process::Child, pgid: Option
     let _ = child.wait().await;
 }
 
-/// Invoke the configured coding agent asynchronously without a shell.
-pub async fn run_coding_agent(
-    config: &AgentConfig,
+async fn exec_agent_once(
+    kind: AgentKind,
+    bin: &std::ffi::OsStr,
+    args: &[String],
     repo_root: &Path,
-    diff: &LoadedDiff,
-    deps: &DependencyAnalysis,
-) -> Result<AgentInsightsReport> {
-    let kind = config
-        .kind
-        .ok_or_else(|| anyhow!("no coding agent configured (pass --agent agy or --agent pi)"))?;
-    let bin = resolve_agent_binary(config)
-        .ok_or_else(|| anyhow!("unable to resolve coding agent binary"))?;
-    let prompt = build_agent_prompt(diff, deps);
-    let args = build_agent_args(kind, &prompt);
-
-    let mut cmd = Command::new(&bin);
-    cmd.args(&args)
+    timeout_secs: u64,
+    base_url: Option<&str>,
+    api_key: Option<&str>,
+    pi_agent_dir: Option<&Path>,
+) -> Result<(std::process::ExitStatus, String, String)> {
+    let mut cmd = Command::new(bin);
+    cmd.args(args)
         .current_dir(repo_root)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+
+    let norm_url = base_url.map(str::trim).filter(|u| !u.is_empty());
+    let norm_key = api_key.map(str::trim).filter(|k| !k.is_empty());
+    if kind == AgentKind::Pi {
+        if let Some(dir) = pi_agent_dir {
+            cmd.env("PI_CODING_AGENT_DIR", dir);
+        }
+        if let Some(url) = norm_url {
+            cmd.env("OPENAI_BASE_URL", url);
+            let is_custom = url.trim_end_matches('/') != DEFAULT_OPENAI_BASE_URL;
+            if let Some(key) = norm_key {
+                cmd.env("OPENAI_API_KEY", key);
+            } else if is_custom {
+                cmd.env("OPENAI_API_KEY", "local");
+            }
+        } else if let Some(key) = norm_key {
+            cmd.env("OPENAI_API_KEY", key);
+        }
+    }
+
+    // Log agent invocation without exposing the prompt body or API key.
+    let display_args: Vec<&str> = match args.split_last() {
+        Some((_, head)) => head.iter().map(String::as_str).collect(),
+        None => Vec::new(),
+    };
+    if kind == AgentKind::Pi {
+        if let Some(url) = norm_url {
+            eprintln!(
+                "vdiff: launching coding agent '{}' (args: {}, OPENAI_BASE_URL={url})",
+                kind.as_str(),
+                display_args.join(" ")
+            );
+        } else {
+            eprintln!(
+                "vdiff: launching coding agent '{}' (args: {})",
+                kind.as_str(),
+                display_args.join(" ")
+            );
+        }
+    } else {
+        eprintln!(
+            "vdiff: launching coding agent '{}' (args: {})",
+            kind.as_str(),
+            display_args.join(" ")
+        );
+    }
 
     #[cfg(unix)]
     {
@@ -335,16 +545,33 @@ pub async fn run_coding_agent(
         .take()
         .ok_or_else(|| anyhow!("failed to capture stderr for coding agent '{}'", kind.as_str()))?;
 
-    let stdout_task = tokio::spawn(read_stream_bounded(stdout_pipe, MAX_AGENT_STREAM_BYTES));
-    let stderr_task = tokio::spawn(read_stream_bounded(stderr_pipe, MAX_AGENT_STREAM_BYTES));
+    let secret_owned = norm_key.map(str::to_string);
+    let stdout_label = format!("agent:{} stdout", kind.as_str());
+    let stderr_label = format!("agent:{} stderr", kind.as_str());
+    let stdout_task = tokio::spawn(read_stream_bounded(
+        stdout_pipe,
+        MAX_AGENT_STREAM_BYTES,
+        stdout_label,
+        secret_owned.clone(),
+    ));
+    let stderr_task = tokio::spawn(read_stream_bounded(
+        stderr_pipe,
+        MAX_AGENT_STREAM_BYTES,
+        stderr_label,
+        secret_owned,
+    ));
 
-    let timeout_secs = config.timeout_secs.max(1);
     let status = match tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait()).await {
         Ok(res) => res.with_context(|| format!("failed waiting for coding agent '{}'", kind.as_str()))?,
         Err(_) => {
             terminate_agent_process(&mut child, pgid).await;
             stdout_task.abort();
             stderr_task.abort();
+            eprintln!(
+                "vdiff: coding agent '{}' timed out after {} seconds",
+                kind.as_str(),
+                timeout_secs
+            );
             bail!(
                 "coding agent '{}' timed out after {} seconds",
                 kind.as_str(),
@@ -353,15 +580,77 @@ pub async fn run_coding_agent(
         }
     };
 
-    let (stdout_bytes, _) = stdout_task
+    let (stdout_bytes, stdout_truncated) = stdout_task
         .await
         .map_err(|e| anyhow!("agent stdout reader task failed: {e}"))??;
-    let (stderr_bytes, _) = stderr_task
+    let (stderr_bytes, stderr_truncated) = stderr_task
         .await
         .map_err(|e| anyhow!("agent stderr reader task failed: {e}"))??;
 
+    eprintln!(
+        "vdiff: coding agent '{}' finished with status {} (stdout: {} bytes{}, stderr: {} bytes{})",
+        kind.as_str(),
+        status,
+        stdout_bytes.len(),
+        if stdout_truncated { ", truncated" } else { "" },
+        stderr_bytes.len(),
+        if stderr_truncated { ", truncated" } else { "" },
+    );
+
     let stdout = String::from_utf8_lossy(&stdout_bytes).into_owned();
     let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
+    Ok((status, stdout, stderr))
+}
+
+/// Invoke the configured coding agent asynchronously without a shell.
+pub async fn run_coding_agent(
+    config: &AgentConfig,
+    repo_root: &Path,
+    diff: &LoadedDiff,
+    deps: &DependencyAnalysis,
+) -> Result<AgentInsightsReport> {
+    let kind = config
+        .kind
+        .ok_or_else(|| anyhow!("no coding agent configured (pass --agent agy or --agent pi)"))?;
+    let bin = resolve_agent_binary(config)
+        .ok_or_else(|| anyhow!("unable to resolve coding agent binary"))?;
+    let prompt = build_agent_prompt(diff, deps);
+    let requested_model = config.model.as_deref().map(str::trim).filter(|m| !m.is_empty());
+    let requested_url = config.base_url.as_deref().map(str::trim).filter(|u| !u.is_empty());
+
+    // When running `pi` with a vdiff-configured endpoint and model, write an isolated
+    // `PI_CODING_AGENT_DIR/models.json` so `pi` never falls back to the user's own models.
+    let pi_agent_dir_guard = if kind == AgentKind::Pi {
+        if let (Some(url), Some(model)) = (requested_url, requested_model) {
+            Some(PiAgentDirGuard::create(url, model)?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let provider = if pi_agent_dir_guard.is_some() {
+        Some(PI_VDIFF_PROVIDER_NAME)
+    } else {
+        None
+    };
+    let args = build_agent_args_with_provider(kind, &prompt, provider, requested_model);
+    let timeout_secs = config.timeout_secs.max(1);
+
+    let (status, stdout, stderr) = exec_agent_once(
+        kind,
+        &bin,
+        &args,
+        repo_root,
+        timeout_secs,
+        requested_url,
+        config.api_key.as_deref(),
+        pi_agent_dir_guard.as_ref().map(PiAgentDirGuard::path),
+    )
+    .await?;
+
+    drop(pi_agent_dir_guard);
 
     if !status.success() {
         let code = status

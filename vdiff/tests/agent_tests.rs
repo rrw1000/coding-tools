@@ -5,7 +5,8 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use tempfile::TempDir;
 use vdiff::agent::{
-    build_agent_args, build_agent_prompt, parse_agent_output, resolve_agent_binary,
+    build_agent_args, build_agent_args_with_model, build_agent_args_with_provider,
+    build_agent_prompt, build_pi_models_json, parse_agent_output, resolve_agent_binary,
     run_coding_agent, AgentConfig,
 };
 use vdiff::cli::AgentKind;
@@ -68,6 +69,65 @@ fn builds_expected_cli_args_for_agy_and_pi() {
             "review this"
         ]
     );
+
+    let pi_model_args = build_agent_args_with_model(AgentKind::Pi, "review this", Some("default"));
+    assert_eq!(
+        pi_model_args,
+        vec![
+            "--tools",
+            "read,grep,find,ls",
+            "--no-session",
+            "--model",
+            "default",
+            "--print",
+            "review this"
+        ]
+    );
+
+    // Blank model is omitted for pi
+    let pi_blank_model = build_agent_args_with_model(AgentKind::Pi, "review this", Some("   "));
+    assert_eq!(pi_blank_model, pi_args);
+
+    // agy ignores the pi model argument
+    let agy_model_args = build_agent_args_with_model(AgentKind::Agy, "review this", Some("default"));
+    assert_eq!(agy_model_args, agy_args);
+
+    let pi_provider_args =
+        build_agent_args_with_provider(AgentKind::Pi, "review this", Some("vdiff"), Some("default"));
+    assert_eq!(
+        pi_provider_args,
+        vec![
+            "--tools",
+            "read,grep,find,ls",
+            "--no-session",
+            "--provider",
+            "vdiff",
+            "--model",
+            "default",
+            "--print",
+            "review this"
+        ]
+    );
+
+    let models_json: serde_json::Value =
+        serde_json::from_str(&build_pi_models_json("http://127.0.0.1:9931/v1/", "default"))
+            .expect("valid models.json");
+    assert_eq!(
+        models_json["providers"]["vdiff"]["baseUrl"],
+        "http://127.0.0.1:9931/v1"
+    );
+    assert_eq!(
+        models_json["providers"]["vdiff"]["api"],
+        "openai-completions"
+    );
+    assert_eq!(
+        models_json["providers"]["vdiff"]["apiKey"],
+        "$OPENAI_API_KEY"
+    );
+    assert_eq!(
+        models_json["providers"]["vdiff"]["models"][0]["id"],
+        "default"
+    );
 }
 
 #[test]
@@ -128,6 +188,9 @@ EOF
     let cfg = AgentConfig {
         kind: Some(AgentKind::Agy),
         bin_override: Some(mock_agy),
+        model: None,
+        base_url: None,
+        api_key: None,
         timeout_secs: 30,
     };
     let report = run_coding_agent(&cfg, repo.path(), &diff, &deps)
@@ -138,14 +201,27 @@ EOF
     assert_eq!(report.insights.len(), 1);
     assert_eq!(report.insights[0].file.as_deref(), Some("src/app.rs"));
 
-    // Create mock pi script that verifies read-only pi flags and returns markdown fallback
+    // Create mock pi script that verifies isolated PI_CODING_AGENT_DIR/models.json,
+    // --provider vdiff --model default, read-only flags, and OPENAI_* env vars.
     let mock_pi = script_dir.path().join("mock-pi.sh");
     fs::write(
         &mock_pi,
         r#"#!/bin/sh
-if [ "$1" != "--tools" ] || [ "$2" != "read,grep,find,ls" ] || [ "$3" != "--no-session" ] || [ "$4" != "--print" ]; then
+if [ "$1" != "--tools" ] || [ "$2" != "read,grep,find,ls" ] || [ "$3" != "--no-session" ] || [ "$4" != "--provider" ] || [ "$5" != "vdiff" ] || [ "$6" != "--model" ] || [ "$7" != "default" ] || [ "$8" != "--print" ]; then
   echo "unexpected pi args: $@" >&2
   exit 3
+fi
+if [ "$OPENAI_BASE_URL" != "http://127.0.0.1:9931/v1" ] || [ "$OPENAI_API_KEY" != "local" ]; then
+  echo "unexpected pi env: OPENAI_BASE_URL=$OPENAI_BASE_URL OPENAI_API_KEY=$OPENAI_API_KEY" >&2
+  exit 5
+fi
+if [ -z "$PI_CODING_AGENT_DIR" ] || [ ! -f "$PI_CODING_AGENT_DIR/models.json" ]; then
+  echo "missing isolated PI_CODING_AGENT_DIR/models.json" >&2
+  exit 6
+fi
+if ! grep -q '"http://127.0.0.1:9931/v1"' "$PI_CODING_AGENT_DIR/models.json"; then
+  echo "models.json missing baseUrl" >&2
+  exit 7
 fi
 echo "Summary from mock pi."
 echo "- Check src/app.rs:1 return contract."
@@ -157,6 +233,9 @@ echo "- Check src/app.rs:1 return contract."
     let pi_cfg = AgentConfig {
         kind: Some(AgentKind::Pi),
         bin_override: Some(mock_pi),
+        model: Some("default".to_string()),
+        base_url: Some("http://127.0.0.1:9931/v1".to_string()),
+        api_key: None,
         timeout_secs: 30,
     };
     let pi_report = run_coding_agent(&pi_cfg, repo.path(), &diff, &deps)
@@ -232,6 +311,9 @@ async fn empty_bin_override_uses_default_hides_bin_path_and_timeout_kills_proces
     let empty_cfg = AgentConfig {
         kind: Some(AgentKind::Agy),
         bin_override: Some(PathBuf::from("   ")),
+        model: None,
+        base_url: None,
+        api_key: None,
         timeout_secs: 10,
     };
     assert_eq!(
@@ -248,6 +330,9 @@ async fn empty_bin_override_uses_default_hides_bin_path_and_timeout_kills_proces
     let bad_cfg = AgentConfig {
         kind: Some(AgentKind::Agy),
         bin_override: Some(secret_bin_path.clone()),
+        model: None,
+        base_url: None,
+        api_key: None,
         timeout_secs: 5,
     };
     let err = run_coding_agent(&bad_cfg, repo.path(), &diff, &deps)
@@ -276,6 +361,9 @@ async fn empty_bin_override_uses_default_hides_bin_path_and_timeout_kills_proces
     let slow_cfg = AgentConfig {
         kind: Some(AgentKind::Agy),
         bin_override: Some(slow_agent),
+        model: None,
+        base_url: None,
+        api_key: None,
         timeout_secs: 1,
     };
     let timeout_err = run_coding_agent(&slow_cfg, repo.path(), &diff, &deps)

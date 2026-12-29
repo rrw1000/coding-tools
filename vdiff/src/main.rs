@@ -2,12 +2,16 @@ use anyhow::{Context, Result};
 use clap::Parser;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 use tokio::net::TcpListener;
 use vdiff::agent::AgentConfig;
 use vdiff::cli::Cli;
 use vdiff::deps::analyze_dependencies_with_sources;
 use vdiff::git::{load_diff, load_head_sources};
-use vdiff::openai::{OpenAiClient, OpenAiConfig};
+use vdiff::openai::{
+    probe_local_llama_server, resolve_openai_config, OpenAiClient, OpenAiConfig,
+    DEFAULT_LOCAL_LLAMA_PORT,
+};
 use vdiff::server::{
     build_router, format_server_url, is_loopback_bind_host, trigger_agent_run, AppState,
 };
@@ -30,16 +34,39 @@ async fn main() -> Result<()> {
     );
     let deps = analyze_dependencies_with_sources(&diff.files, Some(&head_sources));
 
-    let openai_config = OpenAiConfig {
+    let initial_openai = OpenAiConfig {
         api_key: cli.openai_api_key.clone(),
         base_url: cli.openai_base_url.clone(),
         model: cli.openai_model.clone(),
     };
+    let (local_llama_url, used_local_llama) = if !initial_openai.is_configured() {
+        let found = probe_local_llama_server(
+            DEFAULT_LOCAL_LLAMA_PORT,
+            Duration::from_millis(300),
+        )
+        .await;
+        let is_found = found.is_some();
+        (found, is_found)
+    } else {
+        (None, false)
+    };
+    let openai_config = resolve_openai_config(
+        initial_openai.api_key,
+        initial_openai.base_url,
+        initial_openai.model,
+        local_llama_url,
+    );
     let openai = OpenAiClient::new(openai_config)?;
 
+    let agent_model = Some(openai.config().model.clone()).filter(|m| !m.trim().is_empty());
+    let agent_base_url = Some(openai.config().base_url.clone()).filter(|u| !u.trim().is_empty());
+    let agent_api_key = openai.config().api_key.clone().filter(|k| !k.trim().is_empty());
     let agent_config = AgentConfig {
         kind: cli.agent,
         bin_override: cli.normalized_agent_bin(),
+        model: agent_model,
+        base_url: agent_base_url,
+        api_key: agent_api_key,
         timeout_secs: cli.agent_timeout,
     };
 
@@ -107,10 +134,15 @@ async fn main() -> Result<()> {
     }
     println!(
         "  OpenAI API: {} (model: {})",
-        if state.openai.config().is_configured() {
-            "configured"
+        if used_local_llama {
+            format!(
+                "configured via local llama server ({})",
+                state.openai.config().base_url
+            )
+        } else if state.openai.config().is_configured() {
+            "configured".to_string()
         } else {
-            "not configured — set OPENAI_API_KEY or --openai-base-url"
+            "not configured — set OPENAI_API_KEY, --openai-base-url, or start a local llama server on port 9931".to_string()
         },
         state.openai.config().model
     );

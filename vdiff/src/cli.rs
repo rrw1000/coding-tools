@@ -120,8 +120,8 @@ rather than adding extra positional arguments."
     #[arg(long)]
     pub no_open: bool,
 
-    /// Coding agent to run for diff insights (agy or pi).
-    #[arg(long, value_enum, env = "VDIFF_AGENT")]
+    /// Coding agent to run for diff insights (agy or pi; defaults to pi).
+    #[arg(long, value_enum, env = "VDIFF_AGENT", default_value = "pi")]
     pub agent: Option<AgentKind>,
 
     /// Optional explicit binary path for the coding agent (CLI/env only; never exposed to HTTP).
@@ -207,5 +207,14 @@ mod tests {
         assert!(long_help.contains("Common mistakes:"));
         assert!(long_help.contains("Running via Cargo:"));
         assert!(long_help.contains("vdiff accepts exactly ONE positional argument"));
+
+        // Default agent is pi when not specified
+        let default_cli = Cli::try_parse_from(["vdiff", "HEAD"]).expect("parse default cli");
+        assert_eq!(default_cli.agent, Some(AgentKind::Pi));
+
+        // Explicit --agent overrides default
+        let agy_cli =
+            Cli::try_parse_from(["vdiff", "--agent", "agy", "HEAD"]).expect("parse agy cli");
+        assert_eq!(agy_cli.agent, Some(AgentKind::Agy));
     }
 }
