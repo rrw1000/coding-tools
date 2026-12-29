@@ -229,6 +229,9 @@ async fn openai_client_generates_summary_and_answers_questions_against_mock_serv
 #[tokio::test]
 async fn http_server_serves_assets_api_endpoints_summary_cache_ask_and_agent() {
     let repo = create_test_repo();
+    git(repo.path(), &["tag", "v0.1.0", "HEAD~1"]);
+    git(repo.path(), &["tag", "-a", "v0.2.0", "-m", "v0.2.0 release", "HEAD"]);
+    git(repo.path(), &["tag", "latest", "HEAD"]);
     let diff = load_diff(repo.path(), "HEAD", None).unwrap();
     let deps = analyze_dependencies(&diff.files);
     let (base_url, openai_calls) = spawn_mock_openai_server().await;
@@ -255,6 +258,9 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
     let agent_cfg = AgentConfig {
         kind: Some(AgentKind::Agy),
         bin_override: Some(mock_agy),
+        model: None,
+        base_url: None,
+        api_key: None,
         timeout_secs: 30,
     };
 
@@ -349,6 +355,16 @@ echo '{"overview":"Agent checked calc","insights":[{"title":"Overflow note","cat
     assert!(
         diff_json["metadata"].get("repo_root").is_none(),
         "repo_root must not be exposed in GET /api/diff JSON"
+    );
+    assert_eq!(diff_json["metadata"]["base_tags"], json!(["v0.1.0"]));
+    assert_eq!(
+        diff_json["metadata"]["head_tags"],
+        json!(["latest", "v0.2.0"])
+    );
+    assert_eq!(diff_json["metadata"]["base_refs"], json!(["v0.1.0"]));
+    assert_eq!(
+        diff_json["metadata"]["head_refs"],
+        json!(["main", "latest", "v0.2.0"])
     );
     assert_eq!(diff_json["files"].as_array().unwrap().len(), 3);
     assert_eq!(diff_json["config"]["openai_configured"], true);
@@ -569,6 +585,9 @@ async fn unconfigured_openai_returns_actionable_400() {
     let agent_cfg = AgentConfig {
         kind: None,
         bin_override: None,
+        model: None,
+        base_url: None,
+        api_key: None,
         timeout_secs: 30,
     };
 
@@ -629,6 +648,9 @@ async fn enforces_host_origin_csrf_body_limit_and_ask_input_bounds() {
     let agent_cfg = AgentConfig {
         kind: None,
         bin_override: None,
+        model: None,
+        base_url: None,
+        api_key: None,
         timeout_secs: 30,
     };
 
@@ -859,6 +881,9 @@ async fn post_summary_is_atomic_against_concurrent_calls_and_never_wedges_loadin
         AgentConfig {
             kind: None,
             bin_override: None,
+            model: None,
+            base_url: None,
+            api_key: None,
             timeout_secs: 30,
         },
     );
@@ -994,4 +1019,70 @@ async fn validates_openai_url_scrubs_secrets_splits_markdown_and_formats_ipv6() 
     let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), 8080);
     assert_eq!(format_server_url(v4), "http://127.0.0.1:8080");
     assert_eq!(format_server_url(v6), "http://[::1]:8080");
+}
+
+#[tokio::test]
+async fn falls_back_to_local_llama_server_with_default_model_when_no_api_key() {
+    use std::time::Duration;
+    use vdiff::cli::{DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL};
+    use vdiff::openai::{
+        probe_local_llama_server, resolve_openai_config, DEFAULT_LOCAL_LLAMA_MODEL,
+        DEFAULT_LOCAL_LLAMA_PORT,
+    };
+
+    assert_eq!(DEFAULT_LOCAL_LLAMA_PORT, 9931);
+    assert_eq!(DEFAULT_LOCAL_LLAMA_MODEL, "default");
+
+    // 1. Live probe detects a listening server on loopback and returns None when closed
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let found = probe_local_llama_server(port, Duration::from_millis(500)).await;
+    assert_eq!(found, Some(format!("http://127.0.0.1:{port}/v1")));
+    drop(listener);
+    // Use port 1 (tcpmux) rather than the just-released ephemeral port to avoid races with
+    // parallel tests binding `127.0.0.1:0`.
+    let missing = probe_local_llama_server(1, Duration::from_millis(200)).await;
+    assert!(missing.is_none(), "expected None for closed port 1, got {missing:?}");
+
+    // 2. When no API key and default base URL, fallback uses local llama URL and "default" model
+    let fallback = resolve_openai_config(
+        None,
+        DEFAULT_OPENAI_BASE_URL.to_string(),
+        DEFAULT_OPENAI_MODEL.to_string(),
+        Some("http://127.0.0.1:9931/v1".to_string()),
+    );
+    assert!(fallback.is_configured());
+    assert!(fallback.is_custom_base_url());
+    assert_eq!(fallback.base_url, "http://127.0.0.1:9931/v1");
+    assert_eq!(fallback.model, "default");
+
+    // 3. Explicit custom model is preserved even when falling back to local llama server
+    let custom_model = resolve_openai_config(
+        None,
+        DEFAULT_OPENAI_BASE_URL.to_string(),
+        "my-local-model".to_string(),
+        Some("http://127.0.0.1:9931/v1".to_string()),
+    );
+    assert_eq!(custom_model.base_url, "http://127.0.0.1:9931/v1");
+    assert_eq!(custom_model.model, "my-local-model");
+
+    // 4. Present API key prevents fallback
+    let with_key = resolve_openai_config(
+        Some("sk-test".to_string()),
+        DEFAULT_OPENAI_BASE_URL.to_string(),
+        DEFAULT_OPENAI_MODEL.to_string(),
+        Some("http://127.0.0.1:9931/v1".to_string()),
+    );
+    assert_eq!(with_key.base_url, DEFAULT_OPENAI_BASE_URL);
+    assert_eq!(with_key.model, DEFAULT_OPENAI_MODEL);
+
+    // 5. Explicit custom base URL prevents fallback
+    let with_custom_url = resolve_openai_config(
+        None,
+        "http://127.0.0.1:11434/v1".to_string(),
+        DEFAULT_OPENAI_MODEL.to_string(),
+        Some("http://127.0.0.1:9931/v1".to_string()),
+    );
+    assert_eq!(with_custom_url.base_url, "http://127.0.0.1:11434/v1");
+    assert_eq!(with_custom_url.model, DEFAULT_OPENAI_MODEL);
 }

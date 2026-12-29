@@ -1,5 +1,5 @@
 use crate::agent::find_path_with_boundary;
-use crate::cli::DEFAULT_OPENAI_BASE_URL;
+use crate::cli::{DEFAULT_OPENAI_BASE_URL, DEFAULT_OPENAI_MODEL};
 use crate::deps::{format_dependency_outline, DependencyAnalysis};
 use crate::diff::{FileDiff, LineKind};
 use crate::git::LoadedDiff;
@@ -11,6 +11,59 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashSet};
 use std::fmt;
 use std::time::Duration;
+
+/// Default OpenAI-compatible base URL for a local llama server.
+pub const DEFAULT_LOCAL_LLAMA_BASE_URL: &str = "http://127.0.0.1:9931/v1";
+/// Default port to probe for a local llama server when `OPENAI_API_KEY` is absent.
+pub const DEFAULT_LOCAL_LLAMA_PORT: u16 = 9931;
+/// Default model name when falling back to a local llama server.
+pub const DEFAULT_LOCAL_LLAMA_MODEL: &str = "default";
+
+/// Probe whether a local llama server is reachable on `port` (checks `127.0.0.1` then `::1`).
+pub async fn probe_local_llama_server(port: u16, timeout: Duration) -> Option<String> {
+    let candidates = [
+        (
+            std::net::SocketAddr::from(([127, 0, 0, 1], port)),
+            format!("http://127.0.0.1:{port}/v1"),
+        ),
+        (
+            std::net::SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
+            format!("http://[::1]:{port}/v1"),
+        ),
+    ];
+    for (addr, base_url) in candidates {
+        if let Ok(Ok(_stream)) =
+            tokio::time::timeout(timeout, tokio::net::TcpStream::connect(addr)).await
+        {
+            return Some(base_url);
+        }
+    }
+    None
+}
+
+/// Resolve the effective OpenAI configuration, falling back to a detected local llama server
+/// (using model `"default"` unless overridden) when no API key and no custom base URL are set.
+pub fn resolve_openai_config(
+    api_key: Option<String>,
+    base_url: String,
+    model: String,
+    local_llama_url: Option<String>,
+) -> OpenAiConfig {
+    let mut config = OpenAiConfig {
+        api_key,
+        base_url,
+        model,
+    };
+    if !config.is_configured() {
+        if let Some(llama_url) = local_llama_url {
+            config.base_url = llama_url;
+            if config.model.trim().is_empty() || config.model == DEFAULT_OPENAI_MODEL {
+                config.model = DEFAULT_LOCAL_LLAMA_MODEL.to_string();
+            }
+        }
+    }
+    config
+}
 
 const MAX_SUMMARY_DIFF_CHARS: usize = 55_000;
 const MAX_ASK_DIFF_CHARS: usize = 45_000;

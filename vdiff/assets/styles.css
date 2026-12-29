@@ -166,6 +166,47 @@ code, pre, .mono {
   color: var(--text);
 }
 
+.range-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+}
+
+.range-endpoint {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-wrap: wrap;
+}
+
+.range-sep {
+  color: var(--text-muted);
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.range-refs {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, "Liberation Mono", monospace;
+  font-size: 11.5px;
+  line-height: 1.3;
+  color: var(--text-muted);
+}
+
+.range-refs-paren,
+.range-refs-sep {
+  color: var(--text-dim);
+}
+
+.range-ref-name {
+  color: var(--warn);
+  font-weight: 600;
+}
+
 .commit-subject {
   color: var(--text-muted);
   font-size: 12px;
