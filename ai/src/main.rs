@@ -21,8 +21,8 @@ use ai::comms::{
 };
 use ai::console::{should_use_color, ConsoleLogger, LogSource};
 use ai::isolate::config::{
-    default_config_path, ensure_default_config, load_config, BackendKind, Config, ToolName,
-    WorkdirAccess,
+    default_config_path, ensure_default_config, load_config, BackendKind, Config, ConfigTarget,
+    ToolName, WorkdirAccess,
 };
 use ai::isolate::credentials::stage_agy_host_credentials;
 use ai::isolate::image::{
@@ -87,6 +87,31 @@ pub enum Commands {
 
     /// Run an AI code review for style, logic, and security issues inside a read-only isolated container
     Review(ReviewArgs),
+
+    /// Inspect isolate configuration file location and default tool stanzas
+    Config(ConfigArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommands {
+    /// Print the default `commands:` YAML stanza for a tool (shell, agy, or pi) so you can paste it into your config file
+    Show(ConfigShowArgs),
+
+    /// Print the path to the isolate configuration file
+    File,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigShowArgs {
+    /// Tool stanza to display (shell, agy, or pi)
+    #[arg(value_enum, value_name = "TGT")]
+    pub target: ConfigTarget,
 }
 
 #[derive(Debug, Args)]
@@ -2259,6 +2284,23 @@ fn prompt_for_commit_approval() -> Result<bool> {
     ))
 }
 
+fn run_config(args: ConfigArgs) -> Result<()> {
+    match args.command {
+        ConfigCommands::Show(show_args) => {
+            print!("{}", show_args.target.default_stanza());
+            Ok(())
+        }
+        ConfigCommands::File => {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .context("HOME environment variable is not set")?;
+            println!("{}", default_config_path(&home).display());
+            Ok(())
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -2270,6 +2312,7 @@ fn main() -> Result<()> {
         Commands::Swarm(args) => run_swarm(args),
         Commands::Reswarm(args) => run_reswarm(args),
         Commands::Review(args) => run_review(args),
+        Commands::Config(args) => run_config(args),
     }
 }
 
@@ -2660,6 +2703,44 @@ mod tests {
         assert_eq!(err_reswarm_h.kind(), ErrorKind::DisplayHelp);
         let err_review_h = Cli::try_parse_from(["ai", "review", "--help"]).unwrap_err();
         assert_eq!(err_review_h.kind(), ErrorKind::DisplayHelp);
+        let err_cfg_h = Cli::try_parse_from(["ai", "config", "--help"]).unwrap_err();
+        assert_eq!(err_cfg_h.kind(), ErrorKind::DisplayHelp);
+        let err_cfg_show_h = Cli::try_parse_from(["ai", "config", "show", "--help"]).unwrap_err();
+        assert_eq!(err_cfg_show_h.kind(), ErrorKind::DisplayHelp);
+        let err_cfg_file_h = Cli::try_parse_from(["ai", "config", "file", "--help"]).unwrap_err();
+        assert_eq!(err_cfg_file_h.kind(), ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn parses_config_show_and_file_subcommands() {
+        assert!(Cli::try_parse_from(["ai", "config"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "show"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "show", "bash"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "show", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "file", "extra"]).is_err());
+
+        for (arg, expected) in [
+            ("shell", ConfigTarget::Shell),
+            ("agy", ConfigTarget::Agy),
+            ("pi", ConfigTarget::Pi),
+        ] {
+            let cli = Cli::try_parse_from(["ai", "config", "show", arg]).unwrap();
+            let Commands::Config(ConfigArgs {
+                command: ConfigCommands::Show(show),
+            }) = cli.command
+            else {
+                panic!("expected config show subcommand for {arg}");
+            };
+            assert_eq!(show.target, expected);
+        }
+
+        let cli = Cli::try_parse_from(["ai", "config", "file"]).unwrap();
+        let Commands::Config(ConfigArgs {
+            command: ConfigCommands::File,
+        }) = cli.command
+        else {
+            panic!("expected config file subcommand");
+        };
     }
 
     #[test]

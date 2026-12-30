@@ -703,6 +703,26 @@ pub struct DockerTarget {
     pub require_pi: bool,
 }
 
+fn lookup_command<'a>(config: &'a Config, cmd_name: &str) -> Result<&'a CommandConfig> {
+    config.commands.get(cmd_name).with_context(|| {
+        let configured: Vec<&str> = config.commands.keys().map(String::as_str).collect();
+        let cfg_source = config.source_display();
+        if configured.is_empty() {
+            format!(
+                "command '{}' is not configured (no commands defined in '{}')",
+                cmd_name, cfg_source
+            )
+        } else {
+            format!(
+                "command '{}' is not configured in '{}' (available: {})",
+                cmd_name,
+                cfg_source,
+                configured.join(", ")
+            )
+        }
+    })
+}
+
 /// Returns the effective Docker image and network-isolation setting for `cmd_name`,
 /// or `None` if the command uses a non-Docker backend.
 pub fn resolve_docker_target(
@@ -710,21 +730,7 @@ pub fn resolve_docker_target(
     cmd_name: &str,
     overrides: &InvocationOverrides,
 ) -> Result<Option<DockerTarget>> {
-    let cmd_cfg = config.commands.get(cmd_name).with_context(|| {
-        let configured: Vec<&str> = config.commands.keys().map(String::as_str).collect();
-        if configured.is_empty() {
-            format!(
-                "command '{}' is not configured (no commands defined in isolate.yaml)",
-                cmd_name
-            )
-        } else {
-            format!(
-                "command '{}' is not configured in isolate.yaml (available: {})",
-                cmd_name,
-                configured.join(", ")
-            )
-        }
-    })?;
+    let cmd_cfg = lookup_command(config, cmd_name)?;
 
     let backend = overrides
         .backend
@@ -768,21 +774,7 @@ pub fn build_invocation(
     overrides: &InvocationOverrides,
     ctx: &HostContext,
 ) -> Result<Invocation> {
-    let cmd_cfg = config.commands.get(cmd_name).with_context(|| {
-        let configured: Vec<&str> = config.commands.keys().map(String::as_str).collect();
-        if configured.is_empty() {
-            format!(
-                "command '{}' is not configured (no commands defined in isolate.yaml)",
-                cmd_name
-            )
-        } else {
-            format!(
-                "command '{}' is not configured in isolate.yaml (available: {})",
-                cmd_name,
-                configured.join(", ")
-            )
-        }
-    })?;
+    let cmd_cfg = lookup_command(config, cmd_name)?;
 
     let tool = ToolName::from_command(cmd_name);
     let writable_home = cmd_cfg
@@ -808,13 +800,19 @@ pub fn build_invocation(
     let mount_host_bin = cmd_cfg
         .mount_host_bin
         .unwrap_or_else(|| tool.default_mount_host_bin());
+    let cfg_source = config.source_display();
     let host_bin = match backend {
         BackendKind::Docker if !mount_host_bin => None,
-        _ => Some(resolve_host_binary(
-            &cmd_cfg.bin,
-            &ctx.home,
-            ctx.path_env.as_deref(),
-        )?),
+        _ => Some(
+            resolve_host_binary(&cmd_cfg.bin, &ctx.home, ctx.path_env.as_deref()).with_context(
+                || {
+                    format!(
+                        "invalid binary configured for command '{}' in '{}'",
+                        cmd_name, cfg_source
+                    )
+                },
+            )?,
+        ),
     };
     let container_bin = cmd_cfg.container_bin.clone().unwrap_or_else(|| match backend {
         BackendKind::Docker => format!("/usr/local/bin/{}", cmd_name),
@@ -827,6 +825,8 @@ pub fn build_invocation(
     }
     let (mounts, copies, create_dirs) = resolve_mounts(
         tool,
+        cmd_name,
+        &cfg_source,
         cmd_cfg,
         ctx,
         &canonical_home,
@@ -890,6 +890,8 @@ fn path_is_within(path: &Path, base: &Path, canonical_base: &Path) -> bool {
 #[allow(clippy::too_many_arguments)]
 fn resolve_mounts(
     tool: ToolName,
+    cmd_name: &str,
+    cfg_source: &str,
     cmd_cfg: &CommandConfig,
     ctx: &HostContext,
     canonical_home: &Path,
@@ -931,8 +933,10 @@ fn resolve_mounts(
                 continue;
             } else {
                 bail!(
-                    "configured mount source '{}' does not exist",
-                    src_path.display()
+                    "configured mount source '{}' for command '{}' in '{}' does not exist",
+                    src_path.display(),
+                    cmd_name,
+                    cfg_source
                 );
             }
             continue;
@@ -947,8 +951,10 @@ fn resolve_mounts(
             continue;
         } else {
             bail!(
-                "configured mount source '{}' does not exist",
-                src_path.display()
+                "configured mount source '{}' for command '{}' in '{}' does not exist",
+                src_path.display(),
+                cmd_name,
+                cfg_source
             );
         };
 
@@ -1250,7 +1256,8 @@ fn build_docker_invocation(
 
     if docker_cfg.block_local_network && docker_cfg.network.as_deref() == Some("host") {
         bail!(
-            "docker.network 'host' cannot be combined with block_local_network: true (set block_local_network: false explicitly to allow host networking)"
+            "invalid Docker configuration in '{}': docker.network 'host' cannot be combined with block_local_network: true (set block_local_network: false explicitly to allow host networking)",
+            config.source_display()
         );
     }
 

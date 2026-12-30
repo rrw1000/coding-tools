@@ -1,4 +1,10 @@
-use crate::isolate::config::{ubuntu_image, DEFAULT_ISOLATE_IMAGE, DEFAULT_UBUNTU_VERSION};
+use crate::isolate::build_cache::{
+    BuildCacheServer, AI_BUILD_CACHE_HELPER_PATH, AI_BUILD_CACHE_HELPER_SCRIPT,
+    AI_BUILD_CACHE_TOKEN_ARG, AI_BUILD_CACHE_URL_ARG,
+};
+use crate::isolate::config::{
+    default_cache_dir, ubuntu_image, DEFAULT_ISOLATE_IMAGE, DEFAULT_UBUNTU_VERSION,
+};
 use crate::isolate::runner::shell_escape;
 use anyhow::{bail, Context, Result};
 use std::io::Write;
@@ -55,6 +61,18 @@ pub const ISOLATE_PI_LABEL: &str = "ai.isolate.pi";
 
 /// Path inside the `isolate` Docker image where the Pi coding agent (`pi`) is installed.
 pub const ISOLATE_PI_BIN_PATH: &str = "/usr/local/bin/pi";
+
+/// Docker image label set on `isolate` images that include the ARM64 Rust cross-compilation toolchain.
+pub const ISOLATE_RUST_ARM64_LABEL: &str = "ai.isolate.rust_arm64";
+
+/// Rust target triple for dynamically linked 64-bit ARM Linux (Raspberry Pi OS 64-bit / Debian / Ubuntu).
+pub const RUST_ARM64_GNU_TARGET: &str = "aarch64-unknown-linux-gnu";
+
+/// Rust target triple for statically linked 64-bit ARM Linux (portable across Raspberry Pi OS glibc versions).
+pub const RUST_ARM64_MUSL_TARGET: &str = "aarch64-unknown-linux-musl";
+
+/// Cross-linker / C compiler binary used for ARM64 Rust cross-compilation inside the `isolate` image.
+pub const RUST_ARM64_LINKER: &str = "aarch64-linux-gnu-gcc";
 
 /// POSIX shell init script baked into the `isolate` Docker image.
 ///
@@ -2069,6 +2087,25 @@ pub struct BuildImagePlan {
 }
 
 impl BuildImagePlan {
+    /// Attaches a live host build-cache HTTP server (`--network=host` and `--build-arg`s) to
+    /// this Docker build invocation.
+    pub fn with_build_cache(mut self, cache_url: &str, cache_token: &str) -> Self {
+        let insert_idx = self
+            .args
+            .iter()
+            .position(|a| a == "-t")
+            .unwrap_or_else(|| self.args.len().saturating_sub(1));
+        let cache_args = [
+            "--network=host".to_string(),
+            "--build-arg".to_string(),
+            format!("{AI_BUILD_CACHE_URL_ARG}={cache_url}"),
+            "--build-arg".to_string(),
+            format!("{AI_BUILD_CACHE_TOKEN_ARG}={cache_token}"),
+        ];
+        self.args.splice(insert_idx..insert_idx, cache_args);
+        self
+    }
+
     /// Formats the `docker build` invocation as a shell-escaped command string.
     pub fn format_shell_command(&self) -> String {
         std::iter::once(self.program.as_str())
@@ -2140,11 +2177,14 @@ fn format_dockerfile_printf_script(script: &str, dest_path: &str) -> String {
 }
 
 /// Generates the Dockerfile for the `"isolate"` container image based on `ubuntu_base_image`,
-/// installing up-to-date Node.js, Bun, Rust toolchains, captive Chromium + Playwright + visual
-/// verification tools (`webcheck`, ImageMagick, Xvfb, fonts, `jq`), Android SDK + headless
-/// Android emulator + pre-baked AVD (`android-emu`), the local-network firewall init helper,
-/// and the inter-agent communication server and CLI.
+/// installing up-to-date Node.js, Bun, Rust toolchains (including ARM64 cross-compilation targets
+/// and GCC cross-linker for Raspberry Pi), captive Chromium + Playwright + visual verification
+/// tools (`webcheck`, ImageMagick, Xvfb, fonts, `jq`), Android SDK + headless Android emulator +
+/// pre-baked AVD (`android-emu`), the local-network firewall init helper, and the inter-agent
+/// communication server and CLI.
 pub fn generate_dockerfile(ubuntu_base_image: &str) -> String {
+    let build_cache_helper_install =
+        format_dockerfile_printf_script(AI_BUILD_CACHE_HELPER_SCRIPT, AI_BUILD_CACHE_HELPER_PATH);
     let net_init_install =
         format_dockerfile_printf_script(ISOLATE_NET_INIT_SCRIPT, ISOLATE_NET_INIT_PATH);
     let comms_server_install =
@@ -2165,11 +2205,18 @@ LABEL {ISOLATE_NET_INIT_LABEL}="1" \
       {ISOLATE_COMMS_LABEL}="1" \
       {ISOLATE_BROWSER_LABEL}="1" \
       {ISOLATE_ANDROID_LABEL}="1" \
-      {ISOLATE_PI_LABEL}="1"
+      {ISOLATE_PI_LABEL}="1" \
+      {ISOLATE_RUST_ARM64_LABEL}="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
 ENV RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER={RUST_ARM64_LINKER} \
+    CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER={RUST_ARM64_LINKER} \
+    CC_aarch64_unknown_linux_gnu={RUST_ARM64_LINKER} \
+    CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++ \
+    AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar \
+    PKG_CONFIG_ALLOW_CROSS=1 \
     BUN_INSTALL=/usr/local/bun \
     NODE_PATH=/usr/local/lib/node_modules \
     PLAYWRIGHT_BROWSERS_PATH={PLAYWRIGHT_BROWSERS_PATH} \
@@ -2183,7 +2230,23 @@ ENV RUSTUP_HOME=/usr/local/rustup \
     ANDROID_DEFAULT_AVD={ANDROID_DEFAULT_AVD_NAME} \
     PATH={ANDROID_HOME_PATH}/cmdline-tools/latest/bin:{ANDROID_HOME_PATH}/platform-tools:{ANDROID_HOME_PATH}/emulator:{ANDROID_HOME_PATH}/build-tools/{ANDROID_DEFAULT_API_LEVEL}.0.0:/usr/local/cargo/bin:/usr/local/bun/bin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
-RUN apt-get update \
+# Bootstrap curl/ca-certificates and keep APT .deb archives during build steps so they can be cached on the host
+RUN rm -f /etc/apt/apt.conf.d/docker-clean \
+    && apt-get update \
+    && apt-get install -y --no-install-recommends \
+        ca-certificates \
+        curl \
+    && rm -rf /var/lib/apt/lists/*
+
+# Stage temporary host build-download cache helper (removed before the final layer finishes)
+{build_cache_helper_install}
+ARG {AI_BUILD_CACHE_URL_ARG}=""
+ARG {AI_BUILD_CACHE_TOKEN_ARG}=""
+
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && ai_cache_apt_restore \
+    && apt_before="$(find /var/cache/apt/archives -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l)" \
+    && apt-get update \
     && apt-get install -y --no-install-recommends \
         build-essential \
         ca-certificates \
@@ -2214,10 +2277,12 @@ RUN apt-get update \
         unzip \
         xvfb \
         xz-utils \
-    && rm -rf /var/lib/apt/lists/*
+    && ai_cache_apt_save "$apt_before" \
+    && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/*
 
-# Install latest Node.js (node, npm, npx, corepack)
-RUN arch="$(dpkg --print-architecture)" \
+# Install latest Node.js (node, npm, npx, corepack), caching the tarball in ~/.cache/ai
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
          amd64) node_arch="x64" ;; \
          arm64) node_arch="arm64" ;; \
@@ -2225,22 +2290,53 @@ RUN arch="$(dpkg --print-architecture)" \
        esac \
     && node_tarball="$(curl -fsSL https://nodejs.org/dist/latest/SHASUMS256.txt | grep -oE "node-v[0-9]+\.[0-9]+\.[0-9]+-linux-${{node_arch}}\.tar\.xz" | head -n 1)" \
     && test -n "$node_tarball" \
-    && curl -fsSL "https://nodejs.org/dist/latest/${{node_tarball}}" | tar -xJ --no-same-owner --strip-components=1 -C /usr/local \
+    && node_cache_key="node/${{node_tarball}}" \
+    && if ai_cache_get "$node_cache_key" /tmp/node.tar.xz; then \
+         echo "Using cached Node.js tarball (${{node_cache_key}})"; \
+       else \
+         curl -fsSL "https://nodejs.org/dist/latest/${{node_tarball}}" -o /tmp/node.tar.xz \
+         && ai_cache_put "$node_cache_key" /tmp/node.tar.xz; \
+       fi \
+    && tar -xJf /tmp/node.tar.xz --no-same-owner --strip-components=1 -C /usr/local \
+    && rm -f /tmp/node.tar.xz \
     && node --version \
     && npm --version
 
 # Install Pi coding agent (`pi`) globally
-RUN npm install -g --ignore-scripts @earendil-works/pi-coding-agent \
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && ai_cache_npm_restore \
+    && npm_before="$(find /tmp/npm-cache -type f 2>/dev/null | wc -l)" \
+    && npm_config_cache=/tmp/npm-cache npm install -g --ignore-scripts @earendil-works/pi-coding-agent \
+    && ai_cache_npm_save "$npm_before" \
+    && rm -rf /tmp/npm-cache \
     && chmod -R a+rX /usr/local/lib/node_modules /usr/local/bin \
     && pi --version
 
 # Install Playwright, @playwright/test, and captive Chromium browser with OS dependencies.
 # Wrap installed Chromium binaries with container-safe flags so bare `chromium.launch()` works
 # cleanly under `--cap-drop=ALL --security-opt=no-new-privileges:true` as a non-root UID.
-RUN npm install -g playwright@latest @playwright/test@latest \
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && arch="$(dpkg --print-architecture)" \
+    && ai_cache_npm_restore \
+    && npm_before="$(find /tmp/npm-cache -type f 2>/dev/null | wc -l)" \
+    && npm_config_cache=/tmp/npm-cache npm install -g playwright@latest @playwright/test@latest \
+    && ai_cache_npm_save "$npm_before" \
+    && rm -rf /tmp/npm-cache \
+    && ai_cache_apt_restore \
+    && apt_before="$(find /var/cache/apt/archives -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l)" \
+    && pw_ver="$(playwright --version | awk '{{print $2}}' | tr -cd 'A-Za-z0-9._-')" \
+    && pw_cache_key="playwright/chromium-${{pw_ver:-latest}}-${{arch}}.tar" \
     && mkdir -p "${{PLAYWRIGHT_BROWSERS_PATH}}" \
-    && (playwright install --with-deps chromium \
-        || PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24 playwright install --with-deps chromium) \
+    && if ai_cache_extract "$pw_cache_key" "${{PLAYWRIGHT_BROWSERS_PATH}}"; then \
+         echo "Restored Playwright Chromium from host cache (${{pw_cache_key}})" \
+         && (playwright install-deps chromium \
+             || PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24 playwright install-deps chromium); \
+       else \
+         (playwright install --with-deps chromium \
+          || PLAYWRIGHT_HOST_PLATFORM_OVERRIDE=ubuntu24 playwright install --with-deps chromium) \
+         && ai_cache_store_dir "$pw_cache_key" "${{PLAYWRIGHT_BROWSERS_PATH}}"; \
+       fi \
+    && ai_cache_apt_save "$apt_before" \
     && for bin in \
          "${{PLAYWRIGHT_BROWSERS_PATH}}"/chromium-*/chrome-linux*/chrome \
          "${{PLAYWRIGHT_BROWSERS_PATH}}"/chromium_headless_shell-*/chrome-linux*/headless_shell \
@@ -2251,32 +2347,47 @@ RUN npm install -g playwright@latest @playwright/test@latest \
            && chmod 0755 "$bin"; \
          fi; \
        done \
-    && rm -rf /var/lib/apt/lists/* \
+    && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* \
     && chmod -R a+rX "${{PLAYWRIGHT_BROWSERS_PATH}}" /usr/local/lib/node_modules \
     && playwright --version
 
 # Install Android SDK command-line tools, platform-tools (adb), build-tools, headless emulator,
 # API {ANDROID_DEFAULT_API_LEVEL} Google APIs system image, and a pre-baked Pixel AVD template.
-RUN arch="$(dpkg --print-architecture)" \
+# Caches the downloaded command-line tools zip and installed SDK tree in ~/.cache/ai/android/.
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && arch="$(dpkg --print-architecture)" \
     && case "$arch" in \
          amd64) android_abi="x86_64" ;; \
          arm64) android_abi="arm64-v8a" ;; \
          *) echo "Unsupported architecture for Android emulator: $arch" >&2; exit 1 ;; \
        esac \
-    && mkdir -p "${{ANDROID_HOME}}/cmdline-tools" "${{ANDROID_AVD_TEMPLATE_DIR}}" \
-    && cmdtools_zip="$(curl -fsSL https://dl.google.com/android/repository/repository2-3.xml | grep -oE 'commandlinetools-linux-[0-9]+_latest\.zip' | sort -t- -k3 -n | tail -n 1 || true)" \
-    && cmdtools_zip="${{cmdtools_zip:-commandlinetools-linux-11076708_latest.zip}}" \
-    && curl -fsSL "https://dl.google.com/android/repository/${{cmdtools_zip}}" -o /tmp/android-cmdtools.zip \
-    && unzip -q /tmp/android-cmdtools.zip -d "${{ANDROID_HOME}}/cmdline-tools" \
-    && mv "${{ANDROID_HOME}}/cmdline-tools/cmdline-tools" "${{ANDROID_HOME}}/cmdline-tools/latest" \
-    && rm -f /tmp/android-cmdtools.zip \
-    && (yes || true) | sdkmanager --sdk_root="${{ANDROID_HOME}}" --licenses >/dev/null \
-    && sdkmanager --sdk_root="${{ANDROID_HOME}}" \
-         "platform-tools" \
-         "emulator" \
-         "platforms;android-{ANDROID_DEFAULT_API_LEVEL}" \
-         "build-tools;{ANDROID_DEFAULT_API_LEVEL}.0.0" \
-         "system-images;android-{ANDROID_DEFAULT_API_LEVEL};google_apis;${{android_abi}}" \
+    && mkdir -p "${{ANDROID_HOME}}" "${{ANDROID_AVD_TEMPLATE_DIR}}" \
+    && android_cache_key="android/sdk-api{ANDROID_DEFAULT_API_LEVEL}-${{android_abi}}.tar" \
+    && if ai_cache_extract "$android_cache_key" "${{ANDROID_HOME}}"; then \
+         echo "Restored Android SDK from host cache (${{android_cache_key}})"; \
+       else \
+         rm -rf "${{ANDROID_HOME}}"/* \
+         && mkdir -p "${{ANDROID_HOME}}/cmdline-tools" \
+         && cmdtools_zip="$(curl -fsSL https://dl.google.com/android/repository/repository2-3.xml | grep -oE 'commandlinetools-linux-[0-9]+_latest\.zip' | sort -t- -k3 -n | tail -n 1 || true)" \
+         && cmdtools_zip="${{cmdtools_zip:-commandlinetools-linux-11076708_latest.zip}}" \
+         && if ai_cache_get "android/${{cmdtools_zip}}" /tmp/android-cmdtools.zip; then \
+              echo "Using cached Android command-line tools (android/${{cmdtools_zip}})"; \
+            else \
+              curl -fsSL "https://dl.google.com/android/repository/${{cmdtools_zip}}" -o /tmp/android-cmdtools.zip \
+              && ai_cache_put "android/${{cmdtools_zip}}" /tmp/android-cmdtools.zip; \
+            fi \
+         && unzip -q /tmp/android-cmdtools.zip -d "${{ANDROID_HOME}}/cmdline-tools" \
+         && mv "${{ANDROID_HOME}}/cmdline-tools/cmdline-tools" "${{ANDROID_HOME}}/cmdline-tools/latest" \
+         && rm -f /tmp/android-cmdtools.zip \
+         && (yes || true) | sdkmanager --sdk_root="${{ANDROID_HOME}}" --licenses >/dev/null \
+         && sdkmanager --sdk_root="${{ANDROID_HOME}}" \
+              "platform-tools" \
+              "emulator" \
+              "platforms;android-{ANDROID_DEFAULT_API_LEVEL}" \
+              "build-tools;{ANDROID_DEFAULT_API_LEVEL}.0.0" \
+              "system-images;android-{ANDROID_DEFAULT_API_LEVEL};google_apis;${{android_abi}}" \
+         && ai_cache_store_dir "$android_cache_key" "${{ANDROID_HOME}}"; \
+       fi \
     && (echo "no" | ANDROID_AVD_HOME="${{ANDROID_AVD_TEMPLATE_DIR}}" avdmanager create avd \
           --force \
           --name "${{ANDROID_DEFAULT_AVD}}" \
@@ -2297,26 +2408,77 @@ RUN arch="$(dpkg --print-architecture)" \
     && adb version \
     && emulator -version | head -n 2
 
-# Install latest Bun (bun, bunx)
-RUN curl -fsSL https://bun.sh/install | bash \
+# Install latest Bun (bun, bunx), caching /usr/local/bun by release tag in ~/.cache/ai/bun/
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && arch="$(dpkg --print-architecture)" \
+    && bun_tag="$(curl -fsSI -o /dev/null -w '%{{url_effective}}' -L https://github.com/oven-sh/bun/releases/latest 2>/dev/null | sed 's#.*/##' | tr -cd 'A-Za-z0-9._-' || true)" \
+    && bun_cache_key="bun/bun-${{bun_tag:-latest}}-${{arch}}.tar" \
+    && if ai_cache_extract "$bun_cache_key" /usr/local/bun; then \
+         echo "Restored Bun from host cache (${{bun_cache_key}})"; \
+       else \
+         rm -rf /usr/local/bun \
+         && curl -fsSL https://bun.sh/install | bash \
+         && ai_cache_store_dir "$bun_cache_key" /usr/local/bun; \
+       fi \
     && chmod -R a+rX /usr/local/bun \
     && bun --version
 
-# Install latest stable Rust toolchain (rustc, cargo, rustfmt, clippy)
-RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile default \
+# Install ARM64 (aarch64) C/C++ cross-compilation toolchain on non-arm64 hosts (native on arm64)
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && arch="$(dpkg --print-architecture)" \
+    && if [ "$arch" != "arm64" ]; then \
+         ai_cache_apt_restore \
+         && apt_before="$(find /var/cache/apt/archives -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l)" \
+         && apt-get update \
+         && apt-get install -y --no-install-recommends \
+              gcc-aarch64-linux-gnu \
+              g++-aarch64-linux-gnu \
+              libc6-dev-arm64-cross \
+         && ai_cache_apt_save "$apt_before" \
+         && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/*; \
+       fi \
+    && {RUST_ARM64_LINKER} --version | head -n 1
+
+# Install latest stable Rust toolchain (rustc, cargo, rustfmt, clippy) plus ARM64 cross-compilation targets
+RUN . {AI_BUILD_CACHE_HELPER_PATH} \
+    && arch="$(dpkg --print-architecture)" \
+    && rust_date="$(curl -fsSL https://static.rust-lang.org/dist/channel-rust-stable-date.txt 2>/dev/null | tr -cd '0-9-' || true)" \
+    && rust_cache_key="rust/toolchain-${{rust_date:-latest}}-${{arch}}-arm64.tar" \
+    && if ai_cache_extract "$rust_cache_key" /usr/local; then \
+         echo "Restored Rust toolchain from host cache (${{rust_cache_key}})"; \
+       else \
+         rm -rf /usr/local/rustup /usr/local/cargo \
+         && curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --no-modify-path --profile default \
+         && rustup target add {RUST_ARM64_GNU_TARGET} {RUST_ARM64_MUSL_TARGET} \
+         && tar -cf - -C /usr/local rustup cargo | ai_cache_put "$rust_cache_key" -; \
+       fi \
+    && {{ \
+         printf '[target.{RUST_ARM64_GNU_TARGET}]\n'; \
+         printf 'linker = "{RUST_ARM64_LINKER}"\n\n'; \
+         printf '[target.{RUST_ARM64_MUSL_TARGET}]\n'; \
+         printf 'linker = "{RUST_ARM64_LINKER}"\n'; \
+       }} > /usr/local/cargo/config.toml \
+    && printf 'fn main() {{ println!("arm64 ok"); }}\n' > /tmp/arm64-smoke.rs \
+    && rustc --target {RUST_ARM64_GNU_TARGET} -C linker={RUST_ARM64_LINKER} /tmp/arm64-smoke.rs -o /tmp/arm64-gnu-smoke \
+    && rustc --target {RUST_ARM64_MUSL_TARGET} -C linker={RUST_ARM64_LINKER} /tmp/arm64-smoke.rs -o /tmp/arm64-musl-smoke \
+    && readelf -h /tmp/arm64-gnu-smoke | grep -qi aarch64 \
+    && readelf -h /tmp/arm64-musl-smoke | grep -qi aarch64 \
+    && rm -f /tmp/arm64-smoke.rs /tmp/arm64-gnu-smoke /tmp/arm64-musl-smoke \
     && chmod -R a+rX /usr/local/rustup \
     && chmod -R a+rwX /usr/local/cargo \
     && rustc --version \
     && cargo --version \
     && rustfmt --version \
-    && cargo clippy --version
+    && cargo clippy --version \
+    && rustup target list --installed
 
 # Install network-isolation init helper (blocks local/private networks, then drops privileges via setpriv)
 {net_init_install}
-# Install captive Chromium wrapper and standard browser aliases
+# Install captive Chromium wrapper and standard browser aliases, and clean up build cache helper
 {chrome_wrapper_install}RUN ln -sf {ISOLATE_CHROME_WRAPPER_PATH} /usr/local/bin/chromium-browser \
     && ln -sf {ISOLATE_CHROME_WRAPPER_PATH} /usr/local/bin/google-chrome \
-    && ln -sf {ISOLATE_CHROME_WRAPPER_PATH} /usr/local/bin/chrome
+    && ln -sf {ISOLATE_CHROME_WRAPPER_PATH} /usr/local/bin/chrome \
+    && rm -f {AI_BUILD_CACHE_HELPER_PATH}
 
 # Install visual web-application verification CLI (`webcheck`)
 {webcheck_cli_install}
@@ -2507,16 +2669,37 @@ pub fn ensure_docker_image_ready_with_pi(
             }
         }
         ImagePresence::OutdatedPi => {
-            bail!(
-                "Docker image '{}' was built without the Pi coding agent ('{}' not found). Run 'ai rebuild' to update it.",
-                image,
-                ISOLATE_PI_BIN_PATH
-            );
+            if is_default_isolate_image(image) {
+                bail!(
+                    "Docker image '{}' was built without the Pi coding agent ('{}' not found). Run 'ai rebuild' to update it.",
+                    image,
+                    ISOLATE_PI_BIN_PATH
+                );
+            } else {
+                let cfg_display = match config_path {
+                    Some(path) => path.display().to_string(),
+                    None => "~/.config/ai/isolate.yaml".to_string(),
+                };
+                bail!(
+                    "'{}' was not found in Docker image '{}' (missing the Pi coding agent). You may have an old config file at '{}'; please delete it and try again.",
+                    ISOLATE_PI_BIN_PATH,
+                    image,
+                    cfg_display
+                );
+            }
         }
         ImagePresence::Missing => {
             if is_default_isolate_image(image) {
                 bail!(
                     "Docker image '{}' does not exist. Run 'ai build' to build it first.",
+                    image
+                );
+            } else if let Some(path) = config_path {
+                bail!(
+                    "Docker image '{}' (configured in '{}') does not exist. Run 'ai build' to build the default '{}' image, or build/pull '{}'.",
+                    image,
+                    path.display(),
+                    DEFAULT_ISOLATE_IMAGE,
                     image
                 );
             } else {
@@ -2576,8 +2759,15 @@ pub fn run_image_build(
     dry_run: bool,
 ) -> Result<()> {
     let plan = plan_image_build(ubuntu_version, force_rebuild)?;
+    let host_cache_dir = std::env::var_os("HOME")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .map(|home| default_cache_dir(&home));
 
     if dry_run {
+        if let Some(ref cache_dir) = host_cache_dir {
+            println!("# Host download cache: {}", cache_dir.display());
+        }
         println!("{}", plan.format_shell_command());
         println!();
         print!("{}", plan.dockerfile);
@@ -2591,6 +2781,16 @@ pub fn run_image_build(
         );
         return Ok(());
     }
+
+    let (plan, _cache_server) = match host_cache_dir {
+        Some(ref cache_dir) => {
+            let server = BuildCacheServer::start(cache_dir)?;
+            eprintln!("Using host build download cache at '{}'", cache_dir.display());
+            let plan = plan.with_build_cache(server.url(), server.token());
+            (plan, Some(server))
+        }
+        None => (plan, None),
+    };
 
     plan.execute()
 }

@@ -16,6 +16,26 @@ pub enum BackendKind {
     Bwrap,
 }
 
+/// Target tool accepted by `ai config show <tgt>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
+pub enum ConfigTarget {
+    Shell,
+    Agy,
+    Pi,
+}
+
+impl ConfigTarget {
+    /// Returns the default `commands:` YAML stanza for this tool, sourced from the exact
+    /// same text used to build [`DEFAULT_CONFIG_YAML`].
+    pub const fn default_stanza(self) -> &'static str {
+        match self {
+            Self::Shell => DEFAULT_SHELL_STANZA_YAML,
+            Self::Agy => DEFAULT_AGY_STANZA_YAML,
+            Self::Pi => DEFAULT_PI_STANZA_YAML,
+        }
+    }
+}
+
 /// Recognized isolated tool / coding agent command name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ToolName {
@@ -276,6 +296,9 @@ pub struct Config {
     pub docker: DockerConfig,
     pub bwrap: BwrapConfig,
     pub commands: BTreeMap<String, CommandConfig>,
+    /// Path to the configuration file from which this [`Config`] was loaded, if any.
+    #[serde(skip)]
+    pub source_path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -285,12 +308,25 @@ impl Default for Config {
             docker: DockerConfig::default(),
             bwrap: BwrapConfig::default(),
             commands: BTreeMap::new(),
+            source_path: None,
         }
     }
 }
 
-/// Default YAML configuration written on first start when no config file exists.
-pub const DEFAULT_CONFIG_YAML: &str = r#"backend: docker
+impl Config {
+    /// Returns the display path of the configuration file actually read, or `"isolate.yaml"`
+    /// when this [`Config`] was constructed in memory without a file path.
+    pub fn source_display(&self) -> String {
+        match &self.source_path {
+            Some(path) => path.display().to_string(),
+            None => "isolate.yaml".to_string(),
+        }
+    }
+}
+
+macro_rules! default_config_header_yaml {
+    () => {
+        r#"backend: docker
 
 docker:
   image: isolate
@@ -308,7 +344,13 @@ bwrap:
   share_net: true
 
 commands:
-  agy:
+"#
+    };
+}
+
+macro_rules! default_agy_stanza_yaml {
+    () => {
+        r#"  agy:
     bin: ~/.local/bin/agy
     workdir_access: read_write
     writable_home: true
@@ -345,7 +387,13 @@ commands:
       - GOOGLE_CLOUD_PROJECT
       - GOOGLE_CLOUD_QUOTA_PROJECT
       - GOOGLE_APPLICATION_CREDENTIALS
-  pi:
+"#
+    };
+}
+
+macro_rules! default_pi_stanza_yaml {
+    () => {
+        r#"  pi:
     bin: pi
     container_bin: /usr/local/bin/pi
     mount_host_bin: false
@@ -392,7 +440,13 @@ commands:
       - GOOGLE_CLOUD_LOCATION
       - GOOGLE_APPLICATION_CREDENTIALS
       - PI_CODING_AGENT_DIR
-  bash:
+"#
+    };
+}
+
+macro_rules! default_shell_stanza_yaml {
+    () => {
+        r#"  bash:
     bin: /bin/bash
     workdir_access: read_write
     mounts:
@@ -413,11 +467,35 @@ commands:
       - COLORTERM
       - LANG
       - LC_ALL
-"#;
+"#
+    };
+}
+
+/// Default `commands:` YAML stanza for `agy`.
+pub const DEFAULT_AGY_STANZA_YAML: &str = default_agy_stanza_yaml!();
+
+/// Default `commands:` YAML stanza for `pi`.
+pub const DEFAULT_PI_STANZA_YAML: &str = default_pi_stanza_yaml!();
+
+/// Default `commands:` YAML stanza for the shell (`bash`).
+pub const DEFAULT_SHELL_STANZA_YAML: &str = default_shell_stanza_yaml!();
+
+/// Default YAML configuration written on first start when no config file exists.
+pub const DEFAULT_CONFIG_YAML: &str = concat!(
+    default_config_header_yaml!(),
+    default_agy_stanza_yaml!(),
+    default_pi_stanza_yaml!(),
+    default_shell_stanza_yaml!(),
+);
 
 /// Returns the default configuration file path (`~/.config/ai/isolate.yaml`).
 pub fn default_config_path(home: &Path) -> PathBuf {
     home.join(".config").join("ai").join("isolate.yaml")
+}
+
+/// Returns the default host download cache directory (`~/.cache/ai`) used by `ai build` / `ai rebuild`.
+pub fn default_cache_dir(home: &Path) -> PathBuf {
+    home.join(".cache").join("ai")
 }
 
 /// Ensures a default configuration file exists at `path`, writing `DEFAULT_CONFIG_YAML`
@@ -465,8 +543,9 @@ pub fn load_config(path: &Path) -> Result<Config> {
             path.display()
         )
     })?;
-    let cfg: Config = serde_yaml::from_str(&raw)
+    let mut cfg: Config = serde_yaml::from_str(&raw)
         .with_context(|| format!("failed to parse YAML config at '{}'", path.display()))?;
+    cfg.source_path = Some(path.to_path_buf());
     Ok(cfg)
 }
 
