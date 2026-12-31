@@ -1,20 +1,33 @@
+use ai::isolate::build_cache::{
+    validate_cache_key, BuildCacheServer, AI_BUILD_CACHE_HELPER_PATH, AI_BUILD_CACHE_HELPER_SCRIPT,
+    AI_BUILD_CACHE_TOKEN_ARG, AI_BUILD_CACHE_URL_ARG,
+};
 use ai::isolate::config::{
-    default_config_path, ensure_default_config, expand_env_template, expand_tilde, load_config,
-    resolve_host_binary, ubuntu_image, BackendKind, Config, DockerConfig, DEFAULT_CONFIG_YAML,
-    DEFAULT_DOCKER_SHM_SIZE, DEFAULT_ISOLATE_IMAGE,
+    default_cache_dir, default_config_path, ensure_default_config, expand_env_template,
+    expand_tilde, load_config, resolve_host_binary, ubuntu_image, BackendKind, Config,
+    ConfigTarget, DockerConfig, DEFAULT_AGY_STANZA_YAML, DEFAULT_CONFIG_YAML,
+    DEFAULT_DOCKER_SHM_SIZE, DEFAULT_FORWARD_HOST_PORTS, DEFAULT_ISOLATE_IMAGE,
+    DEFAULT_PI_STANZA_YAML, DEFAULT_SHELL_STANZA_YAML,
 };
 use ai::isolate::image::{
     generate_dockerfile, plan_image_build, ANDROID_AVD_TEMPLATE_DIR, ANDROID_DEFAULT_API_LEVEL,
     ANDROID_DEFAULT_AVD_NAME, ANDROID_HOME_PATH, ISOLATE_ANDROID_EMU_CLI_PATH,
     ISOLATE_ANDROID_EMU_CLI_SCRIPT, ISOLATE_ANDROID_LABEL, ISOLATE_BROWSER_LABEL,
     ISOLATE_CHROME_WRAPPER_PATH, ISOLATE_CHROME_WRAPPER_SCRIPT, ISOLATE_NET_INIT_LABEL,
-    ISOLATE_NET_INIT_PATH, ISOLATE_NET_INIT_SCRIPT, ISOLATE_WEBCHECK_CLI_PATH,
-    ISOLATE_WEBCHECK_CLI_SCRIPT, PLAYWRIGHT_BROWSERS_PATH,
+    ISOLATE_NET_INIT_PATH, ISOLATE_NET_INIT_SCRIPT, ISOLATE_RUST_ARM64_LABEL,
+    ISOLATE_WEBCHECK_CLI_PATH, ISOLATE_WEBCHECK_CLI_SCRIPT, PLAYWRIGHT_BROWSERS_PATH,
+    RUST_ARM64_GNU_TARGET, RUST_ARM64_LINKER, RUST_ARM64_MUSL_TARGET,
+};
+use ai::isolate::port_forward::{
+    plan_host_port_forwarding_dry_run, prepare_host_port_forwarding, HostPortTunnelSpec,
+    HOST_PORT_SOCKET_CONTAINER_DIR, HOST_PORT_TUNNEL_SCRIPT_CONTAINER_PATH,
 };
 use ai::isolate::runner::{
     build_invocation, is_statically_blocked_ipv4, is_statically_blocked_ipv6, resolve_docker_image,
-    resolve_docker_target, resolve_workdir, HostContext, InvocationOverrides,
+    resolve_docker_target, resolve_forward_host_ports, resolve_workdir, HostContext,
+    InvocationOverrides,
 };
+use ai::mcp::McpTunnelSpec;
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
@@ -720,7 +733,10 @@ fn cli_creates_default_config_on_first_start_and_uses_dir_arg() {
     assert!(dry_stdout.contains(&format!("-w {}", canonical_target.display())));
     assert!(dry_stdout.contains("--dns 1.1.1.1 --dns 8.8.8.8"));
     assert!(dry_stdout.contains(&format!("isolate {ISOLATE_NET_INIT_PATH} ")));
-    assert!(dry_stdout.contains(" -- /usr/local/bin/bash -c 'echo hi'"));
+    assert!(dry_stdout.contains(&format!(":{HOST_PORT_SOCKET_CONTAINER_DIR}")));
+    assert!(dry_stdout.contains("9931:/run/isolate-ports/9931.sock"));
+    assert!(dry_stdout.contains("isolate-init /bin/bash -c 'echo hi'"));
+    assert!(!dry_stdout.contains(":/bin/bash:ro"));
 
     // `--ubuntu` is no longer accepted on `isolate` (it belongs to `build` / `rebuild`).
     let ubuntu_on_isolate = Command::new(bin)
@@ -873,6 +889,30 @@ fn dockerfile_and_build_plans_include_ubuntu_node_bun_and_rust() {
     assert!(df.contains("RUSTUP_HOME=/usr/local/rustup"));
     assert!(df.contains("CARGO_HOME=/usr/local/cargo"));
     assert!(df.contains("BUN_INSTALL=/usr/local/bun"));
+    assert!(df.contains(&format!("{ISOLATE_RUST_ARM64_LABEL}=\"1\"")));
+    assert!(df.contains(&format!(
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER={RUST_ARM64_LINKER}"
+    )));
+    assert!(df.contains(&format!(
+        "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER={RUST_ARM64_LINKER}"
+    )));
+    assert!(df.contains(&format!("CC_aarch64_unknown_linux_gnu={RUST_ARM64_LINKER}")));
+    assert!(df.contains("CXX_aarch64_unknown_linux_gnu=aarch64-linux-gnu-g++"));
+    assert!(df.contains("AR_aarch64_unknown_linux_gnu=aarch64-linux-gnu-ar"));
+    assert!(df.contains("PKG_CONFIG_ALLOW_CROSS=1"));
+    assert!(df.contains("gcc-aarch64-linux-gnu"));
+    assert!(df.contains("g++-aarch64-linux-gnu"));
+    assert!(df.contains("libc6-dev-arm64-cross"));
+    assert!(df.contains(&format!(
+        "rustup target add {RUST_ARM64_GNU_TARGET} {RUST_ARM64_MUSL_TARGET}"
+    )));
+    assert!(df.contains("/usr/local/cargo/config.toml"));
+    assert!(df.contains(&format!(
+        "rustc --target {RUST_ARM64_GNU_TARGET} -C linker={RUST_ARM64_LINKER}"
+    )));
+    assert!(df.contains(&format!(
+        "rustc --target {RUST_ARM64_MUSL_TARGET} -C linker={RUST_ARM64_LINKER}"
+    )));
 
     let build_plan = plan_image_build(None, false).unwrap();
     assert_eq!(build_plan.image_tag, "isolate");
@@ -1052,9 +1092,10 @@ exit 1
     let iso_stdout = String::from_utf8_lossy(&iso_ok.stdout);
     assert!(iso_stdout.contains("FAKE_DOCKER_RUN:"));
     assert!(iso_stdout.contains(&format!(" isolate {ISOLATE_NET_INIT_PATH} ")));
-    assert!(iso_stdout.contains(" -- /usr/local/bin/bash -c echo ok"));
+    assert!(iso_stdout.contains(&format!(":{HOST_PORT_SOCKET_CONTAINER_DIR}")));
+    assert!(iso_stdout.contains("isolate-init /bin/bash -c echo ok"));
 
-    // 7. `ai rebuild --ubuntu 26.04` forcibly rebuilds with `--no-cache --pull` even though image exists.
+    // 7. `ai rebuild --ubuntu 26.04` forcibly rebuilds with `--no-cache --pull` and host cache args even though image exists.
     let rebuild_out = Command::new(bin)
         .env("HOME", &home)
         .env("PATH", &path_env)
@@ -1067,7 +1108,12 @@ exit 1
         String::from_utf8_lossy(&rebuild_out.stderr)
     );
     let final_log = fs::read_to_string(&docker_log).unwrap();
-    assert!(final_log.contains("build --no-cache --pull -t isolate -"));
+    assert!(
+        final_log.contains("build --no-cache --pull --network=host --build-arg AI_BUILD_CACHE_URL=http://127.0.0.1:")
+            && final_log.contains("--build-arg AI_BUILD_CACHE_TOKEN=")
+            && final_log.contains("-t isolate -"),
+        "unexpected docker log: {final_log}"
+    );
     let rebuilt_df = fs::read_to_string(&dockerfile_dump).unwrap();
     assert!(rebuilt_df.starts_with("FROM ubuntu:26.04\n"));
 }
@@ -1248,14 +1294,7 @@ fn isolate_net_init_script_is_valid_posix_sh_and_enforces_rules_or_fails_closed(
     // 1. Verify the exact printf snippet inside the generated Dockerfile reproduces
     //    ISOLATE_NET_INIT_SCRIPT cleanly and passes `sh -n` syntax validation.
     let script_path = tmp.path().join("isolate-net-init");
-    let run_marker = "RUN printf '%s\\n' \\\n";
-    let end_marker = format!("chmod 0755 {ISOLATE_NET_INIT_PATH}");
-    let start = df.find(run_marker).expect("expected printf RUN block in Dockerfile");
-    let end = df[start..]
-        .find(&end_marker)
-        .map(|off| start + off + end_marker.len())
-        .expect("expected chmod end of isolate-net-init RUN block");
-    let snippet = df[start + 4..end]
+    let snippet = extract_dockerfile_printf_block(&df, ISOLATE_NET_INIT_PATH)
         .replace(ISOLATE_NET_INIT_PATH, &script_path.display().to_string());
     let render_out = Command::new("/bin/sh")
         .args(["-c", &snippet])
@@ -2293,4 +2332,1148 @@ exit 0
     assert!(adb_history.contains("shell input text hello%sworld"));
     assert!(adb_history.contains("shell input keyevent KEYCODE_HOME"));
     assert!(adb_history.contains("-s emulator-5556 emu kill"));
+}
+
+#[test]
+fn config_errors_report_actual_file_path_read() {
+    let tmp = TempDir::new("config-error-paths");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+
+    // 1. Unknown command with non-empty commands reports the actual config file path.
+    let custom_cfg_path = tmp.path().join("my-custom-config.yaml");
+    fs::write(
+        &custom_cfg_path,
+        r#"
+backend: docker
+commands:
+  agy:
+    bin: ~/.local/bin/agy
+    mounts:
+      - source: ~/.missing-required-mount
+  badbin:
+    bin: /nonexistent/path/to/badbin
+  hostnet:
+    bin: /bin/bash
+    docker:
+      network: host
+"#,
+    )
+    .unwrap();
+    let cfg = load_config(&custom_cfg_path).unwrap();
+    let expected_path = custom_cfg_path.display().to_string();
+    assert_eq!(cfg.source_path.as_deref(), Some(custom_cfg_path.as_path()));
+
+    let err_resolve = resolve_docker_target(&cfg, "unknown", &InvocationOverrides::default())
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_resolve.contains(&expected_path) && !err_resolve.contains("in isolate.yaml"),
+        "expected resolve_docker_target error to report '{expected_path}', got: {err_resolve}"
+    );
+
+    let err_build = build_invocation(&cfg, "unknown", &[], &InvocationOverrides::default(), &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_build.contains(&expected_path) && !err_build.contains("in isolate.yaml"),
+        "expected build_invocation unknown command error to report '{expected_path}', got: {err_build}"
+    );
+
+    // 2. Empty commands reports the actual config file path.
+    let empty_cfg_path = tmp.path().join("empty-cmds.yaml");
+    fs::write(&empty_cfg_path, "backend: docker\ncommands: {}\n").unwrap();
+    let empty_cfg = load_config(&empty_cfg_path).unwrap();
+    let empty_expected = empty_cfg_path.display().to_string();
+    let err_empty =
+        build_invocation(&empty_cfg, "bash", &[], &InvocationOverrides::default(), &ctx)
+            .unwrap_err()
+            .to_string();
+    assert!(
+        err_empty.contains(&empty_expected) && !err_empty.contains("in isolate.yaml"),
+        "expected empty commands error to report '{empty_expected}', got: {err_empty}"
+    );
+
+    // 3. Missing required mount reports the actual config file path.
+    let err_mount = build_invocation(&cfg, "agy", &[], &InvocationOverrides::default(), &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_mount.contains(&expected_path) && err_mount.contains("does not exist"),
+        "expected missing mount error to report '{expected_path}', got: {err_mount}"
+    );
+
+    // 4. Invalid configured binary reports the actual config file path.
+    let err_bin = format!(
+        "{:#}",
+        build_invocation(&cfg, "badbin", &[], &InvocationOverrides::default(), &ctx).unwrap_err()
+    );
+    assert!(
+        err_bin.contains(&expected_path) && err_bin.contains("does not exist"),
+        "expected invalid binary error to report '{expected_path}', got: {err_bin}"
+    );
+
+    // 5. Invalid Docker network: host + block_local_network reports the actual config file path.
+    let err_host = build_invocation(&cfg, "hostnet", &[], &InvocationOverrides::default(), &ctx)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        err_host.contains(&expected_path) && err_host.contains("network 'host'"),
+        "expected host network error to report '{expected_path}', got: {err_host}"
+    );
+}
+
+#[test]
+fn cli_reports_actual_config_file_path_on_errors() {
+    let tmp = TempDir::new("cli-config-error-paths");
+    let home = tmp.path().join("home");
+    let target_dir = tmp.path().join("workspace");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&target_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    // 1. Custom config file via `-c`: unconfigured command error reports the custom path.
+    let custom_cfg = tmp.path().join("custom-iso.yaml");
+    fs::write(
+        &custom_cfg,
+        r#"backend: docker
+docker:
+  image: missing-custom-image:99
+commands:
+  bash:
+    bin: /bin/bash
+"#,
+    )
+    .unwrap();
+    let custom_path_str = custom_cfg.display().to_string();
+
+    let out_unknown = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "isolate",
+            "-c",
+            &custom_path_str,
+            "--dry-run",
+            target_dir.to_str().unwrap(),
+            "not-defined",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_unknown.status.success());
+    let stderr_unknown = String::from_utf8_lossy(&out_unknown.stderr);
+    assert!(
+        stderr_unknown.contains(&custom_path_str)
+            && !stderr_unknown.contains("in isolate.yaml")
+            && stderr_unknown.contains("available: bash"),
+        "unexpected stderr for custom config unknown command: {stderr_unknown}"
+    );
+
+    // 2. Default config file: unconfigured command error reports the full default path, not bare `isolate.yaml`.
+    let default_path = default_config_path(&home);
+    let default_path_str = default_path.display().to_string();
+    let out_default = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "isolate",
+            "--dry-run",
+            target_dir.to_str().unwrap(),
+            "not-defined",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_default.status.success());
+    let stderr_default = String::from_utf8_lossy(&out_default.stderr);
+    assert!(
+        stderr_default.contains(&default_path_str),
+        "expected stderr to contain full default path '{default_path_str}', got: {stderr_default}"
+    );
+
+    // 3. Custom config file with missing Docker image reports the custom config path.
+    let fake_docker_missing = r#"#!/bin/sh
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    exit 1
+fi
+exit 1
+"#;
+    let path_env = install_fake_docker(tmp.path(), fake_docker_missing);
+    let out_missing_img = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "isolate",
+            "-c",
+            &custom_path_str,
+            target_dir.to_str().unwrap(),
+            "bash",
+        ])
+        .output()
+        .unwrap();
+    assert!(!out_missing_img.status.success());
+    let stderr_missing_img = String::from_utf8_lossy(&out_missing_img.stderr);
+    assert!(
+        stderr_missing_img.contains(&custom_path_str)
+            && stderr_missing_img.contains("missing-custom-image:99"),
+        "expected stderr for missing custom image to contain '{custom_path_str}', got: {stderr_missing_img}"
+    );
+}
+
+#[test]
+fn config_target_stanzas_share_source_with_default_config_yaml_and_paste_cleanly() {
+    let default_cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+
+    assert_eq!(ConfigTarget::Agy.default_stanza(), DEFAULT_AGY_STANZA_YAML);
+    assert_eq!(ConfigTarget::Pi.default_stanza(), DEFAULT_PI_STANZA_YAML);
+    assert_eq!(
+        ConfigTarget::Shell.default_stanza(),
+        DEFAULT_SHELL_STANZA_YAML
+    );
+
+    for (target, cmd_key) in [
+        (ConfigTarget::Agy, "agy"),
+        (ConfigTarget::Pi, "pi"),
+        (ConfigTarget::Shell, "bash"),
+    ] {
+        let stanza = target.default_stanza();
+        assert!(
+            DEFAULT_CONFIG_YAML.contains(stanza),
+            "DEFAULT_CONFIG_YAML must contain exact stanza for {cmd_key}"
+        );
+        let parsed: Config = serde_yaml::from_str(&format!("commands:\n{stanza}")).unwrap();
+        assert_eq!(parsed.commands.len(), 1);
+        assert_eq!(
+            parsed.commands.get(cmd_key),
+            default_cfg.commands.get(cmd_key),
+            "parsed stanza for {cmd_key} must match default config"
+        );
+    }
+
+    // Verify pasting a stanza directly under `commands:` in an existing config file works as-is.
+    let tmp = TempDir::new("config-paste");
+    let cfg_path = tmp.path().join("isolate.yaml");
+    let existing = format!(
+        "backend: docker\ncommands:\n{}{}",
+        ConfigTarget::Shell.default_stanza(),
+        ConfigTarget::Pi.default_stanza()
+    );
+    fs::write(&cfg_path, existing).unwrap();
+    let loaded = load_config(&cfg_path).unwrap();
+    assert_eq!(loaded.commands.get("bash"), default_cfg.commands.get("bash"));
+    assert_eq!(loaded.commands.get("pi"), default_cfg.commands.get("pi"));
+}
+
+#[test]
+fn cli_config_show_and_file_subcommands() {
+    let tmp = TempDir::new("cli-config");
+    let home = tmp.path().join("home");
+    fs::create_dir_all(&home).unwrap();
+    let expected_cfg_path = default_config_path(&home);
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    // `ai config file` reports the config file path without creating it.
+    let file_out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["config", "file"])
+        .output()
+        .unwrap();
+    assert!(
+        file_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&file_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&file_out.stdout),
+        format!("{}\n", expected_cfg_path.display())
+    );
+    assert!(!expected_cfg_path.exists());
+
+    // `ai config file` fails cleanly if HOME is unset.
+    let no_home_out = Command::new(bin)
+        .env_remove("HOME")
+        .args(["config", "file"])
+        .output()
+        .unwrap();
+    assert!(!no_home_out.status.success());
+    assert!(String::from_utf8_lossy(&no_home_out.stderr).contains("HOME"));
+
+    // `ai config show <tgt>` prints the exact stanza from DEFAULT_CONFIG_YAML without creating files.
+    for (arg, expected_stanza) in [
+        ("shell", DEFAULT_SHELL_STANZA_YAML),
+        ("agy", DEFAULT_AGY_STANZA_YAML),
+        ("pi", DEFAULT_PI_STANZA_YAML),
+    ] {
+        let out = Command::new(bin)
+            .env("HOME", &home)
+            .args(["config", "show", arg])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "ai config show {arg} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert_eq!(stdout, expected_stanza);
+        assert!(DEFAULT_CONFIG_YAML.contains(stdout.as_ref()));
+    }
+    assert!(!expected_cfg_path.exists());
+
+    // Invalid target is rejected cleanly.
+    let bad_target = Command::new(bin)
+        .env("HOME", &home)
+        .args(["config", "show", "invalid"])
+        .output()
+        .unwrap();
+    assert!(!bad_target.status.success());
+}
+
+#[test]
+fn build_cache_key_validation_and_default_cache_dir() {
+    assert_eq!(
+        default_cache_dir(Path::new("/home/alice")),
+        PathBuf::from("/home/alice/.cache/ai")
+    );
+
+    assert_eq!(
+        validate_cache_key("android/sdk-api35-x86_64.tar").unwrap(),
+        PathBuf::from("android/sdk-api35-x86_64.tar")
+    );
+    assert_eq!(
+        validate_cache_key("node/node-v25.1.0-linux-x64.tar.xz").unwrap(),
+        PathBuf::from("node/node-v25.1.0-linux-x64.tar.xz")
+    );
+
+    for bad in [
+        "",
+        "/abs/path",
+        "trailing/",
+        "a//b",
+        "../escape",
+        "android/../../etc/passwd",
+        "./foo",
+        "bad\\slash",
+        "space in name.tar",
+    ] {
+        assert!(
+            validate_cache_key(bad).is_err(),
+            "expected cache key '{bad}' to be rejected"
+        );
+    }
+
+    let plan = plan_image_build(Some("26.04"), true)
+        .unwrap()
+        .with_build_cache("http://127.0.0.1:42424", "secret-token");
+    assert_eq!(
+        plan.args,
+        vec![
+            "build",
+            "--no-cache",
+            "--pull",
+            "--network=host",
+            "--build-arg",
+            "AI_BUILD_CACHE_URL=http://127.0.0.1:42424",
+            "--build-arg",
+            "AI_BUILD_CACHE_TOKEN=secret-token",
+            "-t",
+            "isolate",
+            "-",
+        ]
+    );
+    assert!(plan
+        .dockerfile
+        .contains(&format!("ARG {AI_BUILD_CACHE_URL_ARG}=\"\"")));
+    assert!(plan
+        .dockerfile
+        .contains(&format!("ARG {AI_BUILD_CACHE_TOKEN_ARG}=\"\"")));
+    assert!(plan.dockerfile.contains(AI_BUILD_CACHE_HELPER_PATH));
+    assert!(plan.dockerfile.contains("android/sdk-api35-"));
+    assert!(plan.dockerfile.contains("playwright/chromium-"));
+    assert!(plan.dockerfile.contains("rust/toolchain-"));
+    assert!(plan.dockerfile.contains("bun/bun-"));
+    assert!(plan.dockerfile.contains("node/${node_tarball}"));
+}
+
+#[test]
+fn build_cache_server_and_shell_helper_stream_put_get_and_enforce_auth() {
+    let tmp = TempDir::new("build-cache-live");
+    let cache_dir = tmp.path().join("cache");
+    let helper_path = tmp.path().join("ai-build-cache.sh");
+    fs::write(&helper_path, AI_BUILD_CACHE_HELPER_SCRIPT).unwrap();
+
+    // Helper script must be valid POSIX sh.
+    let syntax = Command::new("sh")
+        .args(["-n", helper_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(
+        syntax.status.success(),
+        "helper script syntax error: {}",
+        String::from_utf8_lossy(&syntax.stderr)
+    );
+
+    let server = BuildCacheServer::start(&cache_dir).unwrap();
+    assert!(cache_dir.is_dir());
+
+    // Wrong token must be rejected with 403.
+    let bad_tok = Command::new("curl")
+        .args([
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-H",
+            "X-AI-Cache-Token: wrong-token",
+            &format!("{}/cache/android/test.bin", server.url()),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&bad_tok.stdout), "403");
+
+    // Path traversal key must be rejected with 400.
+    let traversal = Command::new("curl")
+        .args([
+            "-sS",
+            "--path-as-is",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-H",
+            &format!("X-AI-Cache-Token: {}", server.token()),
+            &format!("{}/cache/android/../../escape.txt", server.url()),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&traversal.stdout), "400");
+
+    // Empty PUT must be rejected (400) and leave no file on disk.
+    let empty_file = tmp.path().join("empty.bin");
+    fs::write(&empty_file, b"").unwrap();
+    let empty_put = Command::new("curl")
+        .args([
+            "-sS",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "-X",
+            "PUT",
+            "-H",
+            &format!("X-AI-Cache-Token: {}", server.token()),
+            "-T",
+            empty_file.to_str().unwrap(),
+            &format!("{}/cache/android/empty.bin", server.url()),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(String::from_utf8_lossy(&empty_put.stdout), "400");
+    assert!(!cache_dir.join("android/empty.bin").exists());
+
+    // Exercise the actual POSIX shell helper (file PUT/GET + chunked tar store/extract).
+    let src_dir = tmp.path().join("android-src");
+    let dst_dir = tmp.path().join("android-dst");
+    fs::create_dir_all(src_dir.join("platform-tools")).unwrap();
+    fs::write(src_dir.join("platform-tools/adb"), "FAKE-ADB-BINARY\n").unwrap();
+    let single_src = tmp.path().join("cmdtools.zip");
+    let single_dst = tmp.path().join("cmdtools-out.zip");
+    fs::write(&single_src, "FAKE-CMDTOOLS-ZIP-PAYLOAD\n").unwrap();
+
+    let script = format!(
+        r#"set -eu
+. "{helper}"
+if ai_cache_has "android/cmdtools.zip"; then exit 11; fi
+ai_cache_put "android/cmdtools.zip" "{single_src}"
+ai_cache_has "android/cmdtools.zip"
+ai_cache_get "android/cmdtools.zip" "{single_dst}"
+
+if ai_cache_has "android/sdk-api35-x86_64.tar"; then exit 12; fi
+ai_cache_store_dir "android/sdk-api35-x86_64.tar" "{src_dir}"
+ai_cache_has "android/sdk-api35-x86_64.tar"
+ai_cache_extract "android/sdk-api35-x86_64.tar" "{dst_dir}"
+"#,
+        helper = helper_path.display(),
+        single_src = single_src.display(),
+        single_dst = single_dst.display(),
+        src_dir = src_dir.display(),
+        dst_dir = dst_dir.display(),
+    );
+    let run = Command::new("sh")
+        .env(AI_BUILD_CACHE_URL_ARG, server.url())
+        .env(AI_BUILD_CACHE_TOKEN_ARG, server.token())
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "helper script failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+
+    assert_eq!(
+        fs::read_to_string(&single_dst).unwrap(),
+        "FAKE-CMDTOOLS-ZIP-PAYLOAD\n"
+    );
+    assert_eq!(
+        fs::read_to_string(dst_dir.join("platform-tools/adb")).unwrap(),
+        "FAKE-ADB-BINARY\n"
+    );
+    assert!(cache_dir.join("android/cmdtools.zip").is_file());
+    assert!(cache_dir.join("android/sdk-api35-x86_64.tar").is_file());
+}
+
+#[test]
+fn cli_build_and_rebuild_persist_and_reuse_host_download_cache_in_dot_cache_ai() {
+    let tmp = TempDir::new("cli-build-cache");
+    let home = tmp.path().join("home");
+    let state_file = tmp.path().join("image-exists");
+    let cache_events = tmp.path().join("cache-events.log");
+    fs::create_dir_all(&home).unwrap();
+
+    // Fake docker script extracts AI_BUILD_CACHE_URL and AI_BUILD_CACHE_TOKEN from `--build-arg`,
+    // checks cache for `android/sdk-api35-x86_64.tar`, uploads on miss, and verifies hit on rebuild.
+    let fake_docker_script = format!(
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = "image" ] && [ "$2" = "inspect" ]; then
+    if [ -f "{state}" ] && [ "$3" = "isolate" ]; then
+        exit 0
+    fi
+    echo "No such image: $3" >&2
+    exit 1
+fi
+if [ "$1" = "build" ]; then
+    cat >/dev/null
+    cache_url=""
+    cache_tok=""
+    while [ "$#" -gt 0 ]; do
+        if [ "$1" = "--build-arg" ]; then
+            shift
+            case "$1" in
+                AI_BUILD_CACHE_URL=*) cache_url="${{1#AI_BUILD_CACHE_URL=}}" ;;
+                AI_BUILD_CACHE_TOKEN=*) cache_tok="${{1#AI_BUILD_CACHE_TOKEN=}}" ;;
+            esac
+        fi
+        shift
+    done
+    test -n "$cache_url"
+    test -n "$cache_tok"
+    if curl -fsS -H "X-AI-Cache-Token: $cache_tok" "$cache_url/cache/android/sdk-api35-x86_64.tar" >/tmp/ai-test-hit-$$ 2>/dev/null; then
+        printf 'HIT:%s\n' "$(cat /tmp/ai-test-hit-$$)" >> "{events}"
+        rm -f /tmp/ai-test-hit-$$
+    else
+        printf 'MISS\n' >> "{events}"
+        printf 'CACHED-ANDROID-SDK-DATA' | curl -fsS -X PUT -H "Expect:" -H "X-AI-Cache-Token: $cache_tok" -T - "$cache_url/cache/android/sdk-api35-x86_64.tar"
+    fi
+    touch "{state}"
+    exit 0
+fi
+exit 1
+"#,
+        state = state_file.display(),
+        events = cache_events.display(),
+    );
+    let path_env = install_fake_docker(tmp.path(), &fake_docker_script);
+    let bin = env!("CARGO_BIN_EXE_ai");
+    let expected_cache_dir = default_cache_dir(&home);
+
+    // 1. `--dry-run` mentions ~/.cache/ai without creating it.
+    let dry = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["build", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry.status.success());
+    assert!(String::from_utf8_lossy(&dry.stdout)
+        .contains(&expected_cache_dir.display().to_string()));
+    assert!(!expected_cache_dir.exists());
+
+    // 2. First `ai build`: cache miss -> stores artifact in ~/.cache/ai/android/sdk-api35-x86_64.tar.
+    let build1 = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["build"])
+        .output()
+        .unwrap();
+    assert!(
+        build1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&build1.stderr)
+    );
+    let cached_file = expected_cache_dir.join("android/sdk-api35-x86_64.tar");
+    assert_eq!(
+        fs::read_to_string(&cached_file).unwrap(),
+        "CACHED-ANDROID-SDK-DATA"
+    );
+
+    // 3. Subsequent `ai rebuild`: cache HIT -> reads artifact straight back from ~/.cache/ai!
+    let rebuild1 = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args(["rebuild"])
+        .output()
+        .unwrap();
+    assert!(
+        rebuild1.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&rebuild1.stderr)
+    );
+    assert_eq!(
+        fs::read_to_string(&cache_events).unwrap(),
+        "MISS\nHIT:CACHED-ANDROID-SDK-DATA\n"
+    );
+}
+
+#[test]
+fn forward_host_ports_defaults_to_9931_supports_overrides_and_rejects_invalid_or_colliding_ports() {
+    let tmp = TempDir::new("fwd-ports-cfg");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+
+    assert_eq!(DEFAULT_FORWARD_HOST_PORTS, &[9931]);
+    assert_eq!(DockerConfig::default().forward_host_ports, vec![9931]);
+
+    // Default config YAML forwards port 9931 for Docker containers.
+    let cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    assert_eq!(cfg.docker.forward_host_ports, vec![9931]);
+    assert_eq!(
+        resolve_forward_host_ports(&cfg, "bash", &InvocationOverrides::default()).unwrap(),
+        vec![9931]
+    );
+    assert_eq!(
+        resolve_forward_host_ports(&cfg, "agy", &InvocationOverrides::default()).unwrap(),
+        vec![9931]
+    );
+    assert_eq!(
+        resolve_forward_host_ports(&cfg, "pi", &InvocationOverrides::default()).unwrap(),
+        vec![9931]
+    );
+
+    // Bwrap shares host network by default, so no host port tunnel is needed.
+    assert!(
+        resolve_forward_host_ports(
+            &cfg,
+            "bash",
+            &InvocationOverrides {
+                backend: Some(BackendKind::Bwrap),
+                ..InvocationOverrides::default()
+            }
+        )
+        .unwrap()
+        .is_empty()
+    );
+
+    // Legacy isolate.yaml without `forward_host_ports` automatically inherits default `[9931]`,
+    // per-command overrides work (including opting out with `[]` or adding ports),
+    // and `network: host` / `network: none` skip tunneling.
+    let custom_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+commands:
+  default_cmd:
+    bin: /bin/bash
+  multi_cmd:
+    bin: /bin/bash
+    docker:
+      forward_host_ports:
+        - 9931
+        - 11434
+        - 9931
+  disabled_cmd:
+    bin: /bin/bash
+    docker:
+      forward_host_ports: []
+  hostnet_cmd:
+    bin: /bin/bash
+    docker:
+      block_local_network: false
+      network: host
+  nonet_cmd:
+    bin: /bin/bash
+    docker:
+      network: none
+  zero_port_cmd:
+    bin: /bin/bash
+    docker:
+      forward_host_ports:
+        - 0
+"#,
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_forward_host_ports(&custom_cfg, "default_cmd", &InvocationOverrides::default())
+            .unwrap(),
+        vec![9931]
+    );
+    assert_eq!(
+        resolve_forward_host_ports(&custom_cfg, "multi_cmd", &InvocationOverrides::default())
+            .unwrap(),
+        vec![9931, 11434]
+    );
+    assert!(
+        resolve_forward_host_ports(&custom_cfg, "disabled_cmd", &InvocationOverrides::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        resolve_forward_host_ports(&custom_cfg, "hostnet_cmd", &InvocationOverrides::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        resolve_forward_host_ports(&custom_cfg, "nonet_cmd", &InvocationOverrides::default())
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        resolve_forward_host_ports(&custom_cfg, "zero_port_cmd", &InvocationOverrides::default())
+            .is_err()
+    );
+
+    // Dry-run plan applies `/run/isolate-ports` mount and `port-tunnel.js` startup script.
+    let mut overrides = InvocationOverrides::default();
+    let dry_plan = plan_host_port_forwarding_dry_run(&[9931], &ctx).unwrap();
+    assert_eq!(
+        dry_plan.summary_line().as_deref(),
+        Some("127.0.0.1:9931 -> host:9931")
+    );
+    dry_plan.apply_to_overrides(&mut overrides);
+    let inv = build_invocation(&cfg, "bash", &[], &overrides, &ctx).unwrap();
+    assert!(inv
+        .args
+        .windows(2)
+        .any(|w| w[0] == "-v" && w[1].ends_with(&format!(":{HOST_PORT_SOCKET_CONTAINER_DIR}"))));
+    let sh_idx = inv
+        .args
+        .iter()
+        .position(|a| a == "/bin/sh")
+        .expect("expected /bin/sh startup wrapper");
+    let script = &inv.args[sh_idx + 2];
+    assert!(script.contains(HOST_PORT_TUNNEL_SCRIPT_CONTAINER_PATH));
+    assert!(script.contains("9931:/run/isolate-ports/9931.sock"));
+    assert_eq!(&inv.args[sh_idx + 3..], ["isolate-init", "/bin/bash"]);
+
+    // Verify the generated Dockerfile explicitly installs bash and sets SHELL=/bin/bash.
+    let df = generate_dockerfile("ubuntu:26.04");
+    assert!(df.contains("SHELL=/bin/bash"));
+    assert!(df.contains("        bash \\\n"));
+    assert!(df.contains("bash --version"));
+
+    // Port collision between host_port_tunnels and mcp_tunnels is rejected cleanly.
+    let collide_overrides = InvocationOverrides {
+        mcp_tunnels: vec![McpTunnelSpec {
+            local_port: 9931,
+            socket_path: PathBuf::from("/run/isolate-mcp/0.sock"),
+        }],
+        host_port_tunnels: vec![HostPortTunnelSpec {
+            local_port: 9931,
+            socket_path: PathBuf::from("/run/isolate-ports/9931.sock"),
+        }],
+        ..InvocationOverrides::default()
+    };
+    let collide_err = build_invocation(&cfg, "bash", &[], &collide_overrides, &ctx).unwrap_err();
+    assert!(collide_err.to_string().contains("9931"));
+}
+
+#[test]
+fn host_port_forwarding_proxies_live_tcp_traffic_through_unix_socket_and_node_tunnel() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::os::unix::net::UnixStream;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    let tmp = TempDir::new("fwd-ports-live");
+    let (ctx, _home, _agy_bin) = make_ctx(tmp.path(), false);
+
+    // Start a mock host llama-cpp HTTP server on an ephemeral loopback port.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let mock_host_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv_thread = std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                continue;
+            };
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let body = if req.starts_with("GET /health ") {
+                r#"{"status":"ok","server":"llama-cpp"}"#
+            } else {
+                r#"{"choices":[{"message":{"content":"hello from host llama-cpp"}}]}"#
+            };
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    // Also reserve an unused port where nothing is listening to verify lazy dialing.
+    let unused_port = {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap().port()
+    };
+
+    // 1. Start host-side port forwarder for both the live mock server and the unused port.
+    let staged = prepare_host_port_forwarding(&[mock_host_port, unused_port], &ctx)
+        .unwrap()
+        .expect("expected staged host port forwards");
+    let sock_dir = staged.sockets_dir().to_path_buf();
+    assert_eq!(staged.ports(), &[mock_host_port, unused_port]);
+
+    let dir_mode = fs::metadata(&sock_dir).unwrap().permissions().mode() & 0o777;
+    assert_eq!(dir_mode, 0o700, "socket dir must be 0700");
+
+    let host_sock = sock_dir.join(format!("{mock_host_port}.sock"));
+    assert!(host_sock.exists());
+    let sock_mode = fs::metadata(&host_sock).unwrap().permissions().mode() & 0o777;
+    assert_eq!(sock_mode, 0o660, "unix socket must be 0660");
+
+    let script_path = sock_dir.join("port-tunnel.js");
+    assert!(script_path.exists());
+    let script_mode = fs::metadata(&script_path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(script_mode, 0o755, "port-tunnel.js must be 0755");
+
+    // 2. Direct Unix socket connection proxies cleanly to the host TCP server.
+    let mut u = UnixStream::connect(&host_sock).unwrap();
+    u.write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    u.flush().unwrap();
+    let mut resp = String::new();
+    u.read_to_string(&mut resp).unwrap();
+    assert!(
+        resp.contains(r#""server":"llama-cpp""#),
+        "unexpected direct unix proxy response: {resp}"
+    );
+
+    // 3. Connecting to the unused port closes cleanly without crashing the forwarder.
+    let unused_sock = sock_dir.join(format!("{unused_port}.sock"));
+    let mut u_unused = UnixStream::connect(&unused_sock).unwrap();
+    let _ = u_unused.write_all(b"GET /health HTTP/1.1\r\n\r\n");
+    let mut unused_resp = Vec::new();
+    let _ = u_unused.read_to_end(&mut unused_resp);
+    assert!(unused_resp.is_empty());
+
+    // 4. End-to-end test through the container-side `port-tunnel.js` Node script!
+    if Command::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let ready_file = tmp.path().join("ports.ready");
+        let container_listen_port = {
+            let l = TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let mut child = Command::new("node")
+            .arg(&script_path)
+            .arg(&ready_file)
+            .arg(format!("{container_listen_port}:{}", host_sock.display()))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_file.exists() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        assert!(ready_file.exists(), "port-tunnel.js did not signal ready");
+
+        let mut client = TcpStream::connect(("127.0.0.1", container_listen_port)).unwrap();
+        client
+            .write_all(
+                b"POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}",
+            )
+            .unwrap();
+        client.flush().unwrap();
+        let mut tunnel_resp = String::new();
+        client.read_to_string(&mut tunnel_resp).unwrap();
+        assert!(
+            tunnel_resp.contains("hello from host llama-cpp"),
+            "unexpected node tunnel response: {tunnel_resp}"
+        );
+
+        // Also test half-closed client (`shutdown(Write)` before reading) to verify `allowHalfOpen`.
+        let mut half_client = TcpStream::connect(("127.0.0.1", container_listen_port)).unwrap();
+        half_client
+            .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .unwrap();
+        half_client.shutdown(std::net::Shutdown::Write).unwrap();
+        let mut half_resp = String::new();
+        half_client.read_to_string(&mut half_resp).unwrap();
+        assert!(
+            half_resp.contains(r#""status":"ok""#),
+            "half-closed tunnel response failed: {half_resp}"
+        );
+
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    // 5. Dropping `StagedHostPortForwards` stops threads and deletes the temporary socket dir.
+    drop(staged);
+    assert!(
+        !sock_dir.exists(),
+        "staging socket directory should be removed on drop"
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", mock_host_port));
+    let _ = srv_thread.join();
+}
+
+#[test]
+fn cli_e2e_forwards_host_port_9931_across_isolate_agent_swarm_and_review_and_cleans_up() {
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let tmp = TempDir::new("cli-fwd-ports-e2e");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let local_bin = home.join(".local/bin");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&local_bin).unwrap();
+    fs::write(local_bin.join("agy"), "#!/bin/sh\necho agy\n").unwrap();
+
+    // Initialize a git repository with a swarm.yaml so we can check isolate, agent, swarm, and review.
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.name", "Test User"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    fs::write(repo.join("README.md"), "# port forward test\n").unwrap();
+    fs::write(
+        repo.join("swarm.yaml"),
+        "name: fwd-demo\ncwd: .\ncommdir: ./comms\nprompt: test host llama-cpp\n",
+    )
+    .unwrap();
+    run_git(&["add", "README.md", "swarm.yaml"]);
+    run_git(&["-c", "commit.gpgsign=false", "commit", "-m", "init"]);
+
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    // 1. Default `--dry-run` for `isolate`, `agent`, `swarm`, and `review` all forward port 9931.
+    for (label, args) in [
+        (
+            "isolate",
+            vec!["isolate", "--dry-run", repo.to_str().unwrap(), "bash"],
+        ),
+        (
+            "agent",
+            vec!["agent", "--dry-run", repo.to_str().unwrap(), "hello"],
+        ),
+        (
+            "swarm",
+            vec!["swarm", "--dry-run", repo.to_str().unwrap(), "feature/fwd"],
+        ),
+        (
+            "review",
+            vec!["review", "--dry-run", repo.to_str().unwrap()],
+        ),
+    ] {
+        let out = Command::new(bin)
+            .env("HOME", &home)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{label} --dry-run failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(&format!(":{HOST_PORT_SOCKET_CONTAINER_DIR}")),
+            "{label} --dry-run missing {HOST_PORT_SOCKET_CONTAINER_DIR} mount:\n{stdout}"
+        );
+        assert!(
+            stdout.contains("9931:/run/isolate-ports/9931.sock"),
+            "{label} --dry-run missing 9931 tunnel spec:\n{stdout}"
+        );
+        if matches!(label, "swarm" | "review") {
+            assert!(
+                stdout.contains("# Forwarded host ports: 127.0.0.1:9931 -> host:9931"),
+                "{label} --dry-run missing forwarded ports summary:\n{stdout}"
+            );
+        }
+    }
+
+    // 2. `--backend bwrap --dry-run` does not mount `/run/isolate-ports` (shares host network).
+    let bwrap_dry = Command::new(bin)
+        .env("HOME", &home)
+        .args([
+            "isolate",
+            "--backend",
+            "bwrap",
+            "--dry-run",
+            repo.to_str().unwrap(),
+            "bash",
+        ])
+        .output()
+        .unwrap();
+    assert!(bwrap_dry.status.success());
+    assert!(!String::from_utf8_lossy(&bwrap_dry.stdout).contains(HOST_PORT_SOCKET_CONTAINER_DIR));
+
+    // 3. Live `ai isolate` with a mock host HTTP server (on an ephemeral port configured in a
+    //    custom isolate.yaml) + fake `docker` that actually dials the mounted host Unix socket
+    //    while `ai isolate` is running, then verifies cleanup after exit!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let test_port = listener.local_addr().unwrap().port();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_srv = Arc::clone(&stop);
+    let srv_handle = std::thread::spawn(move || {
+        for incoming in listener.incoming() {
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let Ok(mut stream) = incoming else {
+                continue;
+            };
+            if stop_srv.load(Ordering::SeqCst) {
+                break;
+            }
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let body = "LLAMA_CPP_HOST_OK";
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let custom_cfg = tmp.path().join("custom-isolate.yaml");
+    fs::write(
+        &custom_cfg,
+        format!(
+            r#"backend: docker
+docker:
+  image: isolate
+  block_local_network: true
+  forward_host_ports:
+    - {test_port}
+commands:
+  bash:
+    bin: /bin/bash
+"#
+        ),
+    )
+    .unwrap();
+
+    let sock_dir_record = tmp.path().join("recorded-sock-dir.txt");
+    let fake_docker_script = format!(
+        r#"#!/usr/bin/env node
+'use strict';
+const fs = require('fs');
+const http = require('http');
+const path = require('path');
+
+const args = process.argv.slice(2);
+if (args[0] === 'image' && args[1] === 'inspect') {{
+  process.stdout.write('[{{"Config":{{"Labels":{{"ai.isolate.net_init":"1"}}}}}}]\n');
+  process.exit(0);
+}}
+if (args[0] !== 'run') {{
+  process.exit(0);
+}}
+
+let hostPortDir = null;
+for (let i = 0; i < args.length; i++) {{
+  if (args[i] === '-v' && args[i + 1] && args[i + 1].endsWith(':/run/isolate-ports')) {{
+    hostPortDir = args[i + 1].slice(0, -':/run/isolate-ports'.length);
+  }}
+}}
+if (!hostPortDir) {{
+  process.stderr.write('missing /run/isolate-ports mount\n');
+  process.exit(2);
+}}
+fs.writeFileSync({record:?}, hostPortDir);
+
+const sockPath = path.join(hostPortDir, '{test_port}.sock');
+const req = http.request({{ socketPath: sockPath, path: '/health', method: 'GET' }}, (res) => {{
+  const chunks = [];
+  res.on('data', (c) => chunks.push(c));
+  res.on('end', () => {{
+    process.stdout.write(Buffer.concat(chunks).toString('utf8'));
+    process.exit(0);
+  }});
+}});
+req.on('error', (err) => {{
+  process.stderr.write(`socket request failed: ${{err.message}}\n`);
+  process.exit(3);
+}});
+req.end();
+"#,
+        record = sock_dir_record.display().to_string(),
+        test_port = test_port
+    );
+    let path_env = install_fake_docker(tmp.path(), &fake_docker_script);
+
+    let live_out = Command::new(bin)
+        .env("HOME", &home)
+        .env("PATH", &path_env)
+        .args([
+            "isolate",
+            "-c",
+            custom_cfg.to_str().unwrap(),
+            repo.to_str().unwrap(),
+            "bash",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        live_out.status.success(),
+        "live isolate failed: {}",
+        String::from_utf8_lossy(&live_out.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&live_out.stdout),
+        "LLAMA_CPP_HOST_OK"
+    );
+
+    let recorded_dir = PathBuf::from(fs::read_to_string(&sock_dir_record).unwrap());
+    assert!(
+        !recorded_dir.exists(),
+        "temporary host port socket dir '{}' must be cleaned up after ai isolate exits",
+        recorded_dir.display()
+    );
+
+    stop.store(true, Ordering::SeqCst);
+    let _ = TcpStream::connect(("127.0.0.1", test_port));
+    let _ = srv_handle.join();
 }

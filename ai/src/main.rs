@@ -21,16 +21,20 @@ use ai::comms::{
 };
 use ai::console::{should_use_color, ConsoleLogger, LogSource};
 use ai::isolate::config::{
-    default_config_path, ensure_default_config, load_config, BackendKind, Config, ToolName,
-    WorkdirAccess,
+    default_config_path, ensure_default_config, load_config, BackendKind, Config, ConfigTarget,
+    ToolName, WorkdirAccess,
 };
 use ai::isolate::credentials::stage_agy_host_credentials;
 use ai::isolate::image::{
     ensure_docker_image_ready_for, ensure_docker_image_ready_with_pi, run_image_build,
 };
+use ai::isolate::pi_settings::{plan_pi_settings_dry_run, prepare_pi_settings};
+use ai::isolate::port_forward::{
+    plan_host_port_forwarding_dry_run, prepare_host_port_forwarding,
+};
 use ai::isolate::runner::{
-    build_invocation, resolve_commdir, resolve_docker_target, shell_escape, HostContext,
-    InvocationOverrides,
+    build_invocation, resolve_commdir, resolve_docker_target, resolve_forward_host_ports,
+    shell_escape, HostContext, InvocationOverrides,
 };
 use ai::mcp::{
     next_mcp_tunnel_port, plan_mcp_forwarding_dry_run_with_pi_host,
@@ -87,6 +91,31 @@ pub enum Commands {
 
     /// Run an AI code review for style, logic, and security issues inside a read-only isolated container
     Review(ReviewArgs),
+
+    /// Inspect isolate configuration file location and default tool stanzas
+    Config(ConfigArgs),
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigArgs {
+    #[command(subcommand)]
+    pub command: ConfigCommands,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCommands {
+    /// Print the default `commands:` YAML stanza for a tool (shell, agy, or pi) so you can paste it into your config file
+    Show(ConfigShowArgs),
+
+    /// Print the path to the isolate configuration file
+    File,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigShowArgs {
+    /// Tool stanza to display (shell, agy, or pi)
+    #[arg(value_enum, value_name = "TGT")]
+    pub target: ConfigTarget,
 }
 
 #[derive(Debug, Args)]
@@ -481,7 +510,16 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
         None
     };
 
+    let forward_ports = resolve_forward_host_ports(&config, cmd_name, &overrides)?;
+    let pi_perms = (tool == ToolName::Pi).then(|| config.effective_pi_permissions(cmd_name));
+
     if args.dry_run {
+        let port_dry_plan = plan_host_port_forwarding_dry_run(&forward_ports, &ctx)?;
+        port_dry_plan.apply_to_overrides(&mut overrides);
+        if let Some(ref perms) = pi_perms {
+            let pi_dry_plan = plan_pi_settings_dry_run(perms, &ctx);
+            pi_dry_plan.apply_to_overrides(&mut overrides);
+        }
         if host_pi_mcp.is_some() {
             let mcp_dry_plan =
                 plan_mcp_forwarding_dry_run_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx);
@@ -502,6 +540,19 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
         )?;
     }
 
+    let staged_ports = prepare_host_port_forwarding(&forward_ports, &ctx)?;
+    if let Some(ref ports) = staged_ports {
+        ports.apply_to_overrides(&mut overrides);
+    }
+
+    let staged_pi_settings = match pi_perms {
+        Some(ref perms) => Some(prepare_pi_settings(perms, &ctx)?),
+        None => None,
+    };
+    if let Some(ref pi_settings) = staged_pi_settings {
+        pi_settings.apply_to_overrides(&mut overrides);
+    }
+
     let staged_mcp = prepare_mcp_forwarding_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx)?;
     if let Some(ref mcp) = staged_mcp {
         mcp.apply_to_overrides(&mut overrides);
@@ -513,9 +564,13 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
         .as_ref()
         .is_some_and(|c| c.has_temp_files())
         || staged_mcp.is_some()
+        || staged_ports.is_some()
+        || staged_pi_settings.is_some()
     {
         let code = invocation.run_interactive()?;
         drop(staged_mcp);
+        drop(staged_pi_settings);
+        drop(staged_ports);
         drop(staged_creds);
         if code != 0 {
             std::process::exit(code);
@@ -600,8 +655,17 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         None
     };
 
+    let forward_ports = resolve_forward_host_ports(&config, &args.command, &overrides)?;
+    let pi_perms = (tool == ToolName::Pi).then(|| config.effective_pi_permissions(&args.command));
+
     let inspector = GitWorktreeInspector;
     if args.dry_run {
+        let port_dry_plan = plan_host_port_forwarding_dry_run(&forward_ports, &ctx)?;
+        port_dry_plan.apply_to_overrides(&mut overrides);
+        if let Some(ref perms) = pi_perms {
+            let pi_dry_plan = plan_pi_settings_dry_run(perms, &ctx);
+            pi_dry_plan.apply_to_overrides(&mut overrides);
+        }
         if host_pi_mcp.is_some() {
             let mcp_dry_plan =
                 plan_mcp_forwarding_dry_run_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx);
@@ -630,6 +694,19 @@ fn run_agent(args: AgentArgs) -> Result<()> {
             target.require_pi,
             Some(&config_path),
         )?;
+    }
+
+    let staged_ports = prepare_host_port_forwarding(&forward_ports, &ctx)?;
+    if let Some(ref ports) = staged_ports {
+        ports.apply_to_overrides(&mut overrides);
+    }
+
+    let staged_pi_settings = match pi_perms {
+        Some(ref perms) => Some(prepare_pi_settings(perms, &ctx)?),
+        None => None,
+    };
+    if let Some(ref pi_settings) = staged_pi_settings {
+        pi_settings.apply_to_overrides(&mut overrides);
     }
 
     let staged_mcp = prepare_mcp_forwarding_with_pi_host(&[], host_pi_mcp.as_ref(), &ctx)?;
@@ -670,6 +747,8 @@ fn run_agent(args: AgentArgs) -> Result<()> {
         },
     )?;
     drop(staged_mcp);
+    drop(staged_pi_settings);
+    drop(staged_ports);
 
     let iter_label = if result.iterations_run == 1 {
         "iteration"
@@ -824,9 +903,29 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
         None
     };
 
+    let mut forward_ports = Vec::new();
+    for cmd in std::iter::once(spec.coordinator.command.as_str())
+        .chain(spec.roles.iter().map(|r| r.command.as_str()))
+        .chain(std::iter::once(merge_command))
+    {
+        for port in resolve_forward_host_ports(config, cmd, &base_overrides)? {
+            if !forward_ports.contains(&port) {
+                forward_ports.push(port);
+            }
+        }
+    }
+    let pi_perms = uses_pi.then(|| config.effective_pi_permissions("pi"));
+
     let inspector = GitWorktreeInspector;
 
     if dry_run {
+        let port_dry_plan = plan_host_port_forwarding_dry_run(&forward_ports, &ctx)?;
+        port_dry_plan.apply_to_overrides(&mut base_overrides);
+        let pi_dry_plan = pi_perms.as_ref().map(|perms| {
+            let plan = plan_pi_settings_dry_run(perms, &ctx);
+            plan.apply_to_overrides(&mut base_overrides);
+            plan
+        });
         let mcp_dry_plan = plan_mcp_forwarding_dry_run_with_pi_host(
             &resolved_mcp,
             host_pi_mcp.as_ref(),
@@ -873,6 +972,12 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
             target_branch
         );
         println!("# Swarm limits: {}", format_swarm_limits_summary(&spec));
+        if let Some(summary) = port_dry_plan.summary_line() {
+            println!("# Forwarded host ports: {summary}");
+        }
+        if let Some(ref pi_plan) = pi_dry_plan {
+            println!("# Pi permissions: {}", pi_plan.summary);
+        }
         if !mcp_dry_plan.summary_lines.is_empty() {
             println!("# MCP servers:");
             for line in &mcp_dry_plan.summary_lines {
@@ -969,6 +1074,19 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(config_path))?;
     }
 
+    let staged_ports = prepare_host_port_forwarding(&forward_ports, &ctx)?;
+    if let Some(ref ports) = staged_ports {
+        ports.apply_to_overrides(&mut base_overrides);
+    }
+
+    let staged_pi_settings = match pi_perms {
+        Some(ref perms) => Some(prepare_pi_settings(perms, &ctx)?),
+        None => None,
+    };
+    if let Some(ref pi_settings) = staged_pi_settings {
+        pi_settings.apply_to_overrides(&mut base_overrides);
+    }
+
     let staged_mcp =
         prepare_mcp_forwarding_with_pi_host(&resolved_mcp, host_pi_mcp.as_ref(), &ctx)?;
     if let Some(ref mcp) = staged_mcp {
@@ -1020,6 +1138,16 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
         "[ai swarm]   limits: {}",
         format_swarm_limits_summary(&spec)
     );
+    if let Some(summary) = staged_ports.as_ref().and_then(|p| p.summary_line()) {
+        let _ = writeln!(log_writer, "[ai swarm]   forwarded host ports: {summary}");
+    }
+    if let Some(ref pi_settings) = staged_pi_settings {
+        let _ = writeln!(
+            log_writer,
+            "[ai swarm]   pi permissions: {}",
+            pi_settings.summary()
+        );
+    }
     if let Some(ref mcp) = staged_mcp {
         for line in mcp.summary_lines() {
             let _ = writeln!(log_writer, "[ai swarm]   mcp server: {line}");
@@ -1283,6 +1411,8 @@ fn execute_swarm_run(params: SwarmExecutionParams<'_>) -> Result<()> {
     };
 
     drop(staged_mcp);
+    drop(staged_pi_settings);
+    drop(staged_ports);
     outcome
 }
 
@@ -2107,8 +2237,19 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         None
     };
 
+    let forward_ports = resolve_forward_host_ports(&config, &review_command, &base_overrides)?;
+    let pi_perms =
+        (review_tool == ToolName::Pi).then(|| config.effective_pi_permissions(&review_command));
+
     let inspector = GitReviewInspector;
     if args.dry_run {
+        let port_dry_plan = plan_host_port_forwarding_dry_run(&forward_ports, &ctx)?;
+        port_dry_plan.apply_to_overrides(&mut base_overrides);
+        let pi_dry_plan = pi_perms.as_ref().map(|perms| {
+            let plan = plan_pi_settings_dry_run(perms, &ctx);
+            plan.apply_to_overrides(&mut base_overrides);
+            plan
+        });
         let mcp_dry_plan = plan_mcp_forwarding_dry_run_with_pi_host(
             &resolved_mcp,
             host_pi_mcp.as_ref(),
@@ -2134,6 +2275,12 @@ fn run_review(args: ReviewArgs) -> Result<()> {
             overrides: base_overrides,
         };
         let invocation = build_first_review_invocation(&config, &opts, &ctx, &inspector)?;
+        if let Some(summary) = port_dry_plan.summary_line() {
+            println!("# Forwarded host ports: {summary}");
+        }
+        if let Some(ref pi_plan) = pi_dry_plan {
+            println!("# Pi permissions: {}", pi_plan.summary);
+        }
         if !mcp_dry_plan.summary_lines.is_empty() {
             println!("# MCP servers:");
             for line in &mcp_dry_plan.summary_lines {
@@ -2163,6 +2310,19 @@ fn run_review(args: ReviewArgs) -> Result<()> {
         ensure_docker_image_ready_for(&config.docker.image, false, true, Some(&config_path))?;
     }
 
+    let staged_ports = prepare_host_port_forwarding(&forward_ports, &ctx)?;
+    if let Some(ref ports) = staged_ports {
+        ports.apply_to_overrides(&mut base_overrides);
+    }
+
+    let staged_pi_settings = match pi_perms {
+        Some(ref perms) => Some(prepare_pi_settings(perms, &ctx)?),
+        None => None,
+    };
+    if let Some(ref pi_settings) = staged_pi_settings {
+        pi_settings.apply_to_overrides(&mut base_overrides);
+    }
+
     let staged_mcp =
         prepare_mcp_forwarding_with_pi_host(&resolved_mcp, host_pi_mcp.as_ref(), &ctx)?;
     if let Some(ref mcp) = staged_mcp {
@@ -2170,6 +2330,16 @@ fn run_review(args: ReviewArgs) -> Result<()> {
     }
 
     let mut log_writer = ConsoleLogger::new(args.log_file.as_deref(), should_use_color())?;
+    if let Some(summary) = staged_ports.as_ref().and_then(|p| p.summary_line()) {
+        let _ = writeln!(log_writer, "[ai review]   forwarded host ports: {summary}");
+    }
+    if let Some(ref pi_settings) = staged_pi_settings {
+        let _ = writeln!(
+            log_writer,
+            "[ai review]   pi permissions: {}",
+            pi_settings.summary()
+        );
+    }
     if let Some(ref mcp) = staged_mcp {
         for line in mcp.summary_lines() {
             let _ = writeln!(log_writer, "[ai review]   mcp server: {line}");
@@ -2217,6 +2387,8 @@ fn run_review(args: ReviewArgs) -> Result<()> {
     )?;
     drop(comms_guard);
     drop(staged_mcp);
+    drop(staged_pi_settings);
+    drop(staged_ports);
 
     let report = format_review_report(&result);
     println!("\n{report}");
@@ -2259,6 +2431,23 @@ fn prompt_for_commit_approval() -> Result<bool> {
     ))
 }
 
+fn run_config(args: ConfigArgs) -> Result<()> {
+    match args.command {
+        ConfigCommands::Show(show_args) => {
+            print!("{}", show_args.target.default_stanza());
+            Ok(())
+        }
+        ConfigCommands::File => {
+            let home = std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+                .context("HOME environment variable is not set")?;
+            println!("{}", default_config_path(&home).display());
+            Ok(())
+        }
+    }
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
     match cli.command {
@@ -2270,6 +2459,7 @@ fn main() -> Result<()> {
         Commands::Swarm(args) => run_swarm(args),
         Commands::Reswarm(args) => run_reswarm(args),
         Commands::Review(args) => run_review(args),
+        Commands::Config(args) => run_config(args),
     }
 }
 
@@ -2660,6 +2850,44 @@ mod tests {
         assert_eq!(err_reswarm_h.kind(), ErrorKind::DisplayHelp);
         let err_review_h = Cli::try_parse_from(["ai", "review", "--help"]).unwrap_err();
         assert_eq!(err_review_h.kind(), ErrorKind::DisplayHelp);
+        let err_cfg_h = Cli::try_parse_from(["ai", "config", "--help"]).unwrap_err();
+        assert_eq!(err_cfg_h.kind(), ErrorKind::DisplayHelp);
+        let err_cfg_show_h = Cli::try_parse_from(["ai", "config", "show", "--help"]).unwrap_err();
+        assert_eq!(err_cfg_show_h.kind(), ErrorKind::DisplayHelp);
+        let err_cfg_file_h = Cli::try_parse_from(["ai", "config", "file", "--help"]).unwrap_err();
+        assert_eq!(err_cfg_file_h.kind(), ErrorKind::DisplayHelp);
+    }
+
+    #[test]
+    fn parses_config_show_and_file_subcommands() {
+        assert!(Cli::try_parse_from(["ai", "config"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "show"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "show", "bash"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "show", "unknown"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "file", "extra"]).is_err());
+
+        for (arg, expected) in [
+            ("shell", ConfigTarget::Shell),
+            ("agy", ConfigTarget::Agy),
+            ("pi", ConfigTarget::Pi),
+        ] {
+            let cli = Cli::try_parse_from(["ai", "config", "show", arg]).unwrap();
+            let Commands::Config(ConfigArgs {
+                command: ConfigCommands::Show(show),
+            }) = cli.command
+            else {
+                panic!("expected config show subcommand for {arg}");
+            };
+            assert_eq!(show.target, expected);
+        }
+
+        let cli = Cli::try_parse_from(["ai", "config", "file"]).unwrap();
+        let Commands::Config(ConfigArgs {
+            command: ConfigCommands::File,
+        }) = cli.command
+        else {
+            panic!("expected config file subcommand");
+        };
     }
 
     #[test]

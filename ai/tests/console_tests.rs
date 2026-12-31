@@ -241,11 +241,13 @@ fn stream_parser_emits_tool_activity_for_agy_and_pi_without_duplicates() {
     assert_eq!(agy_text, vec!["Done"]);
     assert_eq!(agy_act, vec!["[tool] read_file", "[tool] run_command"]);
 
-    // 2. pi emits tool_execution_start activity.
+    // 2. pi emits tool_execution_start activity and surfaces tool_execution_end errors.
     let pi_lines = [
         r#"{"type":"session","id":"p-1","version":3}"#,
         r#"{"type":"tool_execution_start","toolName":"bash"}"#,
-        r#"{"type":"tool_execution_end","toolName":"bash"}"#,
+        r#"{"type":"tool_execution_end","toolName":"bash","isError":false}"#,
+        r#"{"type":"tool_execution_start","toolName":"ls"}"#,
+        r#"{"type":"tool_execution_end","toolName":"ls","isError":true,"result":{"content":[{"type":"text","text":"ask rule requires UI"}]}}"#,
         r#"{"type":"message_update","assistantMessageEvent":{"type":"text_delta","contentIndex":0,"delta":"Checked\n"}}"#,
     ];
     let mut pi_parser = AgentStreamParser::new();
@@ -258,7 +260,14 @@ fn stream_parser_emits_tool_activity_for_agy_and_pi_without_duplicates() {
         });
     }
     assert_eq!(pi_text, vec!["Checked"]);
-    assert_eq!(pi_act, vec!["[tool] bash"]);
+    assert_eq!(
+        pi_act,
+        vec![
+            "[tool] bash",
+            "[tool] ls",
+            "[tool error] ls: ask rule requires UI"
+        ]
+    );
 }
 
 fn extract_leading_ansi(line: &str) -> Option<&str> {
