@@ -7,6 +7,9 @@ use crate::isolate::credentials::{
     PI_HOME_SEED_PATHS,
 };
 use crate::isolate::image::ISOLATE_NET_INIT_PATH;
+use crate::isolate::port_forward::{
+    validate_and_dedup_ports, HostPortTunnelSpec, HOST_PORT_TUNNEL_SCRIPT_CONTAINER_PATH,
+};
 use crate::mcp::{McpServerPromptInfo, McpTunnelSpec, MCP_TUNNEL_SCRIPT_CONTAINER_PATH};
 use anyhow::{bail, Context, Result};
 use std::collections::{BTreeMap, BTreeSet};
@@ -691,6 +694,10 @@ pub struct InvocationOverrides {
     /// Optional container-side loopback TCP-to-Unix-socket tunnels started before exec'ing the
     /// container command so isolated containers can reach host-local or private MCP servers.
     pub mcp_tunnels: Vec<McpTunnelSpec>,
+    /// Optional container-side loopback TCP-to-Unix-socket tunnels started before exec'ing the
+    /// container command so isolated containers can reach forwarded host ports (e.g. port 9931
+    /// for a host `llama-cpp` server) via `127.0.0.1:<port>` / `localhost:<port>`.
+    pub host_port_tunnels: Vec<HostPortTunnelSpec>,
     /// Non-secret metadata for configured MCP servers surfaced in agent prompts.
     pub mcp_servers: Vec<McpServerPromptInfo>,
 }
@@ -766,6 +773,30 @@ pub fn resolve_docker_image(
     Ok(resolve_docker_target(config, cmd_name, overrides)?.map(|t| t.image))
 }
 
+/// Returns the deduplicated list of host TCP ports to forward into containers for `cmd_name`,
+/// or an empty list when using a non-Docker backend or when Docker uses `network: host` / `none`.
+pub fn resolve_forward_host_ports(
+    config: &Config,
+    cmd_name: &str,
+    overrides: &InvocationOverrides,
+) -> Result<Vec<u16>> {
+    let cmd_cfg = lookup_command(config, cmd_name)?;
+    let backend = overrides
+        .backend
+        .or(cmd_cfg.backend)
+        .unwrap_or(config.backend);
+    if backend != BackendKind::Docker {
+        return Ok(Vec::new());
+    }
+
+    let docker_cfg = config.docker.with_overrides(cmd_cfg.docker.as_ref());
+    if matches!(docker_cfg.network.as_deref(), Some("host") | Some("none")) {
+        return Ok(Vec::new());
+    }
+
+    validate_and_dedup_ports(&docker_cfg.forward_host_ports)
+}
+
 /// Builds the container `Invocation` for `cmd_name` with `user_args`.
 pub fn build_invocation(
     config: &Config,
@@ -814,10 +845,17 @@ pub fn build_invocation(
             )?,
         ),
     };
-    let container_bin = cmd_cfg.container_bin.clone().unwrap_or_else(|| match backend {
-        BackendKind::Docker => format!("/usr/local/bin/{}", cmd_name),
-        BackendKind::Bwrap => format!("/run/isolate-bin/{}", cmd_name),
-    });
+    let container_bin = match backend {
+        BackendKind::Bwrap if !mount_host_bin => format!("/run/isolate-bin/{}", cmd_name),
+        BackendKind::Docker => cmd_cfg
+            .container_bin
+            .clone()
+            .unwrap_or_else(|| format!("/usr/local/bin/{}", cmd_name)),
+        BackendKind::Bwrap => cmd_cfg
+            .container_bin
+            .clone()
+            .unwrap_or_else(|| format!("/run/isolate-bin/{}", cmd_name)),
+    };
 
     let mut env_map = resolve_env(tool, cmd_cfg, ctx);
     for (k, v) in &overrides.extra_env {
@@ -839,6 +877,19 @@ pub fn build_invocation(
     let mut command_args = cmd_cfg.args.clone();
     command_args.extend(user_args.iter().cloned());
 
+    for host_tun in &overrides.host_port_tunnels {
+        if overrides
+            .mcp_tunnels
+            .iter()
+            .any(|m| m.local_port == host_tun.local_port)
+        {
+            bail!(
+                "container loopback port {} is configured for both host port forwarding and an MCP tunnel",
+                host_tun.local_port
+            );
+        }
+    }
+
     match backend {
         BackendKind::Docker => build_docker_invocation(
             config,
@@ -852,6 +903,7 @@ pub fn build_invocation(
             &mounts,
             &copies,
             &overrides.mcp_tunnels,
+            &overrides.host_port_tunnels,
             create_dirs,
             &env_map,
             &command_args,
@@ -869,6 +921,7 @@ pub fn build_invocation(
             &mounts,
             &copies,
             &overrides.mcp_tunnels,
+            &overrides.host_port_tunnels,
             create_dirs,
             &env_map,
             &command_args,
@@ -1119,7 +1172,11 @@ fn resolve_mounts(
     Ok((resolved, copies, create_dirs))
 }
 
-fn build_startup_script(copies: &[ResolvedCopy], mcp_tunnels: &[McpTunnelSpec]) -> String {
+fn build_startup_script(
+    copies: &[ResolvedCopy],
+    mcp_tunnels: &[McpTunnelSpec],
+    host_port_tunnels: &[HostPortTunnelSpec],
+) -> String {
     let mut steps = vec!["set -e".to_string()];
     for c in copies {
         let staging_str = c.staging.to_string_lossy();
@@ -1174,6 +1231,38 @@ fn build_startup_script(copies: &[ResolvedCopy], mcp_tunnels: &[McpTunnelSpec]) 
             spec_args.join(" ")
         ));
     }
+    if !host_port_tunnels.is_empty() {
+        let script_esc = shell_escape(HOST_PORT_TUNNEL_SCRIPT_CONTAINER_PATH);
+        let ready_esc = shell_escape("/tmp/.isolate-ports-ready");
+        let err_esc = shell_escape("/tmp/.isolate-ports-tunnel.err");
+        let spec_args: Vec<String> = host_port_tunnels
+            .iter()
+            .map(|t| shell_escape(&format!("{}:{}", t.local_port, t.socket_path.display())))
+            .collect();
+        steps.push(format!(
+            "rm -f {ready_esc} {err_esc}; \
+             if ! command -v node >/dev/null 2>&1; then \
+               echo 'isolate-port-tunnel: node is not installed in container image (install node or set docker.forward_host_ports: [])' >&2; \
+               exit 1; \
+             fi; \
+             node {script_esc} {ready_esc} {} </dev/null >/dev/null 2>{err_esc} & \
+             _port_pid=$!; _port_i=0; \
+             while [ ! -f {ready_esc} ]; do \
+               if ! kill -0 \"$_port_pid\" 2>/dev/null; then \
+                 cat {err_esc} >&2 || true; \
+                 echo 'isolate-port-tunnel: failed to start' >&2; \
+                 exit 1; \
+               fi; \
+               _port_i=$((_port_i + 1)); \
+               if [ \"$_port_i\" -ge 200 ]; then \
+                 echo 'isolate-port-tunnel: timed out waiting for tunnel' >&2; \
+                 exit 1; \
+               fi; \
+               sleep 0.05; \
+             done",
+            spec_args.join(" ")
+        ));
+    }
     steps.push("exec \"$@\"".to_string());
     steps.join("; ")
 }
@@ -1183,15 +1272,16 @@ fn push_container_command(
     container_bin: &str,
     copies: &[ResolvedCopy],
     mcp_tunnels: &[McpTunnelSpec],
+    host_port_tunnels: &[HostPortTunnelSpec],
     command_args: &[String],
 ) {
-    if copies.is_empty() && mcp_tunnels.is_empty() {
+    if copies.is_empty() && mcp_tunnels.is_empty() && host_port_tunnels.is_empty() {
         args.push(container_bin.to_string());
         args.extend(command_args.iter().cloned());
     } else {
         args.push("/bin/sh".to_string());
         args.push("-c".to_string());
-        args.push(build_startup_script(copies, mcp_tunnels));
+        args.push(build_startup_script(copies, mcp_tunnels, host_port_tunnels));
         args.push("isolate-init".to_string());
         args.push(container_bin.to_string());
         args.extend(command_args.iter().cloned());
@@ -1244,6 +1334,7 @@ fn build_docker_invocation(
     mounts: &[ResolvedMount],
     copies: &[ResolvedCopy],
     mcp_tunnels: &[McpTunnelSpec],
+    host_port_tunnels: &[HostPortTunnelSpec],
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -1405,7 +1496,14 @@ fn build_docker_invocation(
         }
         args.push("--".to_string());
     }
-    push_container_command(&mut args, container_bin, copies, mcp_tunnels, command_args);
+    push_container_command(
+        &mut args,
+        container_bin,
+        copies,
+        mcp_tunnels,
+        host_port_tunnels,
+        command_args,
+    );
 
     Ok(Invocation {
         program: "docker".to_string(),
@@ -1461,6 +1559,7 @@ fn build_bwrap_invocation(
     mounts: &[ResolvedMount],
     copies: &[ResolvedCopy],
     mcp_tunnels: &[McpTunnelSpec],
+    host_port_tunnels: &[HostPortTunnelSpec],
     create_dirs: Vec<PathBuf>,
     env_map: &BTreeMap<String, String>,
     command_args: &[String],
@@ -1594,7 +1693,14 @@ fn build_bwrap_invocation(
 
     args.extend(bwrap_cfg.extra_args);
     args.push("--".to_string());
-    push_container_command(&mut args, &exec_bin, copies, mcp_tunnels, command_args);
+    push_container_command(
+        &mut args,
+        &exec_bin,
+        copies,
+        mcp_tunnels,
+        host_port_tunnels,
+        command_args,
+    );
 
     Ok(Invocation {
         program: "bwrap".to_string(),

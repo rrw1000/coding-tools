@@ -1,5 +1,13 @@
-use ai::isolate::config::{BackendKind, Config, ToolName, DEFAULT_CONFIG_YAML};
+use ai::isolate::config::{
+    BackendKind, Config, PiPermissionsConfig, PiProjectTrust, ToolName, DEFAULT_CONFIG_YAML,
+    DEFAULT_PI_SHELL_PATH, PI_ALL_LINUX_TOOLS,
+};
 use ai::isolate::image::{generate_dockerfile, ISOLATE_PI_BIN_PATH, ISOLATE_PI_LABEL};
+use ai::isolate::pi_settings::{
+    build_pi_policy_extension_js, build_pi_settings_json, glob_matches, pi_settings_path,
+    prepare_pi_settings, resolve_pi_default_tools, PI_POLICY_EXTENSION_CONTAINER_DIR,
+    PI_POLICY_EXTENSION_CONTAINER_PATH,
+};
 use ai::isolate::runner::{
     build_invocation, resolve_docker_target, HostContext, InvocationOverrides,
 };
@@ -1067,4 +1075,515 @@ req.end();
     assert!(verified_after.contains("worker:pi-swarm-demo:pi-mcp-ok"));
 
     ssh_server.shutdown();
+}
+
+#[test]
+fn pi_permissions_config_defaults_settings_json_merging_and_live_policy_extension() {
+    use std::process::Stdio;
+
+    assert!(glob_matches("git *", "git status"));
+    assert!(glob_matches("git *", "git diff --stat"));
+    assert!(!glob_matches("git *", "cargo test"));
+    assert!(glob_matches("*rm -rf*", "echo hi && rm -rf /tmp/x"));
+    assert!(glob_matches("a?c", "abc"));
+    assert!(!glob_matches("a?c", "ac"));
+
+    // 1. Default config allows all Linux tools and all commands inside containers.
+    let default_cfg: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    let default_perms = default_cfg.effective_pi_permissions("pi");
+    assert!(default_perms.allow_all_tools);
+    assert!(default_perms.allow_all_commands);
+    assert_eq!(default_perms.default_project_trust, PiProjectTrust::Always);
+    assert_eq!(
+        default_perms.shell_path.as_deref(),
+        Some(DEFAULT_PI_SHELL_PATH)
+    );
+    assert!(!default_perms.requires_policy_extension());
+    assert_eq!(
+        resolve_pi_default_tools(&default_perms),
+        PI_ALL_LINUX_TOOLS
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect::<Vec<_>>()
+    );
+
+    // 2. Legacy config omitting `pi:` and `commands.pi.permissions:` inherits all-allowed defaults.
+    let legacy_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+commands:
+  pi:
+    bin: pi
+    container_bin: /usr/local/bin/pi
+    mount_host_bin: false
+"#,
+    )
+    .unwrap();
+    assert_eq!(legacy_cfg.effective_pi_permissions("pi"), default_perms);
+
+    // 3. Global `pi.permissions` + per-command `commands.pi.permissions` override precedence.
+    let custom_cfg: Config = serde_yaml::from_str(
+        r#"
+backend: docker
+pi:
+  permissions:
+    allow_all_tools: true
+    allow_all_commands: false
+    allow_commands:
+      - "git *"
+      - "cargo test*"
+    deny_commands:
+      - "git push*"
+    default_project_trust: never
+commands:
+  pi:
+    bin: pi
+    container_bin: /usr/local/bin/pi
+    mount_host_bin: false
+    permissions:
+      deny_tools:
+        - write
+        - "mcp__danger__*"
+      default_project_trust: always
+"#,
+    )
+    .unwrap();
+    let eff = custom_cfg.effective_pi_permissions("pi");
+    assert!(eff.allow_all_tools);
+    assert!(!eff.allow_all_commands);
+    assert_eq!(eff.allow_commands, vec!["git *", "cargo test*"]);
+    assert_eq!(eff.deny_commands, vec!["git push*"]);
+    assert_eq!(eff.deny_tools, vec!["write", "mcp__danger__*"]);
+    assert_eq!(eff.default_project_trust, PiProjectTrust::Always);
+    assert!(eff.requires_policy_extension());
+    let resolved_tools = resolve_pi_default_tools(&eff);
+    assert!(!resolved_tools.contains(&"write".to_string()));
+    assert!(resolved_tools.contains(&"read".to_string()));
+    assert!(resolved_tools.contains(&"bash".to_string()));
+
+    // 4. `build_pi_settings_json` merges into existing host `settings.json` without clobbering
+    //    provider/model/theme settings, while disabling host packages & user extensions by default
+    //    (`inherit_host_extensions: false`) so host permission extensions with "ask" rules cannot
+    //    fail headless swarm runs with "ask rule requires UI".
+    let existing_host = r#"{
+  "defaultProvider": "llama-cpp",
+  "defaultModel": "qwen3-coder",
+  "theme": "dark",
+  "packages": ["npm:pi-permission-system"],
+  "extensions": ["/custom/ext.js"]
+}"#;
+    let merged_default_raw =
+        build_pi_settings_json(Some(existing_host), &default_perms, None).unwrap();
+    let merged_default: Value = serde_json::from_str(&merged_default_raw).unwrap();
+    assert_eq!(merged_default["defaultProvider"], "llama-cpp");
+    assert_eq!(merged_default["defaultModel"], "qwen3-coder");
+    assert_eq!(merged_default["theme"], "dark");
+    assert_eq!(merged_default["defaultProjectTrust"], "always");
+    assert_eq!(merged_default["shellPath"], "/bin/bash");
+    assert_eq!(
+        merged_default["defaultTools"],
+        serde_json::json!(["read", "bash", "edit", "write", "grep", "find", "ls"])
+    );
+    assert_eq!(merged_default["packages"], serde_json::json!([]));
+    assert_eq!(
+        merged_default["extensions"],
+        serde_json::json!(["!extensions/*", "!extensions/**/*"])
+    );
+
+    let merged_restricted_raw = build_pi_settings_json(
+        Some(existing_host),
+        &eff,
+        Some(PI_POLICY_EXTENSION_CONTAINER_PATH),
+    )
+    .unwrap();
+    let merged_restricted: Value = serde_json::from_str(&merged_restricted_raw).unwrap();
+    assert_eq!(merged_restricted["packages"], serde_json::json!([]));
+    assert_eq!(
+        merged_restricted["extensions"],
+        serde_json::json!([
+            "!extensions/*",
+            "!extensions/**/*",
+            PI_POLICY_EXTENSION_CONTAINER_PATH
+        ])
+    );
+
+    // Opting into `inherit_host_extensions: true` preserves host packages and extensions.
+    let mut inherit_perms = eff.clone();
+    inherit_perms.inherit_host_extensions = true;
+    let merged_inherit_raw = build_pi_settings_json(
+        Some(existing_host),
+        &inherit_perms,
+        Some(PI_POLICY_EXTENSION_CONTAINER_PATH),
+    )
+    .unwrap();
+    let merged_inherit: Value = serde_json::from_str(&merged_inherit_raw).unwrap();
+    assert_eq!(
+        merged_inherit["packages"],
+        serde_json::json!(["npm:pi-permission-system"])
+    );
+    assert_eq!(
+        merged_inherit["extensions"],
+        serde_json::json!(["/custom/ext.js", PI_POLICY_EXTENSION_CONTAINER_PATH])
+    );
+
+    // 5. Stage settings for PI_CODING_AGENT_DIR outside $HOME mounts settings.json read-only.
+    let tmp = TempDir::new("pi-perms-unit");
+    let custom_agent_dir = tmp.path().join("external-pi-dir");
+    fs::create_dir_all(&custom_agent_dir).unwrap();
+    let (ext_ctx, _home) = make_ctx(
+        tmp.path(),
+        &[("PI_CODING_AGENT_DIR", custom_agent_dir.to_str().unwrap())],
+    );
+    assert_eq!(
+        pi_settings_path(&ext_ctx),
+        custom_agent_dir.join("settings.json")
+    );
+    let staged_ext = prepare_pi_settings(&eff, &ext_ctx).unwrap();
+    let mut ext_overrides = InvocationOverrides::default();
+    staged_ext.apply_to_overrides(&mut ext_overrides);
+    assert!(ext_overrides.extra_mounts.iter().any(|m| {
+        m.target == custom_agent_dir.join("settings.json") && m.readonly
+    }));
+    assert!(ext_overrides.extra_mounts.iter().any(|m| {
+        m.target == Path::new(PI_POLICY_EXTENSION_CONTAINER_DIR) && m.readonly
+    }));
+    let ext_staged_dir = staged_ext
+        .staged_settings_path()
+        .parent()
+        .unwrap()
+        .to_path_buf();
+    drop(staged_ext);
+    assert!(!ext_staged_dir.exists());
+
+    // 6. Execute the generated `ai-isolate-permissions.js` ESM module directly in Node.js to
+    //    verify exact allow/deny semantics for commands and tools!
+    if Command::new("node")
+        .arg("--version")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success())
+    {
+        let ext_js = build_pi_policy_extension_js(&eff).unwrap();
+        let ext_path = tmp.path().join("ai-isolate-permissions.mjs");
+        fs::write(&ext_path, &ext_js).unwrap();
+
+        let harness = format!(
+            r#"
+import mod from {ext_url:?};
+let handler = null;
+mod({{ on(ev, fn) {{ if (ev === 'tool_call') handler = fn; }} }});
+if (!handler) throw new Error('missing tool_call handler');
+
+const r1 = await handler({{ toolName: 'bash', input: {{ command: 'git status' }} }});
+if (r1 !== undefined) throw new Error('expected git status allowed: ' + JSON.stringify(r1));
+
+const r2 = await handler({{ toolName: 'bash', input: {{ command: 'cargo test --all' }} }});
+if (r2 !== undefined) throw new Error('expected cargo test allowed: ' + JSON.stringify(r2));
+
+const r3 = await handler({{ toolName: 'bash', input: {{ command: 'git push origin main' }} }});
+if (!r3 || !r3.block) throw new Error('expected git push blocked: ' + JSON.stringify(r3));
+
+const r4 = await handler({{ toolName: 'bash', input: {{ command: 'ls -la' }} }});
+if (!r4 || !r4.block) throw new Error('expected ls blocked when allow_all_commands=false: ' + JSON.stringify(r4));
+
+const r5 = await handler({{ toolName: 'write', input: {{ path: 'foo.txt' }} }});
+if (!r5 || !r5.block) throw new Error('expected write tool blocked: ' + JSON.stringify(r5));
+
+const r6 = await handler({{ toolName: 'mcp__danger__nuke', input: {{}} }});
+if (!r6 || !r6.block) throw new Error('expected mcp__danger__nuke blocked: ' + JSON.stringify(r6));
+
+const r7 = await handler({{ toolName: 'read', input: {{ path: 'README.md' }} }});
+if (r7 !== undefined) throw new Error('expected read allowed: ' + JSON.stringify(r7));
+
+console.log('POLICY_EXT_OK');
+"#,
+            ext_url = format!("file://{}", ext_path.display())
+        );
+        let out = Command::new("node")
+            .args(["--input-type=module", "-e", &harness])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "policy extension test failed:\nstdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "POLICY_EXT_OK");
+
+        // Also test `allow_all_commands: true` with only a `deny_commands` rule.
+        let mostly_allow = PiPermissionsConfig {
+            allow_all_commands: true,
+            deny_commands: vec!["*rm -rf /*".to_string()],
+            ..PiPermissionsConfig::default()
+        };
+        assert!(mostly_allow.requires_policy_extension());
+        let ext_js2 = build_pi_policy_extension_js(&mostly_allow).unwrap();
+        let ext_path2 = tmp.path().join("ai-isolate-permissions-2.mjs");
+        fs::write(&ext_path2, &ext_js2).unwrap();
+        let harness2 = format!(
+            r#"
+import mod from {ext_url:?};
+let handler = null;
+mod({{ on(ev, fn) {{ if (ev === 'tool_call') handler = fn; }} }});
+const a = await handler({{ toolName: 'bash', input: {{ command: 'ls -la /tmp' }} }});
+if (a !== undefined) throw new Error('expected ls allowed');
+const b = await handler({{ toolName: 'bash', input: {{ command: 'rm -rf /etc' }} }});
+if (!b || !b.block) throw new Error('expected rm -rf / blocked');
+console.log('POLICY_EXT_2_OK');
+"#,
+            ext_url = format!("file://{}", ext_path2.display())
+        );
+        let out2 = Command::new("node")
+            .args(["--input-type=module", "-e", &harness2])
+            .output()
+            .unwrap();
+        assert!(
+            out2.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out2.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out2.stdout).trim(),
+            "POLICY_EXT_2_OK"
+        );
+    }
+}
+
+#[test]
+fn cli_e2e_stages_pi_settings_json_allowing_all_tools_and_enforces_configured_permissions() {
+    let tmp = TempDir::new("cli-pi-settings-e2e");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let fake_bin = tmp.path().join("bin");
+    let pi_agent_dir = home.join(".pi/agent");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&pi_agent_dir).unwrap();
+    init_git_repo(&repo);
+
+    // Pre-existing host ~/.pi/agent/settings.json with user's model/provider settings.
+    let host_settings_path = pi_agent_dir.join("settings.json");
+    let orig_host_settings = "{\n  \"defaultProvider\": \"llama-cpp\",\n  \"defaultModel\": \"local-model\"\n}\n";
+    fs::write(&host_settings_path, orig_host_settings).unwrap();
+
+    fs::write(
+        repo.join("swarm.yaml"),
+        "name: pi-perms-demo\ncwd: .\ncommdir: ./comms\nprompt: test pi settings\ncoordinator:\n  command: pi\nagents:\n  - name: coder\n    count: 1\n    command: pi\n    prompt: work\n",
+    )
+    .unwrap();
+
+    let ai_bin = env!("CARGO_BIN_EXE_ai");
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let test_path = format!("{}:{orig_path}", fake_bin.display());
+
+    // Fake docker that inspects the staged `pi_settings.json` seed copy and optional `/run/isolate-pi` mount.
+    let dump_file = tmp.path().join("container-pi-dump.json");
+    let fake_docker = fake_bin.join("docker");
+    let docker_script = format!(
+        r#"#!/usr/bin/env node
+'use strict';
+const fs = require('fs');
+const path = require('path');
+
+const args = process.argv.slice(2);
+if (args[0] === 'image' && args[1] === 'inspect') {{
+  process.stdout.write('[{{"Config":{{"Labels":{{"ai.isolate.net_init":"1","ai.isolate.comms":"1","ai.isolate.pi":"1"}}}}}}]\n');
+  process.exit(0);
+}}
+if (args[0] !== 'run') {{
+  process.exit(0);
+}}
+
+let stagedSettingsPath = null;
+let policyExtDir = null;
+for (let i = 0; i < args.length; i++) {{
+  if (args[i] === '-v' && args[i + 1]) {{
+    const spec = args[i + 1];
+    if (spec.includes('pi_settings.json:/run/isolate-seed/')) {{
+      stagedSettingsPath = spec.split(':')[0];
+    }}
+    if (spec.endsWith(':/run/isolate-pi:ro')) {{
+      policyExtDir = spec.slice(0, -':/run/isolate-pi:ro'.length);
+    }}
+  }}
+}}
+
+if (!stagedSettingsPath) {{
+  process.stderr.write('MISSING staged pi_settings.json seed mount\n');
+  process.exit(42);
+}}
+
+const settings = JSON.parse(fs.readFileSync(stagedSettingsPath, 'utf8'));
+const policyJs = policyExtDir
+  ? fs.readFileSync(path.join(policyExtDir, 'ai-isolate-permissions.js'), 'utf8')
+  : null;
+const shIdx = args.indexOf('/bin/sh');
+const startupScript = shIdx >= 0 ? args[shIdx + 2] : '';
+
+fs.writeFileSync({dump_file:?}, JSON.stringify({{
+  stagedSettingsDir: path.dirname(stagedSettingsPath),
+  settings,
+  hasPolicyExt: Boolean(policyExtDir),
+  policyJs,
+  startupScript,
+}}));
+process.exit(0);
+"#,
+        dump_file = dump_file.to_string_lossy()
+    );
+    fs::write(&fake_docker, docker_script).unwrap();
+    fs::set_permissions(&fake_docker, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 1. Default `ai isolate <repo> pi --version` writes container settings.json allowing all tools
+    //    and all commands (no policy extension), preserves host provider/model, never mutates host file,
+    //    and cleans up the staging directory after exit.
+    let iso_out = Command::new(ai_bin)
+        .env("HOME", &home)
+        .env("PATH", &test_path)
+        .args(["isolate", repo.to_str().unwrap(), "pi", "--version"])
+        .output()
+        .unwrap();
+    assert!(
+        iso_out.status.success(),
+        "ai isolate pi failed: {}",
+        String::from_utf8_lossy(&iso_out.stderr)
+    );
+
+    let dump1: Value = serde_json::from_str(&fs::read_to_string(&dump_file).unwrap()).unwrap();
+    assert_eq!(dump1["settings"]["defaultProvider"], "llama-cpp");
+    assert_eq!(dump1["settings"]["defaultModel"], "local-model");
+    assert_eq!(
+        dump1["settings"]["defaultTools"],
+        serde_json::json!(["read", "bash", "edit", "write", "grep", "find", "ls"])
+    );
+    assert_eq!(dump1["settings"]["defaultProjectTrust"], "always");
+    assert_eq!(dump1["settings"]["shellPath"], "/bin/bash");
+    assert_eq!(dump1["hasPolicyExt"], false);
+    assert!(
+        dump1["startupScript"]
+            .as_str()
+            .unwrap()
+            .contains(".pi/agent/settings.json"),
+        "expected startup script to copy settings.json into ~/.pi/agent/settings.json"
+    );
+    assert!(
+        !PathBuf::from(dump1["stagedSettingsDir"].as_str().unwrap()).exists(),
+        "staging dir must be cleaned up on exit"
+    );
+    assert_eq!(
+        fs::read_to_string(&host_settings_path).unwrap(),
+        orig_host_settings,
+        "host ~/.pi/agent/settings.json must never be modified"
+    );
+
+    // 2. Custom restricted Pi permissions in isolate.yaml stage the read-only policy extension
+    //    and reflect restrictions in both `--dry-run` (swarm & review) and live `ai isolate`.
+    let restricted_cfg = tmp.path().join("restricted-isolate.yaml");
+    fs::write(
+        &restricted_cfg,
+        r#"backend: docker
+docker:
+  image: isolate
+  forward_host_ports: []
+commands:
+  pi:
+    bin: pi
+    container_bin: /usr/local/bin/pi
+    mount_host_bin: false
+    writable_home: true
+    permissions:
+      allow_all_tools: true
+      allow_all_commands: false
+      allow_commands:
+        - "git *"
+      deny_commands:
+        - "git push*"
+      deny_tools:
+        - write
+"#,
+    )
+    .unwrap();
+
+    for (label, args) in [
+        (
+            "swarm",
+            vec![
+                "swarm",
+                "-c",
+                restricted_cfg.to_str().unwrap(),
+                "--dry-run",
+                repo.to_str().unwrap(),
+                "feature/pi-perms",
+            ],
+        ),
+        (
+            "review",
+            vec![
+                "review",
+                "-c",
+                restricted_cfg.to_str().unwrap(),
+                "--dry-run",
+                repo.to_str().unwrap(),
+            ],
+        ),
+    ] {
+        let dry = Command::new(ai_bin)
+            .env("HOME", &home)
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(
+            dry.status.success(),
+            "{label} --dry-run failed: {}",
+            String::from_utf8_lossy(&dry.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&dry.stdout);
+        assert!(
+            stdout.contains("# Pi permissions: tools=[read,bash,edit,grep,find,ls], commands=allowlist (1 allow, 1 deny), project_trust=always"),
+            "{label} --dry-run missing Pi permissions summary:\n{stdout}"
+        );
+        assert!(
+            stdout.contains(&format!(":{PI_POLICY_EXTENSION_CONTAINER_DIR}:ro")),
+            "{label} --dry-run missing read-only policy extension mount:\n{stdout}"
+        );
+    }
+
+    let iso_restricted = Command::new(ai_bin)
+        .env("HOME", &home)
+        .env("PATH", &test_path)
+        .args([
+            "isolate",
+            "-c",
+            restricted_cfg.to_str().unwrap(),
+            repo.to_str().unwrap(),
+            "pi",
+            "--version",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        iso_restricted.status.success(),
+        "restricted ai isolate pi failed: {}",
+        String::from_utf8_lossy(&iso_restricted.stderr)
+    );
+    let dump2: Value = serde_json::from_str(&fs::read_to_string(&dump_file).unwrap()).unwrap();
+    assert_eq!(dump2["hasPolicyExt"], true);
+    assert_eq!(
+        dump2["settings"]["defaultTools"],
+        serde_json::json!(["read", "bash", "edit", "grep", "find", "ls"])
+    );
+    assert_eq!(
+        dump2["settings"]["extensions"],
+        serde_json::json!([
+            "!extensions/*",
+            "!extensions/**/*",
+            PI_POLICY_EXTENSION_CONTAINER_PATH
+        ])
+    );
+    let policy_js = dump2["policyJs"].as_str().unwrap();
+    assert!(policy_js.contains("git push*"));
+    assert!(policy_js.contains("git *"));
+    assert!(!PathBuf::from(dump2["stagedSettingsDir"].as_str().unwrap()).exists());
 }

@@ -95,6 +95,159 @@ pub const DEFAULT_DOCKER_DNS: &[&str] = &["1.1.1.1", "8.8.8.8"];
 /// Default `/dev/shm` size for Docker containers so headless Chromium renders complex pages reliably.
 pub const DEFAULT_DOCKER_SHM_SIZE: &str = "512m";
 
+/// Default host TCP ports forwarded into Docker containers onto container loopback
+/// (`127.0.0.1:<port>` / `[::1]:<port>`) so host-local services such as a `llama-cpp`
+/// server on port `9931` are accessible from inside isolated containers.
+pub const DEFAULT_FORWARD_HOST_PORTS: &[u16] = &[9931];
+
+/// All built-in Linux tools available in the Pi coding agent (`@earendil-works/pi-coding-agent`).
+/// (Excludes Windows-only `powershell`, which errors on Linux.)
+pub const PI_ALL_LINUX_TOOLS: &[&str] = &[
+    "read", "bash", "edit", "write", "grep", "find", "ls",
+];
+
+/// Default shell path written to Pi's container `settings.json`.
+pub const DEFAULT_PI_SHELL_PATH: &str = "/bin/bash";
+
+/// Pi's `defaultProjectTrust` behavior inside containers (`~/.pi/agent/settings.json`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum PiProjectTrust {
+    /// Always trust project-local `.pi/` resources inside the container (default).
+    #[default]
+    Always,
+    /// Prompt interactively (skips project resources in non-interactive print/JSON modes).
+    Ask,
+    /// Never load project-local `.pi/` resources.
+    Never,
+}
+
+impl PiProjectTrust {
+    /// Canonical JSON string value expected by Pi's `settings.json`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Always => "always",
+            Self::Ask => "ask",
+            Self::Never => "never",
+        }
+    }
+}
+
+/// Permission settings for running the Pi coding agent (`pi`) inside an isolated container.
+///
+/// Defaults to allowing all built-in Linux tools and all `bash` commands inside the container,
+/// with `defaultProjectTrust: "always"` and `shellPath: "/bin/bash"`, written into the
+/// container's ephemeral `~/.pi/agent/settings.json` (merged with any existing host settings).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PiPermissionsConfig {
+    /// Enable all built-in Linux tools (`read`, `bash`, `edit`, `write`, `grep`, `find`, `ls`)
+    /// in container `settings.json` (`defaultTools`) when `tools` is omitted (default: `true`).
+    pub allow_all_tools: bool,
+    /// Allow all `bash` commands inside the container by default (unless matched by `deny_commands`).
+    /// When `false`, only `bash` commands matching `allow_commands` are permitted (default: `true`).
+    pub allow_all_commands: bool,
+    /// Optional explicit list of Pi `defaultTools` to enable (overrides `allow_all_tools` when set).
+    pub tools: Option<Vec<String>>,
+    /// Tool names or glob patterns (`*`) to disable and block (takes precedence over `tools` and `allow_all_tools`).
+    pub deny_tools: Vec<String>,
+    /// Glob patterns (`*`, `?`) of `bash` commands explicitly allowed when `allow_all_commands: false`.
+    pub allow_commands: Vec<String>,
+    /// Glob patterns (`*`, `?`) of `bash` commands explicitly denied (always takes precedence over
+    /// `allow_all_commands: true` and `allow_commands`).
+    pub deny_commands: Vec<String>,
+    /// Project trust setting written to `defaultProjectTrust` in container `settings.json` (default: `always`).
+    pub default_project_trust: PiProjectTrust,
+    /// Shell path written to `shellPath` in container `settings.json` (default: `"/bin/bash"`).
+    /// Set to `""` to omit overriding `shellPath`.
+    pub shell_path: Option<String>,
+    /// Whether to inherit host-installed Pi `packages` and user `extensions` from `~/.pi/agent`
+    /// inside containers (default: `false`, so host permission extensions with `"ask"` rules
+    /// cannot block headless `ai swarm` / `ai agent` runs with `"ask rule requires UI"` while
+    /// Pi's built-in extensions such as `builtin:llama.cpp` and `builtin:mcp` remain enabled).
+    pub inherit_host_extensions: bool,
+}
+
+impl Default for PiPermissionsConfig {
+    fn default() -> Self {
+        Self {
+            allow_all_tools: true,
+            allow_all_commands: true,
+            tools: None,
+            deny_tools: Vec::new(),
+            allow_commands: Vec::new(),
+            deny_commands: Vec::new(),
+            default_project_trust: PiProjectTrust::Always,
+            shell_path: Some(DEFAULT_PI_SHELL_PATH.to_string()),
+            inherit_host_extensions: false,
+        }
+    }
+}
+
+/// Per-command overrides for [`PiPermissionsConfig`] under `commands.<name>.permissions`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PiPermissionsOverrides {
+    pub allow_all_tools: Option<bool>,
+    pub allow_all_commands: Option<bool>,
+    pub tools: Option<Vec<String>>,
+    pub deny_tools: Option<Vec<String>>,
+    pub allow_commands: Option<Vec<String>>,
+    pub deny_commands: Option<Vec<String>>,
+    pub default_project_trust: Option<PiProjectTrust>,
+    pub shell_path: Option<String>,
+    pub inherit_host_extensions: Option<bool>,
+}
+
+impl PiPermissionsConfig {
+    /// Returns an effective [`PiPermissionsConfig`] with per-command overrides applied.
+    pub fn with_overrides(&self, overrides: Option<&PiPermissionsOverrides>) -> Self {
+        let Some(ov) = overrides else {
+            return self.clone();
+        };
+        Self {
+            allow_all_tools: ov.allow_all_tools.unwrap_or(self.allow_all_tools),
+            allow_all_commands: ov.allow_all_commands.unwrap_or(self.allow_all_commands),
+            tools: ov.tools.clone().or_else(|| self.tools.clone()),
+            deny_tools: ov
+                .deny_tools
+                .clone()
+                .unwrap_or_else(|| self.deny_tools.clone()),
+            allow_commands: ov
+                .allow_commands
+                .clone()
+                .unwrap_or_else(|| self.allow_commands.clone()),
+            deny_commands: ov
+                .deny_commands
+                .clone()
+                .unwrap_or_else(|| self.deny_commands.clone()),
+            default_project_trust: ov
+                .default_project_trust
+                .unwrap_or(self.default_project_trust),
+            shell_path: ov
+                .shell_path
+                .clone()
+                .or_else(|| self.shell_path.clone()),
+            inherit_host_extensions: ov
+                .inherit_host_extensions
+                .unwrap_or(self.inherit_host_extensions),
+        }
+    }
+
+    /// Returns `true` when command-level or tool-level enforcement requires staging the
+    /// container-side Pi `tool_call` policy extension.
+    pub fn requires_policy_extension(&self) -> bool {
+        !self.allow_all_commands || !self.deny_commands.is_empty() || !self.deny_tools.is_empty()
+    }
+}
+
+/// Global defaults for the Pi coding agent (`pi`) in `~/.config/ai/isolate.yaml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PiConfig {
+    pub permissions: PiPermissionsConfig,
+}
+
 /// Global defaults for the Docker backend.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -108,6 +261,11 @@ pub struct DockerConfig {
     /// Automatically pass `/dev/kvm` into Docker containers when accessible on the host so the
     /// Android emulator runs with hardware KVM acceleration (default: `true`).
     pub enable_kvm: bool,
+    /// Host TCP ports forwarded into Docker containers via a host-side Unix-socket TCP tunnel
+    /// so host-local services (such as `llama-cpp` on port `9931`) are reachable at
+    /// `localhost:<port>` / `127.0.0.1:<port>` inside containers even when
+    /// `block_local_network: true` is enforced (default: `[9931]`).
+    pub forward_host_ports: Vec<u16>,
     /// Block outbound access from the container to the host machine and local/private networks,
     /// allowing only public internet connections.
     pub block_local_network: bool,
@@ -147,6 +305,7 @@ impl Default for DockerConfig {
             dns: DEFAULT_DOCKER_DNS.iter().map(|s| (*s).to_string()).collect(),
             shm_size: Some(DEFAULT_DOCKER_SHM_SIZE.to_string()),
             enable_kvm: true,
+            forward_host_ports: DEFAULT_FORWARD_HOST_PORTS.to_vec(),
             block_local_network: true,
             cap_drop_all: true,
             no_new_privileges: true,
@@ -165,6 +324,7 @@ pub struct DockerOverrides {
     pub dns: Option<Vec<String>>,
     pub shm_size: Option<String>,
     pub enable_kvm: Option<bool>,
+    pub forward_host_ports: Option<Vec<u16>>,
     pub block_local_network: Option<bool>,
     pub cap_drop_all: Option<bool>,
     pub no_new_privileges: Option<bool>,
@@ -186,6 +346,10 @@ impl DockerConfig {
             dns: ov.dns.clone().unwrap_or_else(|| self.dns.clone()),
             shm_size: ov.shm_size.clone().or_else(|| self.shm_size.clone()),
             enable_kvm: ov.enable_kvm.unwrap_or(self.enable_kvm),
+            forward_host_ports: ov
+                .forward_host_ports
+                .clone()
+                .unwrap_or_else(|| self.forward_host_ports.clone()),
             block_local_network: ov
                 .block_local_network
                 .unwrap_or(self.block_local_network),
@@ -267,6 +431,9 @@ pub struct CommandConfig {
     pub docker: Option<DockerOverrides>,
     #[serde(default)]
     pub bwrap: Option<BwrapOverrides>,
+    /// Optional per-command Pi permissions overrides (used for `pi`).
+    #[serde(default)]
+    pub permissions: Option<PiPermissionsOverrides>,
     #[serde(default)]
     pub workdir_access: WorkdirAccess,
     /// Mount an ephemeral writable tmpfs at `$HOME` inside the container.
@@ -295,6 +462,7 @@ pub struct Config {
     pub backend: BackendKind,
     pub docker: DockerConfig,
     pub bwrap: BwrapConfig,
+    pub pi: PiConfig,
     pub commands: BTreeMap<String, CommandConfig>,
     /// Path to the configuration file from which this [`Config`] was loaded, if any.
     #[serde(skip)]
@@ -307,6 +475,7 @@ impl Default for Config {
             backend: BackendKind::Docker,
             docker: DockerConfig::default(),
             bwrap: BwrapConfig::default(),
+            pi: PiConfig::default(),
             commands: BTreeMap::new(),
             source_path: None,
         }
@@ -322,6 +491,16 @@ impl Config {
             None => "isolate.yaml".to_string(),
         }
     }
+
+    /// Resolves effective Pi container permissions for `cmd_name` by merging global
+    /// `pi.permissions` with any per-command `commands.<cmd_name>.permissions` overrides.
+    pub fn effective_pi_permissions(&self, cmd_name: &str) -> PiPermissionsConfig {
+        let cmd_overrides = self
+            .commands
+            .get(cmd_name)
+            .and_then(|c| c.permissions.as_ref());
+        self.pi.permissions.with_overrides(cmd_overrides)
+    }
 }
 
 macro_rules! default_config_header_yaml {
@@ -333,6 +512,8 @@ docker:
   block_local_network: true
   shm_size: 512m
   enable_kvm: true
+  forward_host_ports:
+    - 9931
   dns:
     - 1.1.1.1
     - 8.8.8.8
@@ -399,6 +580,12 @@ macro_rules! default_pi_stanza_yaml {
     mount_host_bin: false
     workdir_access: read_write
     writable_home: true
+    permissions:
+      allow_all_tools: true
+      allow_all_commands: true
+      default_project_trust: always
+      shell_path: /bin/bash
+      inherit_host_extensions: false
     mounts:
       - source: ~/.pi/agent
         target: ~/.pi/agent
@@ -439,6 +626,8 @@ macro_rules! default_pi_stanza_yaml {
       - GOOGLE_CLOUD_PROJECT
       - GOOGLE_CLOUD_LOCATION
       - GOOGLE_APPLICATION_CREDENTIALS
+      - LLAMA_BASE_URL
+      - LLAMA_API_KEY
       - PI_CODING_AGENT_DIR
 "#
     };
@@ -448,6 +637,8 @@ macro_rules! default_shell_stanza_yaml {
     () => {
         r#"  bash:
     bin: /bin/bash
+    container_bin: /bin/bash
+    mount_host_bin: false
     workdir_access: read_write
     mounts:
       - source: ~/.gemini/antigravity-cli

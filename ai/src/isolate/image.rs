@@ -2209,7 +2209,8 @@ LABEL {ISOLATE_NET_INIT_LABEL}="1" \
       {ISOLATE_RUST_ARM64_LABEL}="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
-ENV RUSTUP_HOME=/usr/local/rustup \
+ENV SHELL=/bin/bash \
+    RUSTUP_HOME=/usr/local/rustup \
     CARGO_HOME=/usr/local/cargo \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER={RUST_ARM64_LINKER} \
     CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER={RUST_ARM64_LINKER} \
@@ -2248,6 +2249,7 @@ RUN . {AI_BUILD_CACHE_HELPER_PATH} \
     && apt_before="$(find /var/cache/apt/archives -maxdepth 1 -name '*.deb' 2>/dev/null | wc -l)" \
     && apt-get update \
     && apt-get install -y --no-install-recommends \
+        bash \
         build-essential \
         ca-certificates \
         curl \
@@ -2278,7 +2280,8 @@ RUN . {AI_BUILD_CACHE_HELPER_PATH} \
         xvfb \
         xz-utils \
     && ai_cache_apt_save "$apt_before" \
-    && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/*
+    && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* \
+    && bash --version | head -n 1
 
 # Install latest Node.js (node, npm, npx, corepack), caching the tarball in ~/.cache/ai
 RUN . {AI_BUILD_CACHE_HELPER_PATH} \

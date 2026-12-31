@@ -449,6 +449,45 @@ impl AgyStreamParser {
                     on_event(AgentStreamLine::Activity(&msg));
                 }
             }
+            "tool_execution_end" => {
+                let is_err = map
+                    .get("isError")
+                    .or_else(|| map.get("is_error"))
+                    .and_then(serde_json::Value::as_bool)
+                    .unwrap_or(false);
+                if is_err {
+                    let tool_name = map
+                        .get("toolName")
+                        .or_else(|| map.get("tool_name"))
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("tool");
+                    let err_detail = map
+                        .get("result")
+                        .and_then(|r| {
+                            r.as_str().map(str::to_string).or_else(|| {
+                                r.get("content")
+                                    .and_then(serde_json::Value::as_array)
+                                    .and_then(|items| {
+                                        items.iter().find_map(|item| {
+                                            item.get("text")
+                                                .and_then(serde_json::Value::as_str)
+                                                .map(str::trim)
+                                                .filter(|s| !s.is_empty())
+                                                .map(str::to_string)
+                                        })
+                                    })
+                            })
+                        })
+                        .and_then(|s| s.lines().next().map(|l| l.trim().to_string()))
+                        .filter(|s| !s.is_empty());
+                    let msg = match err_detail {
+                        Some(detail) => format!("[tool error] {tool_name}: {detail}"),
+                        None => format!("[tool error] {tool_name} failed"),
+                    };
+                    on_event(AgentStreamLine::Activity(&msg));
+                }
+            }
             "message_update" => {
                 if let Some(ame) = map
                     .get("assistantMessageEvent")
