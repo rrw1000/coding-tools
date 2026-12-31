@@ -3053,11 +3053,13 @@ commands:
     assert!(script.contains("9931:/run/isolate-ports/9931.sock"));
     assert_eq!(&inv.args[sh_idx + 3..], ["isolate-init", "/bin/bash"]);
 
-    // Verify the generated Dockerfile explicitly installs bash and sets SHELL=/bin/bash.
+    // Verify the generated Dockerfile explicitly installs bash (SHELL=/bin/bash) and ripgrep (rg).
     let df = generate_dockerfile("ubuntu:26.04");
     assert!(df.contains("SHELL=/bin/bash"));
     assert!(df.contains("        bash \\\n"));
     assert!(df.contains("bash --version"));
+    assert!(df.contains("        ripgrep \\\n"));
+    assert!(df.contains("rg --version"));
 
     // Port collision between host_port_tunnels and mcp_tunnels is rejected cleanly.
     let collide_overrides = InvocationOverrides {

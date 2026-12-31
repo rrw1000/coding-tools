@@ -2276,12 +2276,14 @@ RUN . {AI_BUILD_CACHE_HELPER_PATH} \
         nftables \
         openjdk-17-jdk-headless \
         pkg-config \
+        ripgrep \
         unzip \
         xvfb \
         xz-utils \
     && ai_cache_apt_save "$apt_before" \
     && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* \
-    && bash --version | head -n 1
+    && bash --version | head -n 1 \
+    && rg --version | head -n 1
 
 # Install latest Node.js (node, npm, npx, corepack), caching the tarball in ~/.cache/ai
 RUN . {AI_BUILD_CACHE_HELPER_PATH} \
