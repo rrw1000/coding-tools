@@ -499,10 +499,12 @@
         metadata.head_sha,
         metadata.head_refs,
         metadata.head_tags,
-        "Target commit"
+        metadata.target_kind === "working_tree" ? "Working tree" : "Target commit"
       )
     );
-    els.commitSubject.textContent = `${metadata.head_commit.subject} — ${metadata.head_commit.author_name}`;
+    els.commitSubject.textContent = metadata.head_commit.author_name
+      ? `${metadata.head_commit.subject} — ${metadata.head_commit.author_name}`
+      : metadata.head_commit.subject;
     els.statFiles.textContent = `${stats.files_changed} file${stats.files_changed === 1 ? "" : "s"}`;
     els.statAdditions.textContent = `+${stats.additions}`;
     els.statDeletions.textContent = `-${stats.deletions}`;

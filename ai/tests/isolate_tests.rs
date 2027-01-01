@@ -3,11 +3,13 @@ use ai::isolate::build_cache::{
     AI_BUILD_CACHE_TOKEN_ARG, AI_BUILD_CACHE_URL_ARG,
 };
 use ai::isolate::config::{
-    default_cache_dir, default_config_path, ensure_default_config, expand_env_template,
-    expand_tilde, load_config, resolve_host_binary, ubuntu_image, BackendKind, Config,
-    ConfigTarget, DockerConfig, DEFAULT_AGY_STANZA_YAML, DEFAULT_CONFIG_YAML,
-    DEFAULT_DOCKER_SHM_SIZE, DEFAULT_FORWARD_HOST_PORTS, DEFAULT_ISOLATE_IMAGE,
-    DEFAULT_PI_STANZA_YAML, DEFAULT_SHELL_STANZA_YAML,
+    apply_project_config_in_dir, default_cache_dir, default_config_path, ensure_default_config,
+    expand_env_template, expand_tilde, format_config_guidance, format_mount_instructions,
+    format_port_forward_stanza, load_config, merge_project_config_from_str, resolve_host_binary,
+    ubuntu_image, BackendKind, Config, ConfigTarget, DockerConfig, DEFAULT_AGY_STANZA_YAML,
+    DEFAULT_CONFIG_YAML, DEFAULT_DOCKER_SHM_SIZE, DEFAULT_FORWARD_HOST_PORTS,
+    DEFAULT_ISOLATE_IMAGE, DEFAULT_PI_STANZA_YAML, DEFAULT_SHELL_STANZA_YAML,
+    PROJECT_CONFIG_FILENAME,
 };
 use ai::isolate::image::{
     generate_dockerfile, plan_image_build, ANDROID_AVD_TEMPLATE_DIR, ANDROID_DEFAULT_API_LEVEL,
@@ -3053,11 +3055,17 @@ commands:
     assert!(script.contains("9931:/run/isolate-ports/9931.sock"));
     assert_eq!(&inv.args[sh_idx + 3..], ["isolate-init", "/bin/bash"]);
 
-    // Verify the generated Dockerfile explicitly installs bash (SHELL=/bin/bash) and ripgrep (rg).
+    // Verify the generated Dockerfile explicitly installs bash (SHELL=/bin/bash), make, openssh-client, python3, and ripgrep (rg).
     let df = generate_dockerfile("ubuntu:26.04");
     assert!(df.contains("SHELL=/bin/bash"));
     assert!(df.contains("        bash \\\n"));
     assert!(df.contains("bash --version"));
+    assert!(df.contains("        make \\\n"));
+    assert!(df.contains("make --version"));
+    assert!(df.contains("        openssh-client \\\n"));
+    assert!(df.contains("ssh -V"));
+    assert!(df.contains("        python3 \\\n"));
+    assert!(df.contains("python3 --version"));
     assert!(df.contains("        ripgrep \\\n"));
     assert!(df.contains("rg --version"));
 
@@ -3478,4 +3486,274 @@ req.end();
     stop.store(true, Ordering::SeqCst);
     let _ = TcpStream::connect(("127.0.0.1", test_port));
     let _ = srv_handle.join();
+}
+
+#[test]
+fn coding_tools_yaml_merges_over_isolate_config_and_validates_errors() {
+    let base: Config = serde_yaml::from_str(DEFAULT_CONFIG_YAML).unwrap();
+    let base_pi_mounts = base.commands["pi"].mounts.len();
+    let base_pi_bin = base.commands["pi"].bin.clone();
+
+    // Empty / comment-only coding_tools.yaml is a no-op overlay.
+    let noop = merge_project_config_from_str(
+        &base,
+        "# just a comment\n",
+        Path::new("/proj/coding_tools.yaml"),
+    )
+    .unwrap();
+    assert_eq!(noop.docker, base.docker);
+    assert_eq!(noop.commands["pi"].mounts, base.commands["pi"].mounts);
+    assert_eq!(
+        noop.project_override_path.as_deref(),
+        Some(Path::new("/proj/coding_tools.yaml"))
+    );
+
+    // Partial override preserves base command fields, appends mounts (replacing same target),
+    // merges env, deduplicates passthrough_env, and cumulatively merges list fields while
+    // overriding scalars.
+    let mut base_with_lists = base.clone();
+    base_with_lists.pi.permissions.deny_commands = vec!["sudo *".to_string()];
+    base_with_lists.docker.dns = vec!["1.1.1.1".to_string(), "8.8.8.8".to_string()];
+    base_with_lists.commands.get_mut("pi").unwrap().env.insert("GLOBAL_KEY".to_string(), "g".to_string());
+    base_with_lists.commands.get_mut("pi").unwrap().env.insert("MY_FLAG".to_string(), "0".to_string());
+
+    let raw = r#"
+docker:
+  shm_size: 1g
+  forward_host_ports:
+    - 8080
+  dns:
+    - 9.9.9.9
+    - 1.1.1.1
+  extra_args:
+    - --cpus=2
+pi:
+  permissions:
+    default_project_trust: ask
+    deny_commands:
+      - "rm -rf /*"
+      - "sudo *"
+commands:
+  pi:
+    mounts:
+      - source: /host/shared
+        target: /mnt/shared
+        readonly: true
+      - source: /custom/ca.crt
+        target: /etc/ssl/certs/ca-certificates.crt
+        readonly: true
+    env:
+      MY_FLAG: "1"
+    passthrough_env:
+      - TERM
+      - CUSTOM_PROJECT_TOKEN
+    args:
+      - --verbose
+"#;
+    let merged = merge_project_config_from_str(
+        &base_with_lists,
+        raw,
+        Path::new("/proj/coding_tools.yaml"),
+    )
+    .unwrap();
+    // Scalar overrides:
+    assert_eq!(merged.docker.shm_size.as_deref(), Some("1g"));
+    assert_eq!(
+        merged.pi.permissions.default_project_trust,
+        ai::isolate::config::PiProjectTrust::Ask
+    );
+    // Cumulative lists (with deduplication):
+    assert_eq!(merged.docker.forward_host_ports, vec![9931, 8080]);
+    assert_eq!(merged.docker.dns, vec!["1.1.1.1", "8.8.8.8", "9.9.9.9"]);
+    assert_eq!(merged.docker.extra_args, vec!["--cpus=2"]);
+    assert_eq!(
+        merged.pi.permissions.deny_commands,
+        vec!["sudo *", "rm -rf /*"]
+    );
+    assert_eq!(merged.commands["pi"].bin, base_pi_bin);
+    assert_eq!(merged.commands["pi"].mounts.len(), base_pi_mounts + 1);
+    assert!(merged.commands["pi"]
+        .mounts
+        .iter()
+        .any(|m| m.source == "/host/shared" && m.target.as_deref() == Some("/mnt/shared") && m.readonly));
+    assert_eq!(
+        merged.commands["pi"]
+            .mounts
+            .iter()
+            .find(|m| m.target.as_deref() == Some("/etc/ssl/certs/ca-certificates.crt"))
+            .unwrap()
+            .source,
+        "/custom/ca.crt"
+    );
+    // Cumulative env map (project overrides matching keys, preserves global keys):
+    assert_eq!(
+        merged.commands["pi"].env.get("GLOBAL_KEY").map(String::as_str),
+        Some("g")
+    );
+    assert_eq!(merged.commands["pi"].env.get("MY_FLAG").map(String::as_str), Some("1"));
+    assert_eq!(
+        merged.commands["pi"]
+            .passthrough_env
+            .iter()
+            .filter(|v| v.as_str() == "TERM")
+            .count(),
+        1
+    );
+    assert!(merged.commands["pi"]
+        .passthrough_env
+        .contains(&"CUSTOM_PROJECT_TOKEN".to_string()));
+    assert_eq!(merged.commands["pi"].args, vec!["--verbose"]);
+
+    // New command without `bin` fails with an error mentioning coding_tools.yaml.
+    let err = merge_project_config_from_str(
+        &base,
+        "commands:\n  custom:\n    args: [\"--help\"]\n",
+        Path::new("/proj/coding_tools.yaml"),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("coding_tools.yaml"));
+
+    // apply_project_config_in_dir is a no-op when coding_tools.yaml is absent.
+    let tmp = TempDir::new("coding-tools-absent");
+    let unchanged = apply_project_config_in_dir(base.clone(), tmp.path()).unwrap();
+    assert_eq!(unchanged.project_override_path, None);
+    assert_eq!(unchanged.docker, base.docker);
+}
+
+#[test]
+fn cli_config_format_mount_and_port_subcommands() {
+    let bin = env!("CARGO_BIN_EXE_ai");
+
+    let format_out = Command::new(bin).args(["config", "format"]).output().unwrap();
+    assert!(format_out.status.success());
+    let format_stdout = String::from_utf8_lossy(&format_out.stdout);
+    assert_eq!(format_stdout, format_config_guidance());
+    assert!(format_stdout.contains(PROJECT_CONFIG_FILENAME));
+    assert!(format_stdout.contains("forward_host_ports"));
+    assert!(format_stdout.contains("mounts"));
+
+    let mount_out = Command::new(bin)
+        .args(["config", "mount", "/host/my data", "/mnt/data"])
+        .output()
+        .unwrap();
+    assert!(mount_out.status.success());
+    let mount_stdout = String::from_utf8_lossy(&mount_out.stdout);
+    assert_eq!(
+        mount_stdout,
+        format_mount_instructions("/host/my data", "/mnt/data")
+    );
+    assert!(mount_stdout.contains("source: /host/my data"));
+    assert!(mount_stdout.contains("target: /mnt/data"));
+    assert!(mount_stdout.contains(PROJECT_CONFIG_FILENAME));
+
+    let port_out = Command::new(bin)
+        .args(["config", "port", "8080"])
+        .output()
+        .unwrap();
+    assert!(port_out.status.success());
+    let port_stdout = String::from_utf8_lossy(&port_out.stdout);
+    assert_eq!(port_stdout, format_port_forward_stanza(8080).unwrap());
+    assert!(port_stdout.contains("- 9931"));
+    assert!(port_stdout.contains("- 8080"));
+    assert!(port_stdout.contains(PROJECT_CONFIG_FILENAME));
+
+    let port_9931 = format_port_forward_stanza(9931).unwrap();
+    assert_eq!(port_9931.matches("\n    - 9931\n").count(), 1);
+    assert!(format_port_forward_stanza(0).is_err());
+
+    let port_zero_out = Command::new(bin).args(["config", "port", "0"]).output().unwrap();
+    assert!(!port_zero_out.status.success());
+}
+
+#[test]
+fn cli_isolate_and_swarm_read_project_coding_tools_yaml() {
+    let tmp = TempDir::new("cli-coding-tools-yaml");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let shared_dir = tmp.path().join("shared-data");
+    let agy_bin = home.join(".local/bin/agy");
+    fs::create_dir_all(agy_bin.parent().unwrap()).unwrap();
+    fs::write(&agy_bin, "#!/bin/sh\nexit 0\n").unwrap();
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&shared_dir).unwrap();
+
+    // Initialize a minimal git repo for `ai swarm --dry-run`.
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@example.com"]);
+    git(&["config", "user.name", "Test"]);
+    fs::write(repo.join("README.md"), "hello\n").unwrap();
+    git(&["add", "README.md"]);
+    git(&["commit", "-m", "init"]);
+
+    fs::write(
+        repo.join("swarm.yaml"),
+        "cwd: .\ncommdir: ../comms\nname: coder\nprompt: do work\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join(PROJECT_CONFIG_FILENAME),
+        format!(
+            "docker:\n  forward_host_ports:\n    - 9931\n    - 8123\ncommands:\n  bash:\n    mounts:\n      - source: {}\n        target: /mnt/shared\n        readonly: true\n  agy:\n    mounts:\n      - source: {}\n        target: /mnt/shared\n        readonly: true\n",
+            shared_dir.display(),
+            shared_dir.display()
+        ),
+    )
+    .unwrap();
+
+    let cfg_path = default_config_path(&home);
+    ensure_default_config(&cfg_path).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_ai");
+    let iso_out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["isolate", "--dry-run", repo.to_str().unwrap(), "bash"])
+        .output()
+        .unwrap();
+    assert!(
+        iso_out.status.success(),
+        "ai isolate --dry-run failed: {}",
+        String::from_utf8_lossy(&iso_out.stderr)
+    );
+    let iso_stdout = String::from_utf8_lossy(&iso_out.stdout);
+    assert!(
+        iso_stdout.contains(&format!("{}:/mnt/shared:ro", shared_dir.display())),
+        "expected coding_tools.yaml mount in isolate output:\n{iso_stdout}"
+    );
+    assert!(
+        iso_stdout.contains("8123:/run/isolate-ports/8123.sock"),
+        "expected coding_tools.yaml forwarded port 8123 in isolate output:\n{iso_stdout}"
+    );
+
+    let swarm_out = Command::new(bin)
+        .env("HOME", &home)
+        .args(["swarm", "--dry-run", repo.to_str().unwrap(), "feat"])
+        .output()
+        .unwrap();
+    assert!(
+        swarm_out.status.success(),
+        "ai swarm --dry-run failed: {}",
+        String::from_utf8_lossy(&swarm_out.stderr)
+    );
+    let swarm_stdout = String::from_utf8_lossy(&swarm_out.stdout);
+    assert!(
+        swarm_stdout.contains(&format!("{}:/mnt/shared:ro", shared_dir.display())),
+        "expected coding_tools.yaml mount in swarm output:\n{swarm_stdout}"
+    );
+    assert!(
+        swarm_stdout.contains("8123:/run/isolate-ports/8123.sock"),
+        "expected coding_tools.yaml forwarded port 8123 in swarm output:\n{swarm_stdout}"
+    );
 }

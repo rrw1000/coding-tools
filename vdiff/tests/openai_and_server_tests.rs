@@ -1086,3 +1086,62 @@ async fn falls_back_to_local_llama_server_with_default_model_when_no_api_key() {
     assert_eq!(with_custom_url.base_url, "http://127.0.0.1:11434/v1");
     assert_eq!(with_custom_url.model, DEFAULT_OPENAI_MODEL);
 }
+
+#[tokio::test]
+async fn http_api_diff_serves_now_working_tree_metadata_and_files() {
+    let repo = create_test_repo();
+    let p = repo.path();
+
+    // Uncommitted tracked edit + untracked file
+    fs::write(p.join("README.md"), "# Calc Crate\n\nWork in progress.\n").unwrap();
+    fs::write(p.join("src/wip.rs"), "pub fn wip() -> bool { true }\n").unwrap();
+
+    let diff = load_diff(p, "NOW", None).expect("load_diff NOW");
+    let sources = vdiff::git::load_head_sources(p, &diff.metadata.head_sha, &diff.files, 64 * 1024);
+    let deps = vdiff::deps::analyze_dependencies_with_sources(&diff.files, Some(&sources));
+
+    let openai = OpenAiClient::new(OpenAiConfig {
+        api_key: None,
+        base_url: "https://api.openai.com/v1".to_string(),
+        model: "gpt-4o-mini".to_string(),
+    })
+    .unwrap();
+    let agent_cfg = AgentConfig {
+        kind: None,
+        bin_override: None,
+        model: None,
+        base_url: None,
+        api_key: None,
+        timeout_secs: 30,
+    };
+
+    let state = AppState::new(diff, deps, p.to_path_buf(), openai, agent_cfg);
+    let router = build_router(state);
+
+    let resp = router
+        .oneshot(
+            Request::builder()
+                .uri("/api/diff")
+                .header(header::HOST, "127.0.0.1:8080")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json: Value = serde_json::from_slice(
+        &axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+
+    assert_eq!(json["metadata"]["target_input"], "NOW");
+    assert_eq!(json["metadata"]["target_kind"], "working_tree");
+    assert_eq!(json["metadata"]["base_ref_label"], "HEAD");
+    assert_eq!(json["metadata"]["head_sha"], "NOW");
+    assert_eq!(json["metadata"]["head_short_sha"], "NOW");
+    assert_eq!(json["metadata"]["base_refs"], json!(["main"]));
+    assert_eq!(json["metadata"]["head_refs"], json!([]));
+    assert_eq!(json["files"].as_array().unwrap().len(), 2);
+}

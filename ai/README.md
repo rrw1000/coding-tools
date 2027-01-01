@@ -22,7 +22,7 @@ ai rebuild
 ai rebuild --ubuntu 26.04
 ```
 
-- `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with `bash` (`SHELL=/bin/bash`), `ripgrep` (`rg`), up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains including ARM64 cross-compilation support (`aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and `aarch64-linux-gnu-gcc`/`g++` for Raspberry Pi binaries), the Pi coding agent (`@earendil-works/pi-coding-agent`, invoked as `pi`), captive Chromium + Playwright (`playwright`, `@playwright/test`, `chromium`/`google-chrome` wrapper, `/usr/local/bin/webcheck`, ImageMagick, `xvfb`, fonts, `jq`) for visual web-app verification, OpenJDK 17 + Android SDK (API 35 platform, `build-tools`, `adb`, headless Android `emulator`, pre-baked `isolate_pixel` AVD, and `/usr/local/bin/android-emu`) for observing and testing Android apps, the `/usr/local/sbin/isolate-net-init` firewall helper, and the inter-agent communication server (`/usr/local/sbin/isolate-comms-server`) + CLI (`/usr/local/bin/comms`) pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
+- `ai build` creates the `isolate` Docker image from `ubuntu:<VERSION>` (default: `26.04`) with `bash` (`SHELL=/bin/bash`), GNU `make`, `openssh-client` (`ssh`, `scp`, `sftp`, `ssh-keygen`, `ssh-agent`, etc.), `python3`, `ripgrep` (`rg`), up-to-date `node`/`npm`, `bun`/`bunx`, Rust (`rustc`, `cargo`, `rustfmt`, `clippy`) toolchains including ARM64 cross-compilation support (`aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, and `aarch64-linux-gnu-gcc`/`g++` for Raspberry Pi binaries), the Pi coding agent (`@earendil-works/pi-coding-agent`, invoked as `pi`), captive Chromium + Playwright (`playwright`, `@playwright/test`, `chromium`/`google-chrome` wrapper, `/usr/local/bin/webcheck`, ImageMagick, `xvfb`, fonts, `jq`) for visual web-app verification, OpenJDK 17 + Android SDK (API 35 platform, `build-tools`, `adb`, headless Android `emulator`, pre-baked `isolate_pixel` AVD, and `/usr/local/bin/android-emu`) for observing and testing Android apps, the `/usr/local/sbin/isolate-net-init` firewall helper, and the inter-agent communication server (`/usr/local/sbin/isolate-comms-server`) + CLI (`/usr/local/bin/comms`) pre-installed. If the `isolate` image already exists, `ai build` skips rebuilding and advises running `ai rebuild`.
 - `ai rebuild` forcibly rebuilds the `isolate` image from scratch (`docker build --no-cache --pull ... -t isolate -`), pulling the latest Ubuntu base image and rebuilding every layer cleanly.
 - Both `ai build` and `ai rebuild` cache downloaded artifacts on the host in `~/.cache/ai` (Android SDK & command-line tools, Playwright Chromium browser, Rust + ARM64 toolchain, Node.js tarball, Bun, APT `.deb` archives, and npm cache) via an ephemeral localhost build-cache HTTP server (`127.0.0.1`, token-authenticated, using `docker build --network=host`), so subsequent rebuilds reuse cached downloads instead of re-downloading gigabytes from the internet. Remove `~/.cache/ai` (or a subdirectory such as `~/.cache/ai/android`) at any time to force fresh downloads.
 - If `ai isolate`, `ai agent`, `ai swarm`, or `ai review` is run with the Docker backend before the `isolate` image exists (or if an older `isolate` image lacks local-network isolation or the communication server), it exits with an error advising you to run `ai build` or `ai rebuild`. If a configured non-`isolate` image lacks `/usr/local/sbin/isolate-net-init` (for example, from an older `~/.config/ai/isolate.yaml`), it exits with an error suggesting you delete the old config file and try again (without deleting it automatically).
@@ -33,14 +33,18 @@ ai rebuild --ubuntu 26.04
 
 Configuration lives at `~/.config/ai/isolate.yaml` (override with `-c` / `--config`).
 On first start, if `~/.config/ai/isolate.yaml` does not already exist, `ai isolate` writes the default configuration shown below.
+When running `ai isolate <dir>` or `ai swarm <dir> <branch>`, if `<dir>/coding_tools.yaml` exists, it is also read and merged on top of `isolate.yaml` using the exact same directives.
 
-Use `ai config` to locate your config file or print the default `commands:` stanza for a tool (`shell`, `agy`, or `pi`) to paste into your config file:
+Use `ai config` to inspect the config file location, format guidance, default tool stanzas, mount instructions, and port-forwarding stanzas:
 
 ```bash
 ai config file
+ai config format
 ai config show shell
 ai config show agy
 ai config show pi
+ai config mount /host/dir /container/dir
+ai config port 8080
 ```
 
 Example / default configuration:
