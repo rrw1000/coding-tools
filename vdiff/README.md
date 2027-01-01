@@ -20,6 +20,9 @@ The resulting binary (`target/release/vdiff`) embeds all frontend assets (`index
 ## Usage
 
 ```bash
+# Diff current uncommitted working-tree changes against HEAD
+vdiff NOW
+
 # Diff a single commit (against its parent, or empty tree for root commits)
 vdiff HEAD
 vdiff a1b2c3d
@@ -48,7 +51,7 @@ OPENAI_BASE_URL=http://127.0.0.1:8080/v1 OPENAI_MODEL=qwen2.5-coder vdiff HEAD
 
 | Flag | Env Var | Default | Description |
 |------|---------|---------|-------------|
-| `<TARGET>` | — | *(required)* | Commit SHA, branch, tag, `HEAD`, `A..B`, or `A...B` |
+| `<TARGET>` | — | *(required)* | Commit SHA, branch, tag, `HEAD`, `NOW` (uncommitted changes vs `HEAD`), `A..B`, or `A...B` |
 | `--base <REF>` | — | — | Explicit base ref to diff against |
 | `--repo <PATH>` | — | `.` | Path inside the target git repository |
 | `--host <HOST>` | — | `127.0.0.1` | HTTP bind host |

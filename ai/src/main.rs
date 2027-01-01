@@ -21,8 +21,9 @@ use ai::comms::{
 };
 use ai::console::{should_use_color, ConsoleLogger, LogSource};
 use ai::isolate::config::{
-    default_config_path, ensure_default_config, load_config, BackendKind, Config, ConfigTarget,
-    ToolName, WorkdirAccess,
+    apply_project_config_in_dir, default_config_path, ensure_default_config,
+    format_config_guidance, format_mount_instructions, format_port_forward_stanza, load_config,
+    BackendKind, Config, ConfigTarget, ToolName, WorkdirAccess,
 };
 use ai::isolate::credentials::stage_agy_host_credentials;
 use ai::isolate::image::{
@@ -109,6 +110,15 @@ pub enum ConfigCommands {
 
     /// Print the path to the isolate configuration file
     File,
+
+    /// Print format guidance for `isolate.yaml` and per-directory `coding_tools.yaml`
+    Format,
+
+    /// Print instructions and a YAML stanza for mounting a host directory inside the container(s)
+    Mount(ConfigMountArgs),
+
+    /// Print a YAML stanza for forwarding a TCP port from the container to the host
+    Port(ConfigPortArgs),
 }
 
 #[derive(Debug, Args)]
@@ -116,6 +126,24 @@ pub struct ConfigShowArgs {
     /// Tool stanza to display (shell, agy, or pi)
     #[arg(value_enum, value_name = "TGT")]
     pub target: ConfigTarget,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigMountArgs {
+    /// Host directory to mount
+    #[arg(value_name = "HOST_DIR")]
+    pub host_dir: String,
+
+    /// Target directory path inside the container
+    #[arg(value_name = "CONTAINER_DIR")]
+    pub container_dir: String,
+}
+
+#[derive(Debug, Args)]
+pub struct ConfigPortArgs {
+    /// TCP port number (1-65535) to forward from container localhost to host localhost
+    #[arg(value_name = "PORT")]
+    pub port: u16,
 }
 
 #[derive(Debug, Args)]
@@ -471,6 +499,7 @@ fn run_isolate(args: IsolateArgs) -> Result<()> {
     };
 
     let ctx = ctx.with_workdir(&dir)?;
+    let config = apply_project_config_in_dir(config, &ctx.cwd)?;
     let tool = ToolName::from_command(cmd_name);
     let staged_creds = if tool == ToolName::Agy && !args.dry_run {
         Some(stage_agy_host_credentials(&ctx)?)
@@ -1443,6 +1472,7 @@ fn run_swarm(args: SwarmArgs) -> Result<()> {
     })?;
     let project = load_project_from_str(&raw_project_yaml, &project_path, &host_ctx.home)?;
     let (config, config_path) = load_or_init_config(args.config.as_deref(), &host_ctx.home)?;
+    let config = apply_project_config_in_dir(config, &args.dir)?;
     let usage_tracker = TokenUsageTracker::new();
 
     if args.dry_run {
@@ -2445,6 +2475,21 @@ fn run_config(args: ConfigArgs) -> Result<()> {
             println!("{}", default_config_path(&home).display());
             Ok(())
         }
+        ConfigCommands::Format => {
+            print!("{}", format_config_guidance());
+            Ok(())
+        }
+        ConfigCommands::Mount(mount_args) => {
+            print!(
+                "{}",
+                format_mount_instructions(&mount_args.host_dir, &mount_args.container_dir)
+            );
+            Ok(())
+        }
+        ConfigCommands::Port(port_args) => {
+            print!("{}", format_port_forward_stanza(port_args.port)?);
+            Ok(())
+        }
     }
 }
 
@@ -2888,6 +2933,36 @@ mod tests {
         else {
             panic!("expected config file subcommand");
         };
+
+        let cli = Cli::try_parse_from(["ai", "config", "format"]).unwrap();
+        let Commands::Config(ConfigArgs {
+            command: ConfigCommands::Format,
+        }) = cli.command
+        else {
+            panic!("expected config format subcommand");
+        };
+
+        let cli = Cli::try_parse_from(["ai", "config", "mount", "/host/data", "/mnt/data"]).unwrap();
+        let Commands::Config(ConfigArgs {
+            command: ConfigCommands::Mount(mount),
+        }) = cli.command
+        else {
+            panic!("expected config mount subcommand");
+        };
+        assert_eq!(mount.host_dir, "/host/data");
+        assert_eq!(mount.container_dir, "/mnt/data");
+        assert!(Cli::try_parse_from(["ai", "config", "mount", "/host/data"]).is_err());
+
+        let cli = Cli::try_parse_from(["ai", "config", "port", "8080"]).unwrap();
+        let Commands::Config(ConfigArgs {
+            command: ConfigCommands::Port(port),
+        }) = cli.command
+        else {
+            panic!("expected config port subcommand");
+        };
+        assert_eq!(port.port, 8080);
+        assert!(Cli::try_parse_from(["ai", "config", "port"]).is_err());
+        assert!(Cli::try_parse_from(["ai", "config", "port", "notaport"]).is_err());
     }
 
     #[test]

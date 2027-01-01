@@ -2,9 +2,10 @@ use crate::diff::{parse_unified_diff, DiffStats, FileDiff};
 use crate::tree::{build_directory_tree, TreeNode};
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 /// Maximum bytes read from `git diff` stdout (32 MiB) to avoid OOM on huge diffs.
@@ -17,6 +18,9 @@ const MAX_GIT_STDERR_BYTES: usize = 256 * 1024;
 /// Git's canonical empty tree object hash, used as the diff base for root commits.
 pub const EMPTY_TREE_SHA: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
 
+/// Special target token representing uncommitted working-tree changes against HEAD (or `--base`).
+pub const WORKING_TREE_TARGET: &str = "NOW";
+
 /// Classification of how the user-supplied target ref was resolved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -25,6 +29,7 @@ pub enum TargetKind {
     Branch,
     Range,
     ExplicitBase,
+    WorkingTree,
 }
 
 /// Summary information for an individual commit in the diff range.
@@ -144,47 +149,123 @@ pub fn load_diff(repo_path: &Path, target: &str, explicit_base: Option<&str>) ->
 
     let resolved = resolve_target_range(&repo_root, target.trim(), explicit_base.map(str::trim))?;
 
-    let head_commit = read_commit_info(&repo_root, &resolved.head_sha)?;
-    let commits = if resolved.is_root_commit {
-        vec![head_commit.clone()]
-    } else {
-        read_commit_range(&repo_root, &resolved.base_sha, &resolved.head_sha)?
-    };
-    let (base_refs, base_tags) = if resolved.is_root_commit {
-        (Vec::new(), Vec::new())
-    } else {
-        read_commit_refs_and_tags(&repo_root, &resolved.base_sha)
-    };
-    let (head_refs, head_tags) = if !resolved.is_root_commit && resolved.base_sha == resolved.head_sha {
-        (base_refs.clone(), base_tags.clone())
-    } else {
-        read_commit_refs_and_tags(&repo_root, &resolved.head_sha)
-    };
+    let (head_commit, commits, base_refs, base_tags, head_refs, head_tags, raw_diff) =
+        if resolved.is_working_tree {
+            let subject = if resolved.is_root_commit {
+                "Uncommitted changes (unborn HEAD)".to_string()
+            } else {
+                format!("Uncommitted changes against {}", resolved.base_label)
+            };
+            let head_commit = CommitInfo {
+                sha: WORKING_TREE_TARGET.to_string(),
+                short_sha: WORKING_TREE_TARGET.to_string(),
+                subject,
+                body: String::new(),
+                author_name: String::new(),
+                author_email: String::new(),
+                timestamp: String::new(),
+            };
+            let commits = if resolved.is_root_commit || explicit_base.is_none() {
+                Vec::new()
+            } else if let Ok(current_head_sha) = rev_parse_commit(&repo_root, "HEAD") {
+                read_commit_range(&repo_root, &resolved.base_sha, &current_head_sha)?
+            } else {
+                Vec::new()
+            };
+            let (base_refs, base_tags) = if resolved.is_root_commit {
+                (Vec::new(), Vec::new())
+            } else {
+                read_commit_refs_and_tags(&repo_root, &resolved.base_sha)
+            };
+            let mut raw_diff = run_git_bounded(
+                &repo_root,
+                &[
+                    "-c",
+                    "diff.noprefix=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "diff",
+                    "--unified=3",
+                    "--find-renames",
+                    "--find-copies",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--end-of-options",
+                    &resolved.base_sha,
+                    "--",
+                ],
+                MAX_GIT_DIFF_BYTES,
+            )
+            .context("failed to generate git diff for working tree")?;
 
-    let raw_diff = run_git_bounded(
-        &repo_root,
-        &[
-            "-c",
-            "diff.noprefix=false",
-            "-c",
-            "diff.mnemonicPrefix=false",
-            "diff",
-            "--unified=3",
-            "--find-renames",
-            "--find-copies",
-            "--no-color",
-            "--no-ext-diff",
-            "--no-textconv",
-            "--src-prefix=a/",
-            "--dst-prefix=b/",
-            "--end-of-options",
-            &resolved.base_sha,
-            &resolved.head_sha,
-            "--",
-        ],
-        MAX_GIT_DIFF_BYTES,
-    )
-    .context("failed to generate git diff")?;
+            append_untracked_files_diff(&repo_root, &mut raw_diff)?;
+
+            (
+                head_commit,
+                commits,
+                base_refs,
+                base_tags,
+                Vec::new(),
+                Vec::new(),
+                raw_diff,
+            )
+        } else {
+            let head_commit = read_commit_info(&repo_root, &resolved.head_sha)?;
+            let commits = if resolved.is_root_commit {
+                vec![head_commit.clone()]
+            } else {
+                read_commit_range(&repo_root, &resolved.base_sha, &resolved.head_sha)?
+            };
+            let (base_refs, base_tags) = if resolved.is_root_commit {
+                (Vec::new(), Vec::new())
+            } else {
+                read_commit_refs_and_tags(&repo_root, &resolved.base_sha)
+            };
+            let (head_refs, head_tags) =
+                if !resolved.is_root_commit && resolved.base_sha == resolved.head_sha {
+                    (base_refs.clone(), base_tags.clone())
+                } else {
+                    read_commit_refs_and_tags(&repo_root, &resolved.head_sha)
+                };
+
+            let raw_diff = run_git_bounded(
+                &repo_root,
+                &[
+                    "-c",
+                    "diff.noprefix=false",
+                    "-c",
+                    "diff.mnemonicPrefix=false",
+                    "diff",
+                    "--unified=3",
+                    "--find-renames",
+                    "--find-copies",
+                    "--no-color",
+                    "--no-ext-diff",
+                    "--no-textconv",
+                    "--src-prefix=a/",
+                    "--dst-prefix=b/",
+                    "--end-of-options",
+                    &resolved.base_sha,
+                    &resolved.head_sha,
+                    "--",
+                ],
+                MAX_GIT_DIFF_BYTES,
+            )
+            .context("failed to generate git diff")?;
+
+            (
+                head_commit,
+                commits,
+                base_refs,
+                base_tags,
+                head_refs,
+                head_tags,
+                raw_diff,
+            )
+        };
 
     let files = parse_unified_diff(&raw_diff);
     let stats = DiffStats::from_files(&files);
@@ -201,7 +282,11 @@ pub fn load_diff(repo_path: &Path, target: &str, explicit_base: Option<&str>) ->
         base_sha: resolved.base_sha,
         base_tags,
         base_refs,
-        head_short_sha: short_sha(&resolved.head_sha),
+        head_short_sha: if resolved.is_working_tree {
+            WORKING_TREE_TARGET.to_string()
+        } else {
+            short_sha(&resolved.head_sha)
+        },
         head_sha: resolved.head_sha,
         head_tags,
         head_refs,
@@ -219,7 +304,8 @@ pub fn load_diff(repo_path: &Path, target: &str, explicit_base: Option<&str>) ->
     })
 }
 
-/// Best-effort loader for full source files at `head_sha` (used to enrich dependency analysis).
+/// Best-effort loader for full source files at `head_sha` (or the working tree when
+/// `head_sha == WORKING_TREE_TARGET`), used to enrich dependency analysis.
 /// Skips deleted/binary files and files exceeding `max_bytes_per_file`.
 pub fn load_head_sources(
     repo_root: &Path,
@@ -227,6 +313,10 @@ pub fn load_head_sources(
     files: &[FileDiff],
     max_bytes_per_file: usize,
 ) -> HashMap<String, String> {
+    if head_sha == WORKING_TREE_TARGET {
+        return load_working_tree_sources(repo_root, files, max_bytes_per_file);
+    }
+
     let mut sources = HashMap::new();
     for file in files {
         if file.is_binary || file.new_path.is_none() {
@@ -260,6 +350,144 @@ pub fn load_head_sources(
     sources
 }
 
+fn is_safe_repo_relative_path(rel_path: &str) -> bool {
+    if rel_path.is_empty() {
+        return false;
+    }
+    let path = Path::new(rel_path);
+    let mut has_component = false;
+    for comp in path.components() {
+        match comp {
+            Component::Normal(_) => has_component = true,
+            _ => return false,
+        }
+    }
+    has_component
+}
+
+fn load_working_tree_sources(
+    repo_root: &Path,
+    files: &[FileDiff],
+    max_bytes_per_file: usize,
+) -> HashMap<String, String> {
+    let mut sources = HashMap::new();
+    for file in files {
+        if file.is_binary || file.new_path.is_none() || !is_safe_repo_relative_path(&file.path) {
+            continue;
+        }
+        let full_path = repo_root.join(&file.path);
+        // Use symlink_metadata so symlinks (potentially pointing outside repo_root) and special
+        // files (FIFOs/devices) are skipped.
+        let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.len() > max_bytes_per_file as u64 {
+            continue;
+        }
+        let Ok(mut f) = File::open(&full_path) else {
+            continue;
+        };
+        let mut buf = Vec::new();
+        let limit = (max_bytes_per_file as u64).saturating_add(1);
+        if (&mut f).take(limit).read_to_end(&mut buf).is_err() || buf.len() > max_bytes_per_file {
+            continue;
+        }
+        if let Ok(text) = String::from_utf8(buf) {
+            sources.insert(file.path.clone(), text);
+        }
+    }
+    sources
+}
+
+fn append_untracked_files_diff(repo_root: &Path, raw_diff: &mut String) -> Result<()> {
+    let existing_files = parse_unified_diff(raw_diff);
+    let mut seen_paths: HashSet<String> = HashSet::new();
+    for f in &existing_files {
+        seen_paths.insert(f.path.clone());
+        if let Some(ref old) = f.old_path {
+            seen_paths.insert(old.clone());
+        }
+        if let Some(ref new) = f.new_path {
+            seen_paths.insert(new.clone());
+        }
+    }
+
+    let ls_bytes = run_git_bytes_bounded(
+        repo_root,
+        &["ls-files", "--others", "--exclude-standard", "-z"],
+        MAX_GIT_STDOUT_BYTES,
+    )
+    .context("failed to list untracked files")?;
+
+    for entry in ls_bytes.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let Ok(rel_path) = std::str::from_utf8(entry) else {
+            continue;
+        };
+        if rel_path.is_empty()
+            || rel_path.ends_with('/')
+            || seen_paths.contains(rel_path)
+            || !is_safe_repo_relative_path(rel_path)
+        {
+            continue;
+        }
+
+        let full_path = repo_root.join(rel_path);
+        let Ok(meta) = fs::symlink_metadata(&full_path) else {
+            continue;
+        };
+        let ft = meta.file_type();
+        if !(ft.is_file() || ft.is_symlink()) {
+            continue;
+        }
+
+        let remaining = MAX_GIT_DIFF_BYTES.saturating_sub(raw_diff.len());
+        if remaining == 0 {
+            bail!(
+                "git diff output exceeded maximum allowed size of {} bytes",
+                MAX_GIT_DIFF_BYTES
+            );
+        }
+
+        let diff_bytes = run_git_bytes_bounded_with_status(
+            repo_root,
+            &[
+                "-c",
+                "diff.noprefix=false",
+                "-c",
+                "diff.mnemonicPrefix=false",
+                "diff",
+                "--no-index",
+                "--unified=3",
+                "--no-color",
+                "--no-ext-diff",
+                "--no-textconv",
+                "--src-prefix=a/",
+                "--dst-prefix=b/",
+                "--",
+                "/dev/null",
+                rel_path,
+            ],
+            remaining,
+            true,
+        )
+        .with_context(|| format!("failed to diff untracked file '{rel_path}'"))?;
+
+        if !diff_bytes.is_empty() {
+            let chunk = String::from_utf8_lossy(&diff_bytes);
+            if !raw_diff.is_empty() && !raw_diff.ends_with('\n') {
+                raw_diff.push('\n');
+            }
+            raw_diff.push_str(&chunk);
+            seen_paths.insert(rel_path.to_string());
+        }
+    }
+
+    Ok(())
+}
+
 struct ResolvedRange {
     kind: TargetKind,
     base_sha: String,
@@ -267,6 +495,7 @@ struct ResolvedRange {
     base_label: String,
     head_label: String,
     is_root_commit: bool,
+    is_working_tree: bool,
 }
 
 fn resolve_repo_root(repo_path: &Path) -> Result<PathBuf> {
@@ -280,6 +509,11 @@ fn resolve_target_range(
     target: &str,
     explicit_base: Option<&str>,
 ) -> Result<ResolvedRange> {
+    // 0. Special target `NOW`: uncommitted changes in the working tree vs HEAD (or explicit --base)
+    if target == WORKING_TREE_TARGET {
+        return resolve_working_tree_range(repo_root, explicit_base);
+    }
+
     // 1. Explicit --base
     if let Some(base) = explicit_base {
         let base_sha = rev_parse_commit(repo_root, base)?;
@@ -291,6 +525,7 @@ fn resolve_target_range(
             base_label: base.to_string(),
             head_label: target.to_string(),
             is_root_commit: false,
+            is_working_tree: false,
         });
     }
 
@@ -311,6 +546,7 @@ fn resolve_target_range(
             base_label,
             head_label: right.to_string(),
             is_root_commit: false,
+            is_working_tree: false,
         });
     }
 
@@ -327,6 +563,7 @@ fn resolve_target_range(
             base_label: left.to_string(),
             head_label: right.to_string(),
             is_root_commit: false,
+            is_working_tree: false,
         });
     }
 
@@ -345,6 +582,7 @@ fn resolve_target_range(
                         base_label: format!("merge-base({default_name}, {target})"),
                         head_label: target.to_string(),
                         is_root_commit: false,
+                        is_working_tree: false,
                     });
                 }
             }
@@ -355,6 +593,52 @@ fn resolve_target_range(
 
     // 5. Commit SHA / tag / HEAD / revspec
     resolve_single_commit_diff(repo_root, &head_sha, target, TargetKind::Commit)
+}
+
+fn resolve_working_tree_range(
+    repo_root: &Path,
+    explicit_base: Option<&str>,
+) -> Result<ResolvedRange> {
+    if let Some(base) = explicit_base {
+        let base_sha = rev_parse_commit(repo_root, base)?;
+        return Ok(ResolvedRange {
+            kind: TargetKind::WorkingTree,
+            base_sha,
+            head_sha: WORKING_TREE_TARGET.to_string(),
+            base_label: base.to_string(),
+            head_label: WORKING_TREE_TARGET.to_string(),
+            is_root_commit: false,
+            is_working_tree: true,
+        });
+    }
+
+    match rev_parse_commit(repo_root, "HEAD") {
+        Ok(head_sha) => Ok(ResolvedRange {
+            kind: TargetKind::WorkingTree,
+            base_sha: head_sha,
+            head_sha: WORKING_TREE_TARGET.to_string(),
+            base_label: "HEAD".to_string(),
+            head_label: WORKING_TREE_TARGET.to_string(),
+            is_root_commit: false,
+            is_working_tree: true,
+        }),
+        Err(err) => {
+            // Handle an unborn HEAD (fresh repository with no commits yet) by diffing against the empty tree.
+            if run_git(repo_root, &["symbolic-ref", "--quiet", "HEAD"]).is_ok() {
+                Ok(ResolvedRange {
+                    kind: TargetKind::WorkingTree,
+                    base_sha: EMPTY_TREE_SHA.to_string(),
+                    head_sha: WORKING_TREE_TARGET.to_string(),
+                    base_label: "empty-tree (unborn HEAD)".to_string(),
+                    head_label: WORKING_TREE_TARGET.to_string(),
+                    is_root_commit: true,
+                    is_working_tree: true,
+                })
+            } else {
+                Err(err)
+            }
+        }
+    }
 }
 
 fn resolve_single_commit_diff(
@@ -372,6 +656,7 @@ fn resolve_single_commit_diff(
             base_label: format!("{head_label}^"),
             head_label: head_label.to_string(),
             is_root_commit: false,
+            is_working_tree: false,
         }),
         Err(_) => Ok(ResolvedRange {
             kind,
@@ -380,6 +665,7 @@ fn resolve_single_commit_diff(
             base_label: "empty-tree (root commit)".to_string(),
             head_label: head_label.to_string(),
             is_root_commit: true,
+            is_working_tree: false,
         }),
     }
 }
@@ -595,6 +881,15 @@ fn run_git_bytes_bounded(
     args: &[&str],
     max_stdout_bytes: usize,
 ) -> Result<Vec<u8>> {
+    run_git_bytes_bounded_with_status(repo_path, args, max_stdout_bytes, false)
+}
+
+fn run_git_bytes_bounded_with_status(
+    repo_path: &Path,
+    args: &[&str],
+    max_stdout_bytes: usize,
+    allow_exit_code_1: bool,
+) -> Result<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("--no-pager")
         .current_dir(repo_path)
@@ -668,7 +963,8 @@ fn run_git_bytes_bounded(
     let status = child
         .wait()
         .with_context(|| format!("failed waiting for git {:?}", args))?;
-    if !status.success() {
+    let status_ok = status.success() || (allow_exit_code_1 && status.code() == Some(1));
+    if !status_ok {
         let stderr = String::from_utf8_lossy(&stderr_bytes);
         bail!("git {} failed: {}", args.join(" "), stderr.trim());
     }

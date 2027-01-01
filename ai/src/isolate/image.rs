@@ -2273,9 +2273,12 @@ RUN . {AI_BUILD_CACHE_HELPER_PATH} \
         libxi6 \
         libxkbfile1 \
         libxtst6 \
+        make \
         nftables \
         openjdk-17-jdk-headless \
+        openssh-client \
         pkg-config \
+        python3 \
         ripgrep \
         unzip \
         xvfb \
@@ -2283,7 +2286,10 @@ RUN . {AI_BUILD_CACHE_HELPER_PATH} \
     && ai_cache_apt_save "$apt_before" \
     && rm -rf /var/cache/apt/archives/*.deb /var/lib/apt/lists/* \
     && bash --version | head -n 1 \
-    && rg --version | head -n 1
+    && make --version | head -n 1 \
+    && python3 --version \
+    && rg --version | head -n 1 \
+    && ssh -V 2>&1
 
 # Install latest Node.js (node, npm, npx, corepack), caching the tarball in ~/.cache/ai
 RUN . {AI_BUILD_CACHE_HELPER_PATH} \

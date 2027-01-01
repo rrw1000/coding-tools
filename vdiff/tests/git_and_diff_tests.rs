@@ -2,8 +2,12 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 use tempfile::TempDir;
+use vdiff::deps::analyze_dependencies_with_sources;
 use vdiff::diff::{parse_unified_diff, FileStatus, LineKind};
-use vdiff::git::{load_diff, validate_single_ref, validate_target_expr, TargetKind, EMPTY_TREE_SHA};
+use vdiff::git::{
+    load_diff, load_head_sources, validate_single_ref, validate_target_expr, TargetKind,
+    EMPTY_TREE_SHA, WORKING_TREE_TARGET,
+};
 use vdiff::tree::{build_directory_tree, format_tree_outline, TreeNode};
 
 fn git(repo: &Path, args: &[&str]) -> String {
@@ -470,4 +474,192 @@ fn loads_lightweight_and_annotated_tags_for_base_and_head_commits() {
         range_diff.metadata.head_refs,
         vec!["release/0.2".to_string(), "v0.2.0".to_string()]
     );
+}
+
+#[test]
+fn now_target_diffs_uncommitted_staged_unstaged_and_untracked_changes_against_head() {
+    let repo = init_test_repo();
+    let p = repo.path();
+
+    // Commit 1 (base)
+    fs::create_dir_all(p.join("src")).unwrap();
+    fs::write(p.join(".gitignore"), "*.ignored\n").unwrap();
+    fs::write(p.join("src/unstaged.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+    fs::write(p.join("src/staged.rs"), "pub fn b() -> i32 { 1 }\n").unwrap();
+    fs::write(p.join("src/both.rs"), "pub fn c() -> i32 { 1 }\n").unwrap();
+    fs::write(p.join("src/deleted_unstaged.rs"), "pub fn d() {}\n").unwrap();
+    fs::write(p.join("src/deleted_staged.rs"), "pub fn e() {}\n").unwrap();
+    fs::write(p.join("src/cached_removed.rs"), "pub fn f() {}\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "initial commit"]);
+    git(p, &["tag", "v1.0.0"]);
+    let head_sha = git(p, &["rev-parse", "HEAD"]);
+
+    // 1. Clean working tree -> empty diff, WorkingTree target kind
+    let clean = load_diff(p, WORKING_TREE_TARGET, None).expect("clean NOW diff");
+    assert_eq!(clean.metadata.target_kind, TargetKind::WorkingTree);
+    assert_eq!(clean.metadata.target_input, "NOW");
+    assert_eq!(clean.metadata.base_sha, head_sha);
+    assert_eq!(clean.metadata.base_ref_label, "HEAD");
+    assert_eq!(clean.metadata.head_sha, "NOW");
+    assert_eq!(clean.metadata.head_short_sha, "NOW");
+    assert_eq!(clean.metadata.head_ref_label, "NOW");
+    assert_eq!(
+        clean.metadata.base_refs,
+        vec!["main".to_string(), "v1.0.0".to_string()]
+    );
+    assert_eq!(clean.metadata.base_tags, vec!["v1.0.0".to_string()]);
+    assert!(clean.metadata.head_refs.is_empty());
+    assert!(clean.metadata.head_tags.is_empty());
+    assert!(clean.metadata.commits.is_empty());
+    assert!(clean.files.is_empty());
+
+    // 2. Make diverse uncommitted changes:
+    // - unstaged modification
+    fs::write(p.join("src/unstaged.rs"), "pub fn a() -> i32 { 2 }\n").unwrap();
+    // - staged modification
+    fs::write(p.join("src/staged.rs"), "pub fn b() -> i32 { 3 }\n").unwrap();
+    git(p, &["add", "src/staged.rs"]);
+    // - staged modification + further unstaged modification
+    fs::write(p.join("src/both.rs"), "pub fn c() -> i32 { 10 }\n").unwrap();
+    git(p, &["add", "src/both.rs"]);
+    fs::write(p.join("src/both.rs"), "pub fn c() -> i32 { 20 }\n").unwrap();
+    // - unstaged deletion
+    fs::remove_file(p.join("src/deleted_unstaged.rs")).unwrap();
+    // - staged deletion
+    git(p, &["rm", "src/deleted_staged.rs"]);
+    // - staged new file
+    fs::write(p.join("src/added_staged.rs"), "pub fn staged_new() {}\n").unwrap();
+    git(p, &["add", "src/added_staged.rs"]);
+    // - git rm --cached (deleted from index, still on disk -> must appear once as deleted, not duplicated)
+    git(p, &["rm", "--cached", "src/cached_removed.rs"]);
+    // - untracked non-ignored text file (coupled to unstaged.rs for dependency enrichment test)
+    fs::write(
+        p.join("src/untracked.rs"),
+        "use crate::unstaged::a;\npub fn call_a() -> i32 { a() }\n",
+    )
+    .unwrap();
+    // - untracked empty file
+    fs::write(p.join("empty_untracked.txt"), "").unwrap();
+    // - untracked binary file
+    fs::write(p.join("untracked_bin.dat"), b"\x00\x01\x02\xff").unwrap();
+    // - ignored untracked file (must NOT appear)
+    fs::write(p.join("secret.ignored"), "should not show up\n").unwrap();
+    // - nested git repo directory (must be skipped cleanly without error)
+    let nested = p.join("nested_repo");
+    fs::create_dir_all(&nested).unwrap();
+    git(&nested, &["init", "-b", "main"]);
+    fs::write(nested.join("inner.txt"), "nested\n").unwrap();
+
+    let diff = load_diff(p, "NOW", None).expect("working tree NOW diff");
+    assert_eq!(diff.metadata.target_kind, TargetKind::WorkingTree);
+    assert_eq!(diff.metadata.base_sha, head_sha);
+    assert_eq!(diff.metadata.head_sha, "NOW");
+    assert_eq!(diff.metadata.head_short_sha, "NOW");
+    assert!(diff.metadata.commits.is_empty());
+
+    let by_path = |path: &str| diff.files.iter().find(|f| f.path == path);
+    assert_eq!(by_path("src/unstaged.rs").unwrap().status, FileStatus::Modified);
+    assert_eq!(by_path("src/staged.rs").unwrap().status, FileStatus::Modified);
+    let both = by_path("src/both.rs").unwrap();
+    assert_eq!(both.status, FileStatus::Modified);
+    assert!(diff.raw_diff.contains("+pub fn c() -> i32 { 20 }"));
+    assert!(!diff.raw_diff.contains("+pub fn c() -> i32 { 10 }"));
+    assert_eq!(
+        by_path("src/deleted_unstaged.rs").unwrap().status,
+        FileStatus::Deleted
+    );
+    assert_eq!(
+        by_path("src/deleted_staged.rs").unwrap().status,
+        FileStatus::Deleted
+    );
+    assert_eq!(
+        by_path("src/added_staged.rs").unwrap().status,
+        FileStatus::Added
+    );
+    assert_eq!(
+        diff.files
+            .iter()
+            .filter(|f| f.path == "src/cached_removed.rs")
+            .count(),
+        1,
+        "git rm --cached path must not be duplicated"
+    );
+    assert_eq!(
+        by_path("src/cached_removed.rs").unwrap().status,
+        FileStatus::Deleted
+    );
+    assert_eq!(
+        by_path("src/untracked.rs").unwrap().status,
+        FileStatus::Added
+    );
+    assert_eq!(
+        by_path("empty_untracked.txt").unwrap().status,
+        FileStatus::Added
+    );
+    let bin = by_path("untracked_bin.dat").unwrap();
+    assert_eq!(bin.status, FileStatus::Added);
+    assert!(bin.is_binary);
+    assert!(by_path("secret.ignored").is_none());
+
+    // 3. load_head_sources for NOW reads working tree files (including untracked) & skips oversized/symlinks
+    fs::write(p.join("oversized.rs"), "x".repeat(2048)).unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("src/unstaged.rs", p.join("sym_link.rs")).unwrap();
+    let diff2 = load_diff(p, "NOW", None).expect("NOW diff with oversized & symlink");
+    let sources = load_head_sources(p, &diff2.metadata.head_sha, &diff2.files, 512);
+    assert!(sources.contains_key("src/unstaged.rs"));
+    assert!(sources.contains_key("src/untracked.rs"));
+    assert!(!sources.contains_key("oversized.rs"));
+    assert!(!sources.contains_key("src/deleted_unstaged.rs"));
+    #[cfg(unix)]
+    assert!(!sources.contains_key("sym_link.rs"));
+
+    // Dependency analysis works with working-tree sources
+    let deps = analyze_dependencies_with_sources(&diff2.files, Some(&sources));
+    assert!(deps.total_sections >= 1);
+}
+
+#[test]
+fn now_target_supports_explicit_base_and_unborn_head() {
+    // 1. Unborn HEAD (fresh repository with zero commits)
+    let unborn = init_test_repo();
+    let up = unborn.path();
+    fs::write(up.join("staged.txt"), "staged line\n").unwrap();
+    git(up, &["add", "staged.txt"]);
+    fs::write(up.join("untracked.txt"), "untracked line\n").unwrap();
+
+    let unborn_diff = load_diff(up, "NOW", None).expect("unborn HEAD NOW diff");
+    assert_eq!(unborn_diff.metadata.target_kind, TargetKind::WorkingTree);
+    assert_eq!(unborn_diff.metadata.base_sha, EMPTY_TREE_SHA);
+    assert!(unborn_diff.metadata.is_root_commit);
+    assert_eq!(unborn_diff.metadata.head_sha, "NOW");
+    assert_eq!(unborn_diff.files.len(), 2);
+    assert!(unborn_diff.files.iter().any(|f| f.path == "staged.txt"));
+    assert!(unborn_diff.files.iter().any(|f| f.path == "untracked.txt"));
+
+    // 2. Explicit --base with NOW includes committed + uncommitted changes since base
+    let repo = init_test_repo();
+    let p = repo.path();
+    fs::write(p.join("a.txt"), "v1\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "commit 1"]);
+    let c1 = git(p, &["rev-parse", "HEAD"]);
+
+    fs::write(p.join("b.txt"), "committed\n").unwrap();
+    git(p, &["add", "."]);
+    git(p, &["commit", "-m", "commit 2"]);
+
+    fs::write(p.join("a.txt"), "v2 uncommitted\n").unwrap();
+    fs::write(p.join("c.txt"), "untracked\n").unwrap();
+
+    let diff = load_diff(p, "NOW", Some(&c1)).expect("NOW with explicit --base");
+    assert_eq!(diff.metadata.target_kind, TargetKind::WorkingTree);
+    assert_eq!(diff.metadata.base_sha, c1);
+    assert_eq!(diff.metadata.head_sha, "NOW");
+    assert_eq!(diff.metadata.commits.len(), 1);
+    assert_eq!(diff.metadata.commits[0].subject, "commit 2");
+    assert!(diff.files.iter().any(|f| f.path == "a.txt"));
+    assert!(diff.files.iter().any(|f| f.path == "b.txt"));
+    assert!(diff.files.iter().any(|f| f.path == "c.txt"));
 }

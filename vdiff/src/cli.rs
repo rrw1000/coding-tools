@@ -31,6 +31,7 @@ impl std::fmt::Display for AgentKind {
 
 const SHORT_AFTER_HELP: &str = "\
 Examples:
+  vdiff NOW                               Diff uncommitted working-tree changes against HEAD
   vdiff HEAD                              Diff HEAD against its parent commit
   vdiff feature/my-branch                 Diff branch against merge-base with main/master
   vdiff main..feature/my-branch           Diff explicit two-dot range
@@ -44,6 +45,7 @@ Run `vdiff --help` for full target resolution rules and all options.";
 const LONG_AFTER_HELP: &str = "\
 Target resolution:
   vdiff accepts exactly ONE positional argument: <TARGET>.
+  - `NOW`: diffs current uncommitted working-tree changes (staged, unstaged, and untracked) against HEAD (or `--base <REF>`).
   - Single commit / tag / HEAD: diffs against its parent (or empty tree for root commits).
   - Branch name (local or remote): diffs from merge-base(<default-branch>, <TARGET>) to <TARGET>.
   - Two-dot range `A..B`: diffs directly from A to B.
@@ -57,6 +59,7 @@ Common mistakes:
   - When invoking via `cargo run`, place Cargo flags before `--` and all vdiff flags/target after `--`.
 
 Examples:
+  vdiff NOW
   vdiff HEAD
   vdiff a1b2c3d
   vdiff feature/my-branch
@@ -67,6 +70,7 @@ Examples:
   vdiff HEAD --agent agy
 
 Running via Cargo:
+  cargo run -- NOW
   cargo run -- feature/my-branch
   cargo run -- --repo /path/to/repo feature/my-branch
   cargo run -- --base main --no-open feature/my-branch";
@@ -81,12 +85,13 @@ Running via Cargo:
     after_long_help = LONG_AFTER_HELP
 )]
 pub struct Cli {
-    /// Target git commit SHA, branch name, tag, HEAD, or range (A..B or A...B).
+    /// Target git commit SHA, branch name, tag, HEAD, NOW (uncommitted changes), or range (A..B or A...B).
     #[arg(
         long_help = "\
-Target git commit SHA, branch name, tag, HEAD, or range (A..B or A...B).
+Target git commit SHA, branch name, tag, HEAD, NOW (uncommitted changes), or range (A..B or A...B).
 
 Pass a single positional target:
+  - `NOW`: diffs current uncommitted working-tree changes against HEAD (or `--base <REF>`)
   - Branch (e.g. `feature/foo`): diffs against merge-base with main/master
   - Commit / tag / `HEAD`: diffs against its parent commit
   - Range (`A..B` or `A...B`): diffs across the specified range
@@ -198,12 +203,14 @@ mod tests {
         let mut cmd = Cli::command();
         let short_help = cmd.render_help().to_string();
         assert!(short_help.contains("Examples:"));
+        assert!(short_help.contains("vdiff NOW"));
         assert!(short_help.contains("cargo run --"));
         assert!(short_help.contains("--base main"));
         assert!(short_help.contains("--repo /path/to/repo"));
 
         let long_help = cmd.render_long_help().to_string();
         assert!(long_help.contains("Target resolution:"));
+        assert!(long_help.contains("`NOW`"));
         assert!(long_help.contains("Common mistakes:"));
         assert!(long_help.contains("Running via Cargo:"));
         assert!(long_help.contains("vdiff accepts exactly ONE positional argument"));
@@ -211,6 +218,9 @@ mod tests {
         // Default agent is pi when not specified
         let default_cli = Cli::try_parse_from(["vdiff", "HEAD"]).expect("parse default cli");
         assert_eq!(default_cli.agent, Some(AgentKind::Pi));
+
+        let now_cli = Cli::try_parse_from(["vdiff", "NOW"]).expect("parse NOW cli");
+        assert_eq!(now_cli.target, "NOW");
 
         // Explicit --agent overrides default
         let agy_cli =

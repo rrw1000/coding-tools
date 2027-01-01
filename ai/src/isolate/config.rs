@@ -455,6 +455,9 @@ pub struct CommandConfig {
     pub args: Vec<String>,
 }
 
+/// Fixed filename for per-directory isolate config overrides (`coding_tools.yaml`).
+pub const PROJECT_CONFIG_FILENAME: &str = "coding_tools.yaml";
+
 /// Top-level `~/.config/ai/isolate.yaml` configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -467,6 +470,9 @@ pub struct Config {
     /// Path to the configuration file from which this [`Config`] was loaded, if any.
     #[serde(skip)]
     pub source_path: Option<PathBuf>,
+    /// Path to the per-directory `coding_tools.yaml` override merged onto this [`Config`], if any.
+    #[serde(skip)]
+    pub project_override_path: Option<PathBuf>,
 }
 
 impl Default for Config {
@@ -478,6 +484,7 @@ impl Default for Config {
             pi: PiConfig::default(),
             commands: BTreeMap::new(),
             source_path: None,
+            project_override_path: None,
         }
     }
 }
@@ -820,4 +827,508 @@ pub fn resolve_host_binary(bin: &str, home: &Path, path_env: Option<&OsStr>) -> 
 
     fs::canonicalize(&candidate)
         .with_context(|| format!("failed to canonicalize binary '{}'", candidate.display()))
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct PiConfigOverlay {
+    permissions: Option<PiPermissionsOverrides>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct CommandConfigOverlay {
+    bin: Option<String>,
+    container_bin: Option<String>,
+    backend: Option<BackendKind>,
+    docker: Option<DockerOverrides>,
+    bwrap: Option<BwrapOverrides>,
+    permissions: Option<PiPermissionsOverrides>,
+    workdir_access: Option<WorkdirAccess>,
+    writable_home: Option<bool>,
+    mount_host_bin: Option<bool>,
+    mounts: Option<Vec<MountConfig>>,
+    env: Option<BTreeMap<String, String>>,
+    passthrough_env: Option<Vec<String>>,
+    args: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+struct ConfigOverlay {
+    backend: Option<BackendKind>,
+    docker: Option<DockerOverrides>,
+    bwrap: Option<BwrapOverrides>,
+    pi: Option<PiConfigOverlay>,
+    commands: BTreeMap<String, serde_yaml::Value>,
+}
+
+fn extend_unique<T: PartialEq>(target: &mut Vec<T>, additions: Vec<T>) {
+    for item in additions {
+        if !target.contains(&item) {
+            target.push(item);
+        }
+    }
+}
+
+fn merge_opt_unique_vec<T: Clone + PartialEq>(
+    base: &Option<Vec<T>>,
+    overlay: Option<Vec<T>>,
+) -> Option<Vec<T>> {
+    match (base, overlay) {
+        (Some(b), Some(o)) => {
+            let mut merged = b.clone();
+            extend_unique(&mut merged, o);
+            Some(merged)
+        }
+        (None, Some(o)) => Some(o),
+        (Some(b), None) => Some(b.clone()),
+        (None, None) => None,
+    }
+}
+
+fn merge_docker_config_cumulative(base: &DockerConfig, overlay: DockerOverrides) -> DockerConfig {
+    let mut dns = base.dns.clone();
+    if let Some(ov_dns) = overlay.dns {
+        extend_unique(&mut dns, ov_dns);
+    }
+    let mut forward_host_ports = base.forward_host_ports.clone();
+    if let Some(ov_ports) = overlay.forward_host_ports {
+        extend_unique(&mut forward_host_ports, ov_ports);
+    }
+    let mut extra_args = base.extra_args.clone();
+    extra_args.extend(overlay.extra_args);
+    DockerConfig {
+        image: overlay.image.unwrap_or_else(|| base.image.clone()),
+        network: overlay.network.or_else(|| base.network.clone()),
+        dns,
+        shm_size: overlay.shm_size.or_else(|| base.shm_size.clone()),
+        enable_kvm: overlay.enable_kvm.unwrap_or(base.enable_kvm),
+        forward_host_ports,
+        block_local_network: overlay
+            .block_local_network
+            .unwrap_or(base.block_local_network),
+        cap_drop_all: overlay.cap_drop_all.unwrap_or(base.cap_drop_all),
+        no_new_privileges: overlay.no_new_privileges.unwrap_or(base.no_new_privileges),
+        read_only_rootfs: overlay.read_only_rootfs.unwrap_or(base.read_only_rootfs),
+        extra_args,
+    }
+}
+
+fn merge_pi_permissions_cumulative(
+    base: &PiPermissionsConfig,
+    overlay: PiPermissionsOverrides,
+) -> PiPermissionsConfig {
+    let tools = merge_opt_unique_vec(&base.tools, overlay.tools);
+    let mut deny_tools = base.deny_tools.clone();
+    if let Some(ov_deny) = overlay.deny_tools {
+        extend_unique(&mut deny_tools, ov_deny);
+    }
+    let mut allow_commands = base.allow_commands.clone();
+    if let Some(ov_allow) = overlay.allow_commands {
+        extend_unique(&mut allow_commands, ov_allow);
+    }
+    let mut deny_commands = base.deny_commands.clone();
+    if let Some(ov_deny) = overlay.deny_commands {
+        extend_unique(&mut deny_commands, ov_deny);
+    }
+    PiPermissionsConfig {
+        allow_all_tools: overlay.allow_all_tools.unwrap_or(base.allow_all_tools),
+        allow_all_commands: overlay
+            .allow_all_commands
+            .unwrap_or(base.allow_all_commands),
+        tools,
+        deny_tools,
+        allow_commands,
+        deny_commands,
+        default_project_trust: overlay
+            .default_project_trust
+            .unwrap_or(base.default_project_trust),
+        shell_path: overlay.shell_path.or_else(|| base.shell_path.clone()),
+        inherit_host_extensions: overlay
+            .inherit_host_extensions
+            .unwrap_or(base.inherit_host_extensions),
+    }
+}
+
+fn merge_docker_overrides(
+    base: &Option<DockerOverrides>,
+    overlay: DockerOverrides,
+) -> DockerOverrides {
+    let Some(base) = base else {
+        return overlay;
+    };
+    let mut extra_args = base.extra_args.clone();
+    extra_args.extend(overlay.extra_args);
+    DockerOverrides {
+        image: overlay.image.or_else(|| base.image.clone()),
+        network: overlay.network.or_else(|| base.network.clone()),
+        dns: merge_opt_unique_vec(&base.dns, overlay.dns),
+        shm_size: overlay.shm_size.or_else(|| base.shm_size.clone()),
+        enable_kvm: overlay.enable_kvm.or(base.enable_kvm),
+        forward_host_ports: merge_opt_unique_vec(
+            &base.forward_host_ports,
+            overlay.forward_host_ports,
+        ),
+        block_local_network: overlay.block_local_network.or(base.block_local_network),
+        cap_drop_all: overlay.cap_drop_all.or(base.cap_drop_all),
+        no_new_privileges: overlay.no_new_privileges.or(base.no_new_privileges),
+        read_only_rootfs: overlay.read_only_rootfs.or(base.read_only_rootfs),
+        extra_args,
+    }
+}
+
+fn merge_bwrap_overrides(
+    base: &Option<BwrapOverrides>,
+    overlay: BwrapOverrides,
+) -> BwrapOverrides {
+    let Some(base) = base else {
+        return overlay;
+    };
+    let mut extra_args = base.extra_args.clone();
+    extra_args.extend(overlay.extra_args);
+    BwrapOverrides {
+        share_net: overlay.share_net.or(base.share_net),
+        extra_args,
+    }
+}
+
+fn merge_pi_permissions_overrides(
+    base: &Option<PiPermissionsOverrides>,
+    overlay: PiPermissionsOverrides,
+) -> PiPermissionsOverrides {
+    let Some(base) = base else {
+        return overlay;
+    };
+    PiPermissionsOverrides {
+        allow_all_tools: overlay.allow_all_tools.or(base.allow_all_tools),
+        allow_all_commands: overlay.allow_all_commands.or(base.allow_all_commands),
+        tools: merge_opt_unique_vec(&base.tools, overlay.tools),
+        deny_tools: merge_opt_unique_vec(&base.deny_tools, overlay.deny_tools),
+        allow_commands: merge_opt_unique_vec(&base.allow_commands, overlay.allow_commands),
+        deny_commands: merge_opt_unique_vec(&base.deny_commands, overlay.deny_commands),
+        default_project_trust: overlay.default_project_trust.or(base.default_project_trust),
+        shell_path: overlay.shell_path.or_else(|| base.shell_path.clone()),
+        inherit_host_extensions: overlay
+            .inherit_host_extensions
+            .or(base.inherit_host_extensions),
+    }
+}
+
+fn mount_key(m: &MountConfig) -> &str {
+    m.target.as_deref().unwrap_or(m.source.as_str())
+}
+
+fn merge_mounts(base: &mut Vec<MountConfig>, overlay: Vec<MountConfig>) {
+    for mount in overlay {
+        let key = mount_key(&mount).to_string();
+        if let Some(existing) = base.iter_mut().find(|m| mount_key(m) == key) {
+            *existing = mount;
+        } else {
+            base.push(mount);
+        }
+    }
+}
+
+fn apply_command_overlay(base: &mut CommandConfig, ov: CommandConfigOverlay) {
+    if let Some(bin) = ov.bin {
+        base.bin = bin;
+    }
+    if let Some(container_bin) = ov.container_bin {
+        base.container_bin = Some(container_bin);
+    }
+    if let Some(backend) = ov.backend {
+        base.backend = Some(backend);
+    }
+    if let Some(docker) = ov.docker {
+        base.docker = Some(merge_docker_overrides(&base.docker, docker));
+    }
+    if let Some(bwrap) = ov.bwrap {
+        base.bwrap = Some(merge_bwrap_overrides(&base.bwrap, bwrap));
+    }
+    if let Some(perms) = ov.permissions {
+        base.permissions = Some(merge_pi_permissions_overrides(&base.permissions, perms));
+    }
+    if let Some(workdir_access) = ov.workdir_access {
+        base.workdir_access = workdir_access;
+    }
+    if let Some(writable_home) = ov.writable_home {
+        base.writable_home = Some(writable_home);
+    }
+    if let Some(mount_host_bin) = ov.mount_host_bin {
+        base.mount_host_bin = Some(mount_host_bin);
+    }
+    if let Some(mounts) = ov.mounts {
+        merge_mounts(&mut base.mounts, mounts);
+    }
+    if let Some(env) = ov.env {
+        base.env.extend(env);
+    }
+    if let Some(passthrough_env) = ov.passthrough_env {
+        for var in passthrough_env {
+            if !base.passthrough_env.contains(&var) {
+                base.passthrough_env.push(var);
+            }
+        }
+    }
+    if let Some(args) = ov.args {
+        base.args.extend(args);
+    }
+}
+
+/// Returns `<dir>/coding_tools.yaml` if it exists as a regular file.
+pub fn resolve_project_override_path(dir: &Path) -> Option<PathBuf> {
+    let candidate = dir.join(PROJECT_CONFIG_FILENAME);
+    candidate.is_file().then_some(candidate)
+}
+
+/// Merges a per-directory `coding_tools.yaml` document onto `base`.
+///
+/// An empty or comment-only YAML document is treated as a no-op overlay.
+pub fn merge_project_config_from_str(
+    base: &Config,
+    raw: &str,
+    override_path: &Path,
+) -> Result<Config> {
+    let value: serde_yaml::Value = serde_yaml::from_str(raw).with_context(|| {
+        format!(
+            "failed to parse project config override at '{}'",
+            override_path.display()
+        )
+    })?;
+    let mut merged = base.clone();
+    merged.project_override_path = Some(override_path.to_path_buf());
+    if value.is_null() {
+        return Ok(merged);
+    }
+    let overlay: ConfigOverlay = serde_yaml::from_value(value).with_context(|| {
+        format!(
+            "failed to parse project config override at '{}'",
+            override_path.display()
+        )
+    })?;
+
+    if let Some(backend) = overlay.backend {
+        merged.backend = backend;
+    }
+    if let Some(docker) = overlay.docker {
+        merged.docker = merge_docker_config_cumulative(&merged.docker, docker);
+    }
+    if let Some(bwrap) = overlay.bwrap {
+        merged.bwrap = merged.bwrap.with_overrides(Some(&bwrap));
+    }
+    if let Some(pi) = overlay.pi {
+        if let Some(perms) = pi.permissions {
+            merged.pi.permissions = merge_pi_permissions_cumulative(&merged.pi.permissions, perms);
+        }
+    }
+    for (cmd_name, cmd_val) in overlay.commands {
+        if cmd_val.is_null() {
+            continue;
+        }
+        if let Some(existing) = merged.commands.get_mut(&cmd_name) {
+            let cmd_ov: CommandConfigOverlay = serde_yaml::from_value(cmd_val).with_context(|| {
+                format!(
+                    "failed to parse override for command '{}' in '{}'",
+                    cmd_name,
+                    override_path.display()
+                )
+            })?;
+            apply_command_overlay(existing, cmd_ov);
+        } else {
+            let cmd_cfg: CommandConfig = serde_yaml::from_value(cmd_val).with_context(|| {
+                format!(
+                    "failed to parse command '{}' in '{}' (new commands must specify 'bin')",
+                    cmd_name,
+                    override_path.display()
+                )
+            })?;
+            merged.commands.insert(cmd_name, cmd_cfg);
+        }
+    }
+    Ok(merged)
+}
+
+/// Loads and merges a per-directory `coding_tools.yaml` file onto `base`.
+pub fn merge_project_config(base: &Config, override_path: &Path) -> Result<Config> {
+    let raw = fs::read_to_string(override_path).with_context(|| {
+        format!(
+            "failed to read project config override at '{}'",
+            override_path.display()
+        )
+    })?;
+    merge_project_config_from_str(base, &raw, override_path)
+}
+
+/// If `<dir>/coding_tools.yaml` exists, loads and merges it onto `base`; otherwise returns `base` unchanged.
+pub fn apply_project_config_in_dir(base: Config, dir: &Path) -> Result<Config> {
+    match resolve_project_override_path(dir) {
+        Some(path) => merge_project_config(&base, &path),
+        None => Ok(base),
+    }
+}
+
+fn yaml_scalar(value: &str) -> String {
+    let needs_quote = value.is_empty()
+        || value.contains(':')
+        || value.contains('#')
+        || value.contains('\'')
+        || value.contains('"')
+        || value.contains('\n')
+        || value.starts_with(' ')
+        || value.ends_with(' ')
+        || value.starts_with('[')
+        || value.starts_with('{')
+        || value.starts_with('*')
+        || value.starts_with('&')
+        || value.starts_with('!');
+    if !needs_quote {
+        return value.to_string();
+    }
+    let escaped = value.replace('\'', "''");
+    format!("'{escaped}'")
+}
+
+/// Returns human-readable format guidance for `isolate.yaml` and `coding_tools.yaml`.
+pub fn format_config_guidance() -> &'static str {
+    r#"# isolate.yaml / coding_tools.yaml format guide
+#
+# Config locations:
+#   Global:        ~/.config/ai/isolate.yaml  (override with -c / --config)
+#   Per-directory: <dir>/coding_tools.yaml    (auto-loaded by `ai isolate <dir>` and `ai swarm <dir> <branch>`)
+#
+# Both files accept the exact same directives. When <dir>/coding_tools.yaml exists,
+# it is merged cumulatively on top of isolate.yaml:
+#   - Scalar fields override isolate.yaml.
+#   - Lists (mounts, passthrough_env, args, extra_args, forward_host_ports, dns, tools,
+#     deny_tools, allow_commands, deny_commands) are cumulative (deduplicated; a mount
+#     with the same target replaces the base mount entry).
+#   - Maps (commands.<name>.env) merge by key (project values override global values).
+#   - Existing commands may be partially overridden without repeating `bin`.
+#
+# Top-level schema:
+backend: docker                 # docker | bwrap
+
+docker:
+  image: isolate                # Docker image name
+  # network: bridge             # Optional Docker network name
+  block_local_network: true     # Block host/LAN access except forwarded ports
+  shm_size: 512m                # /dev/shm size
+  enable_kvm: true              # Pass /dev/kvm when available on host
+  forward_host_ports:           # Host TCP ports forwarded onto container 127.0.0.1:<port>
+    - 9931
+  dns:
+    - 1.1.1.1
+    - 8.8.8.8
+  cap_drop_all: true
+  no_new_privileges: true
+  read_only_rootfs: false
+  extra_args: []                # Extra flags passed to `docker run`
+
+bwrap:
+  share_net: true
+  extra_args: []                # Extra flags passed to `bwrap`
+
+pi:
+  permissions:
+    allow_all_tools: true       # Enable read, bash, edit, write, grep, find, ls
+    allow_all_commands: true    # Allow all bash commands unless denied
+    # tools: [read, bash]       # Explicit defaultTools override
+    # deny_tools: []            # Tool names/globs to block
+    # allow_commands: []        # Allowed bash globs when allow_all_commands: false
+    # deny_commands: []         # Denied bash globs (always take precedence)
+    default_project_trust: always  # always | ask | never
+    shell_path: /bin/bash
+    inherit_host_extensions: false
+
+commands:
+  <name>:                       # e.g. pi, agy, bash
+    bin: /path/to/host/bin      # Required only when defining a brand-new command
+    # container_bin: /bin/bash  # Binary path inside the container
+    # backend: docker           # Optional per-command backend override
+    # docker: { ... }           # Optional per-command docker overrides
+    # bwrap: { ... }            # Optional per-command bwrap overrides
+    # permissions: { ... }      # Optional per-command pi permissions overrides
+    workdir_access: read_write  # read_write | read_only | none
+    writable_home: true         # Ephemeral tmpfs $HOME (default true for agy/pi)
+    mount_host_bin: false       # Bind-mount host `bin` into Docker (default false for pi)
+    mounts:
+      - source: /host/path
+        target: /container/path
+        readonly: false
+        optional: false
+        create_if_missing: false
+        copy: false             # true copies at startup instead of bind-mounting
+    env:
+      KEY: value
+    passthrough_env:
+      - MY_ENV_VAR
+    args: []
+#
+# Helper commands:
+#   ai config file
+#   ai config show <shell|agy|pi>
+#   ai config mount <HOST_DIR> <CONTAINER_DIR>
+#   ai config port <PORT>
+"#
+}
+
+/// Returns instructions and a YAML stanza for mounting `host_dir` at `container_dir`.
+pub fn format_mount_instructions(host_dir: &str, container_dir: &str) -> String {
+    let src = yaml_scalar(host_dir);
+    let dst = yaml_scalar(container_dir);
+    format!(
+        r#"# To mount host directory '{host_dir}' at '{container_dir}' inside the container(s),
+# add the stanza below to <dir>/coding_tools.yaml (per-project) or
+# ~/.config/ai/isolate.yaml (global).
+#
+# In <dir>/coding_tools.yaml, `mounts` are appended to the command's existing
+# mounts from isolate.yaml (a mount with the same `target` replaces it).
+# Repeat the `mounts:` block under each command you use (e.g. pi, agy, bash).
+
+commands:
+  pi:
+    mounts:
+      - source: {src}
+        target: {dst}
+        readonly: false        # set to true for read-only access
+        # optional: true       # skip mount if the host path does not exist
+        # create_if_missing: true
+        # copy: false          # true copies into the container at startup instead of bind-mounting
+"#
+    )
+}
+
+/// Returns a YAML stanza for forwarding a host TCP `port` into containers via the
+/// host-side Unix-socket TCP tunnel (the same mechanism used for port `9931`).
+pub fn format_port_forward_stanza(port: u16) -> Result<String> {
+    if port == 0 {
+        anyhow::bail!("port number must be between 1 and 65535");
+    }
+    let ports_list = if port == 9931 {
+        "    - 9931\n".to_string()
+    } else {
+        format!("    - 9931\n    - {port}\n")
+    };
+    let default_note = if port == 9931 {
+        "# Port 9931 is already forwarded by default for host llama-cpp.\n"
+    } else {
+        "# Includes 9931 to keep the default host llama-cpp forward active.\n# Remove `9931` to replace it, or set `forward_host_ports: []` to disable forwarding.\n"
+    };
+    Ok(format!(
+        r#"# Forward container 127.0.0.1:{port} / localhost:{port} to host 127.0.0.1:{port}
+# via the host-side Unix-socket TCP tunnel (works even when block_local_network: true).
+# Add to <dir>/coding_tools.yaml (per-project) or ~/.config/ai/isolate.yaml (global):
+{default_note}
+docker:
+  forward_host_ports:
+{ports_list}
+# To forward only for a specific command instead, nest under commands.<name>:
+# commands:
+#   pi:
+#     docker:
+#       forward_host_ports:
+#         - {port}
+"#
+    ))
 }
